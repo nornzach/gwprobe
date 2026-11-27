@@ -1,0 +1,262 @@
+# 自动生成（gwprobe spec-gen）。不要手改：重新运行会覆盖。字段来自 specs/gemini.json。
+id: AUTO-gem-${key}
+group: AUTO
+title: auto
+description: 由 gwprobe spec-gen 从 specs/gemini.json 自动生成：只检查目标是否接受/转发这个字段（与直连基线对照即可看出被拒、被丢、被改写）。不证明字段生效。
+cost: low
+oracle:
+  - baseline_diff
+protocols:
+  - gemini_generate
+request:
+  messages:
+    - role: user
+      content: Reply with the single word OK.
+  max_tokens: 16
+expand:
+  - key: safetySettings
+    override:
+      title: gemini_generate 接受 safetySettings
+      extra:
+        gemini_generate:
+          safetySettings:
+            - {}
+  - key: cachedContent
+    override:
+      title: gemini_generate 接受 cachedContent
+      extra:
+        gemini_generate:
+          cachedContent: gwprobe
+  - key: serviceTier
+    override:
+      title: gemini_generate 接受 serviceTier
+      extra:
+        gemini_generate:
+          serviceTier: unspecified
+  - key: serviceTier-standard
+    override:
+      title: gemini_generate 接受 serviceTier=standard
+      extra:
+        gemini_generate:
+          serviceTier: standard
+  - key: serviceTier-flex
+    override:
+      title: gemini_generate 接受 serviceTier=flex
+      extra:
+        gemini_generate:
+          serviceTier: flex
+  - key: serviceTier-priority
+    override:
+      title: gemini_generate 接受 serviceTier=priority
+      extra:
+        gemini_generate:
+          serviceTier: priority
+  - key: continuationToken
+    override:
+      title: gemini_generate 接受 continuationToken
+      extra:
+        gemini_generate:
+          continuationToken: gwprobe
+  - key: store
+    override:
+      title: gemini_generate 接受 store
+      extra:
+        gemini_generate:
+          store: true
+  - key: labels
+    override:
+      title: gemini_generate 接受 labels
+      extra:
+        gemini_generate:
+          labels: {}
+  - key: generationConfig-audioTranscriptionConfig
+    override:
+      title: gemini_generate 接受 generationConfig.audioTranscriptionConfig
+      extra:
+        gemini_generate:
+          generationConfig:
+            audioTranscriptionConfig: {}
+  - key: generationConfig-presencePenalty
+    override:
+      title: gemini_generate 接受 generationConfig.presencePenalty
+      extra:
+        gemini_generate:
+          generationConfig:
+            presencePenalty: 0.5
+  - key: generationConfig-enableEnhancedCivicAnswers
+    override:
+      title: gemini_generate 接受 generationConfig.enableEnhancedCivicAnswers
+      extra:
+        gemini_generate:
+          generationConfig:
+            enableEnhancedCivicAnswers: true
+  - key: generationConfig-topP
+    override:
+      title: gemini_generate 接受 generationConfig.topP
+      extra:
+        gemini_generate:
+          generationConfig:
+            topP: 0.5
+  - key: generationConfig-responseLogprobs
+    override:
+      title: gemini_generate 接受 generationConfig.responseLogprobs
+      extra:
+        gemini_generate:
+          generationConfig:
+            responseLogprobs: true
+  - key: generationConfig-translationConfig
+    override:
+      title: gemini_generate 接受 generationConfig.translationConfig
+      extra:
+        gemini_generate:
+          generationConfig:
+            translationConfig: {}
+  - key: generationConfig-topK
+    override:
+      title: gemini_generate 接受 generationConfig.topK
+      extra:
+        gemini_generate:
+          generationConfig:
+            topK: 1
+  - key: generationConfig-temperature
+    override:
+      title: gemini_generate 接受 generationConfig.temperature
+      extra:
+        gemini_generate:
+          generationConfig:
+            temperature: 0.5
+  - key: generationConfig-logprobs
+    override:
+      title: gemini_generate 接受 generationConfig.logprobs
+      extra:
+        gemini_generate:
+          generationConfig:
+            logprobs: 1
+  - key: generationConfig-stopSequences
+    override:
+      title: gemini_generate 接受 generationConfig.stopSequences
+      extra:
+        gemini_generate:
+          generationConfig:
+            stopSequences:
+              - gwprobe
+  - key: generationConfig-candidateCount
+    override:
+      title: gemini_generate 接受 generationConfig.candidateCount
+      extra:
+        gemini_generate:
+          generationConfig:
+            candidateCount: 1
+  - key: generationConfig-imageConfig
+    override:
+      title: gemini_generate 接受 generationConfig.imageConfig
+      extra:
+        gemini_generate:
+          generationConfig:
+            imageConfig: {}
+  - key: generationConfig-speechConfig
+    override:
+      title: gemini_generate 接受 generationConfig.speechConfig
+      extra:
+        gemini_generate:
+          generationConfig:
+            speechConfig: {}
+  - key: generationConfig-responseModalities
+    override:
+      title: gemini_generate 接受 generationConfig.responseModalities
+      extra:
+        gemini_generate:
+          generationConfig:
+            responseModalities:
+              - TEXT
+  - key: generationConfig-thinkingConfig
+    override:
+      title: gemini_generate 接受 generationConfig.thinkingConfig
+      extra:
+        gemini_generate:
+          generationConfig:
+            thinkingConfig: {}
+  - key: generationConfig-seed
+    override:
+      title: gemini_generate 接受 generationConfig.seed
+      extra:
+        gemini_generate:
+          generationConfig:
+            seed: 1
+  - key: generationConfig-enableAffectiveDialog
+    override:
+      title: gemini_generate 接受 generationConfig.enableAffectiveDialog
+      extra:
+        gemini_generate:
+          generationConfig:
+            enableAffectiveDialog: true
+  - key: generationConfig-responseMimeType
+    override:
+      title: gemini_generate 接受 generationConfig.responseMimeType
+      extra:
+        gemini_generate:
+          generationConfig:
+            responseMimeType: gwprobe
+  - key: generationConfig-mediaResolution
+    override:
+      title: gemini_generate 接受 generationConfig.mediaResolution
+      extra:
+        gemini_generate:
+          generationConfig:
+            mediaResolution: MEDIA_RESOLUTION_LOW
+  - key: generationConfig-mediaResolution-MEDIA-RESOLUTION-MEDIUM
+    override:
+      title: gemini_generate 接受 generationConfig.mediaResolution=MEDIA_RESOLUTION_MEDIUM
+      extra:
+        gemini_generate:
+          generationConfig:
+            mediaResolution: MEDIA_RESOLUTION_MEDIUM
+  - key: generationConfig-mediaResolution-MEDIA-RESOLUTION-HIGH
+    override:
+      title: gemini_generate 接受 generationConfig.mediaResolution=MEDIA_RESOLUTION_HIGH
+      extra:
+        gemini_generate:
+          generationConfig:
+            mediaResolution: MEDIA_RESOLUTION_HIGH
+  - key: generationConfig-responseFormat
+    override:
+      title: gemini_generate 接受 generationConfig.responseFormat
+      extra:
+        gemini_generate:
+          generationConfig:
+            responseFormat: {}
+  - key: generationConfig-frequencyPenalty
+    override:
+      title: gemini_generate 接受 generationConfig.frequencyPenalty
+      extra:
+        gemini_generate:
+          generationConfig:
+            frequencyPenalty: 0.5
+  - key: generationConfig-maxOutputTokens
+    override:
+      title: gemini_generate 接受 generationConfig.maxOutputTokens
+      extra:
+        gemini_generate:
+          generationConfig:
+            maxOutputTokens: 1
+  - key: toolConfig-retrievalConfig
+    override:
+      title: gemini_generate 接受 toolConfig.retrievalConfig
+      extra:
+        gemini_generate:
+          toolConfig:
+            retrievalConfig: {}
+  - key: toolConfig-includeServerSideToolInvocations
+    override:
+      title: gemini_generate 接受 toolConfig.includeServerSideToolInvocations
+      extra:
+        gemini_generate:
+          toolConfig:
+            includeServerSideToolInvocations: true
+  - key: toolConfig-functionCallingConfig
+    override:
+      title: gemini_generate 接受 toolConfig.functionCallingConfig
+      extra:
+        gemini_generate:
+          toolConfig:
+            functionCallingConfig: {}

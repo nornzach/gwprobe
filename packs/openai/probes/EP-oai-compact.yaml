@@ -1,0 +1,16 @@
+id: EP-oai-compact
+group: EP
+title: POST /v1/responses/compact 是否存在
+capability: openai.responses.compaction
+cost: zero
+oracle: [shape]
+protocols: [openai_chat]
+request:
+  messages:
+    - { role: user, content: "-" }
+http:
+  method: POST
+  path: /v1/responses/compact
+  body: { model: "{model}", input: "hi" }
+signals:
+  - { id: ep.oai-compact.status, from: status }

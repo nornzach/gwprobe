@@ -1,0 +1,238 @@
+# 自动生成（gwprobe spec-gen）。不要手改：重新运行会覆盖。字段来自 specs/openai-sdk-types CompletionCreateParamsBase。
+id: AUTO-oai-chat-${key}
+group: AUTO
+title: auto
+description: 由 gwprobe spec-gen 从 specs/openai-sdk-types CompletionCreateParamsBase 自动生成：只检查目标是否接受/转发这个字段（与直连基线对照即可看出被拒、被丢、被改写）。不证明字段生效。
+cost: low
+oracle:
+  - baseline_diff
+protocols:
+  - openai_chat
+request:
+  messages:
+    - role: user
+      content: Reply with the single word OK.
+  max_tokens: 16
+expand:
+  - key: audio
+    override:
+      title: openai_chat 接受 audio
+      extra:
+        openai_chat:
+          audio:
+            format: wav
+            voice: gwprobe
+  - key: frequency-penalty
+    override:
+      title: openai_chat 接受 frequency_penalty
+      extra:
+        openai_chat:
+          frequency_penalty: 0.5
+  - key: logit-bias
+    override:
+      title: openai_chat 接受 logit_bias
+      extra:
+        openai_chat:
+          logit_bias: {}
+  - key: logprobs
+    override:
+      title: openai_chat 接受 logprobs
+      extra:
+        openai_chat:
+          logprobs: true
+  - key: max-completion-tokens
+    override:
+      title: openai_chat 接受 max_completion_tokens
+      extra:
+        openai_chat:
+          max_completion_tokens: 1
+  - key: modalities
+    override:
+      title: openai_chat 接受 modalities
+      extra:
+        openai_chat:
+          modalities:
+            - text
+  - key: modalities-text
+    override:
+      title: openai_chat 接受 modalities=text
+      extra:
+        openai_chat:
+          modalities: text
+  - key: modalities-audio
+    override:
+      title: openai_chat 接受 modalities=audio
+      extra:
+        openai_chat:
+          modalities: audio
+  - key: moderation
+    override:
+      title: openai_chat 接受 moderation
+      extra:
+        openai_chat:
+          moderation:
+            model: gwprobe
+  - key: n
+    override:
+      title: openai_chat 接受 n
+      extra:
+        openai_chat:
+          n: 1
+  - key: parallel-tool-calls
+    override:
+      title: openai_chat 接受 parallel_tool_calls
+      extra:
+        openai_chat:
+          parallel_tool_calls: true
+  - key: prediction
+    override:
+      title: openai_chat 接受 prediction
+      extra:
+        openai_chat:
+          prediction:
+            content: gwprobe
+            type: content
+  - key: presence-penalty
+    override:
+      title: openai_chat 接受 presence_penalty
+      extra:
+        openai_chat:
+          presence_penalty: 0.5
+  - key: prompt-cache-key
+    override:
+      title: openai_chat 接受 prompt_cache_key
+      extra:
+        openai_chat:
+          prompt_cache_key: gwprobe
+  - key: prompt-cache-options
+    override:
+      title: openai_chat 接受 prompt_cache_options
+      extra:
+        openai_chat:
+          prompt_cache_options: {}
+  - key: prompt-cache-retention
+    override:
+      title: openai_chat 接受 prompt_cache_retention
+      extra:
+        openai_chat:
+          prompt_cache_retention: in_memory
+  - key: prompt-cache-retention-24h
+    override:
+      title: openai_chat 接受 prompt_cache_retention=24h
+      extra:
+        openai_chat:
+          prompt_cache_retention: 24h
+  - key: reasoning-effort
+    override:
+      title: openai_chat 接受 reasoning_effort
+      extra:
+        openai_chat:
+          reasoning_effort: none
+  - key: safety-identifier
+    override:
+      title: openai_chat 接受 safety_identifier
+      extra:
+        openai_chat:
+          safety_identifier: gwprobe
+  - key: seed
+    override:
+      title: openai_chat 接受 seed
+      extra:
+        openai_chat:
+          seed: 1
+  - key: service-tier
+    override:
+      title: openai_chat 接受 service_tier
+      extra:
+        openai_chat:
+          service_tier: auto
+  - key: service-tier-default
+    override:
+      title: openai_chat 接受 service_tier=default
+      extra:
+        openai_chat:
+          service_tier: default
+  - key: service-tier-flex
+    override:
+      title: openai_chat 接受 service_tier=flex
+      extra:
+        openai_chat:
+          service_tier: flex
+  - key: service-tier-scale
+    override:
+      title: openai_chat 接受 service_tier=scale
+      extra:
+        openai_chat:
+          service_tier: scale
+  - key: service-tier-priority
+    override:
+      title: openai_chat 接受 service_tier=priority
+      extra:
+        openai_chat:
+          service_tier: priority
+  - key: service-tier-fast
+    override:
+      title: openai_chat 接受 service_tier=fast
+      extra:
+        openai_chat:
+          service_tier: fast
+  - key: stop
+    override:
+      title: openai_chat 接受 stop
+      extra:
+        openai_chat:
+          stop: gwprobe
+  - key: store
+    override:
+      title: openai_chat 接受 store
+      extra:
+        openai_chat:
+          store: true
+  - key: temperature
+    override:
+      title: openai_chat 接受 temperature
+      extra:
+        openai_chat:
+          temperature: 0.5
+  - key: top-logprobs
+    override:
+      title: openai_chat 接受 top_logprobs
+      extra:
+        openai_chat:
+          top_logprobs: 1
+  - key: top-p
+    override:
+      title: openai_chat 接受 top_p
+      extra:
+        openai_chat:
+          top_p: 0.5
+  - key: user
+    override:
+      title: openai_chat 接受 user
+      extra:
+        openai_chat:
+          user: gwprobe
+  - key: verbosity
+    override:
+      title: openai_chat 接受 verbosity
+      extra:
+        openai_chat:
+          verbosity: low
+  - key: verbosity-medium
+    override:
+      title: openai_chat 接受 verbosity=medium
+      extra:
+        openai_chat:
+          verbosity: medium
+  - key: verbosity-high
+    override:
+      title: openai_chat 接受 verbosity=high
+      extra:
+        openai_chat:
+          verbosity: high
+  - key: web-search-options
+    override:
+      title: openai_chat 接受 web_search_options
+      extra:
+        openai_chat:
+          web_search_options: {}

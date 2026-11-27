@@ -1,0 +1,1031 @@
+id: deepseek-direct
+title: deepseek-direct
+family: deepseek
+model_family: deepseek
+verified: true
+notes: learned from target "deepseek" at 2026-11-27T03:57:21.314Z
+rules:
+  - id: anchor.fox.input_tokens
+    signal: anchor.fox.input_tokens
+    op: eq
+    value: 46
+    weight: 4
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anchor.fox.input_tokens.chat
+    signal: anchor.fox.input_tokens.chat
+    op: eq
+    value: 46
+    weight: 4
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anchor.fox.input_tokens.responses
+    signal: anchor.fox.input_tokens.responses
+    op: eq
+    value: 46
+    weight: 4
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.code
+    signal: anthropic_messages.err.code
+    op: eq
+    value: invalid_request_error
+    weight: 2
+    verified: true
+    why: measured on 2 probe(s)
+  - id: anthropic_messages.err.message.AUTO-ant-thinking-between-tools
+    signal: anthropic_messages.err.message.AUTO-ant-thinking-between-tools
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: thinking.type:
+      unknown variant `between_tools`, expected one of `adaptive`, `enabled`,
+      `disabled` at line 1 column 148 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-advisor-20260301
+    signal: anthropic_messages.err.message.AUTO-tool-ant-advisor-20260301
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `advisor_20260301`, expected one of `web_search_20250305`,
+      `web_search_20260209`, `deepseek_web_search`, `deepseek_read_url` at line
+      1 column 195 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-bash-20241022
+    signal: anthropic_messages.err.message.AUTO-tool-ant-bash-20241022
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `bash_20241022`, expected one of `web_search_20250305`,
+      `web_search_20260209`, `deepseek_web_search`, `deepseek_read_url` at line
+      1 column 162 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-bash-20250124
+    signal: anthropic_messages.err.message.AUTO-tool-ant-bash-20250124
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `bash_20250124`, expected one of `web_search_20250305`,
+      `web_search_20260209`, `deepseek_web_search`, `deepseek_read_url` at line
+      1 column 162 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-browser-toolset-20260801
+    signal: anthropic_messages.err.message.AUTO-tool-ant-browser-toolset-20260801
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `browser_toolset_20260801`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 159 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-code-execution-20250522
+    signal: anthropic_messages.err.message.AUTO-tool-ant-code-execution-20250522
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `code_execution_20250522`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 182 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-code-execution-20250825
+    signal: anthropic_messages.err.message.AUTO-tool-ant-code-execution-20250825
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `code_execution_20250825`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 182 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-code-execution-20260120
+    signal: anthropic_messages.err.message.AUTO-tool-ant-code-execution-20260120
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `code_execution_20260120`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 182 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-code-execution-20260521
+    signal: anthropic_messages.err.message.AUTO-tool-ant-code-execution-20260521
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `code_execution_20260521`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 182 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-computer-20241022
+    signal: anthropic_messages.err.message.AUTO-tool-ant-computer-20241022
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `computer_20241022`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 213 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-computer-20250124
+    signal: anthropic_messages.err.message.AUTO-tool-ant-computer-20250124
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `computer_20250124`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 213 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-computer-20251124
+    signal: anthropic_messages.err.message.AUTO-tool-ant-computer-20251124
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `computer_20251124`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 213 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-computer-toolset-20260801
+    signal: anthropic_messages.err.message.AUTO-tool-ant-computer-toolset-20260801
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `computer_toolset_20260801`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 160 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-mcp-toolset
+    signal: anthropic_messages.err.message.AUTO-tool-ant-mcp-toolset
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `mcp_toolset`, expected one of `web_search_20250305`,
+      `web_search_20260209`, `deepseek_web_search`, `deepseek_read_url` at line
+      1 column 174 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-memory-20250818
+    signal: anthropic_messages.err.message.AUTO-tool-ant-memory-20250818
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `memory_20250818`, expected one of `web_search_20250305`,
+      `web_search_20260209`, `deepseek_web_search`, `deepseek_read_url` at line
+      1 column 166 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-text-editor-20241022
+    signal: anthropic_messages.err.message.AUTO-tool-ant-text-editor-20241022
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `text_editor_20241022`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 183 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-text-editor-20250124
+    signal: anthropic_messages.err.message.AUTO-tool-ant-text-editor-20250124
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `text_editor_20250124`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 183 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-text-editor-20250429
+    signal: anthropic_messages.err.message.AUTO-tool-ant-text-editor-20250429
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `text_editor_20250429`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 192 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-text-editor-20250728
+    signal: anthropic_messages.err.message.AUTO-tool-ant-text-editor-20250728
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `text_editor_20250728`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 192 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-tool-search-tool-bm25-20251119
+    signal: anthropic_messages.err.message.AUTO-tool-ant-tool-search-tool-bm25-20251119
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `<id>`, expected one of `web_search_20250305`,
+      `web_search_20260209`, `deepseek_web_search`, `deepseek_read_url` at line
+      1 column 196 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-tool-search-tool-regex-20251119
+    signal: anthropic_messages.err.message.AUTO-tool-ant-tool-search-tool-regex-20251119
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `<id>`, expected one of `web_search_20250305`,
+      `web_search_20260209`, `deepseek_web_search`, `deepseek_read_url` at line
+      1 column 198 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-web-fetch-20250910
+    signal: anthropic_messages.err.message.AUTO-tool-ant-web-fetch-20250910
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `web_fetch_20250910`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 172 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-web-fetch-20260209
+    signal: anthropic_messages.err.message.AUTO-tool-ant-web-fetch-20260209
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `web_fetch_20260209`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 172 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-web-fetch-20260309
+    signal: anthropic_messages.err.message.AUTO-tool-ant-web-fetch-20260309
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `web_fetch_20260309`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 172 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-web-fetch-20260318
+    signal: anthropic_messages.err.message.AUTO-tool-ant-web-fetch-20260318
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `web_fetch_20260318`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 172 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.AUTO-tool-ant-web-search-20260318
+    signal: anthropic_messages.err.message.AUTO-tool-ant-web-search-20260318
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: tools[0]:
+      unknown variant `web_search_20260318`, expected one of
+      `web_search_20250305`, `web_search_20260209`, `deepseek_web_search`,
+      `deepseek_read_url` at line 1 column 174 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.ID-ant-batches
+    signal: anthropic_messages.err.message.ID-ant-batches
+    op: eq
+    value: "Not Found (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.ID-ant-count-tokens
+    signal: anthropic_messages.err.message.ID-ant-count-tokens
+    op: eq
+    value: "Not Found (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.ID-ant-err-bad-image
+    signal: anthropic_messages.err.message.ID-ant-err-bad-image
+    op: eq
+    value: "messages.0.content.0: You have uploaded an unsupported image. Please
+      make sure your image is valid and in a supported image format.
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.ID-ant-err-bad-model
+    signal: anthropic_messages.err.message.ID-ant-err-bad-model
+    op: eq
+    value: "The supported API model names are deepseek-flash, deepseek-v4-pro, but
+      you passed gwprobe-no-such-model. (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.ID-ant-err-bad-role
+    signal: anthropic_messages.err.message.ID-ant-err-bad-role
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type:
+      messages[0].role: unknown variant `wizard`, expected one of `user`,
+      `assistant`, `system`, `latest_reminder` at line 1 column 70 (request_id:
+      <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.ID-ant-err-bad-tool-name
+    signal: anthropic_messages.err.message.ID-ant-err-bad-tool-name
+    op: eq
+    value: "Invalid 'tools[0].name': string does not match pattern. Expected a
+      string that matches the pattern '^[a-zA-Z0-9_-]+$'. (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.ID-ant-err-no-messages
+    signal: anthropic_messages.err.message.ID-ant-err-no-messages
+    op: eq
+    value: "messages: at least one message is required (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.LIM-image-edge
+    signal: anthropic_messages.err.message.LIM-image-edge
+    op: eq
+    value: "messages.0.content.0: The image is too large to process: its width and
+      height must each be at most 8192 pixels. (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.LIM-images-count
+    signal: anthropic_messages.err.message.LIM-images-count
+    op: eq
+    value: "messages.0.content.600: Too many images: max 600 images per request, got
+      601 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.LIM-pdf-pages
+    signal: anthropic_messages.err.message.LIM-pdf-pages
+    op: eq
+    value: "messages.0.content.0.source: only `file` and `text` document sources are
+      supported; upload the document through the Files API (purpose 'user_data'
+      for plain-text files, 'text_recognition' or 'rich_layout_recognition' for
+      PDF and Office documents) and reference its file_id (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.LIM-stop-seqs
+    signal: anthropic_messages.err.message.LIM-stop-seqs
+    op: eq
+    value: "Stop string array too long: 17 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.LIM-temperature
+    signal: anthropic_messages.err.message.LIM-temperature
+    op: eq
+    value: "Invalid temperature value, the valid range of temperature is [0, 2]
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.err.message.LIM-tool-name-len
+    signal: anthropic_messages.err.message.LIM-tool-name-len
+    op: eq
+    value: "Invalid 'tools[0].name': string too long. Expected a string with maximum
+      length 128, but got a string with length 129 instead. (request_id:
+      <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: anthropic_messages.hdr.server
+    signal: anthropic_messages.hdr.server
+    op: eq
+    value: elb
+    weight: 3
+    verified: true
+    why: measured on 140 probe(s) (header value shape)
+  - id: anthropic_messages.hdr.via
+    signal: anthropic_messages.hdr.via
+    op: eq
+    value: 1.1 e6857984c37d
+    weight: 3
+    verified: true
+    why: measured on 140 probe(s) (header value shape)
+  - id: anthropic_messages.hdr.x-amz-cf-pop
+    signal: anthropic_messages.hdr.x-amz-cf-pop
+    op: eq
+    value: LAX53-P6
+    weight: 3
+    verified: true
+    why: measured on 140 probe(s) (header value shape)
+  - id: anthropic_messages.resp.keys
+    signal: anthropic_messages.resp.keys
+    op: eq
+    value:
+      - content
+      - id
+      - model
+      - role
+      - stop_reason
+      - stop_sequence
+      - type
+      - usage
+    weight: 1
+    verified: true
+    why: measured on 99 probe(s)
+  - id: anthropic_messages.resp.reasoning_field
+    signal: anthropic_messages.resp.reasoning_field
+    op: eq
+    value: thinking
+    weight: 2
+    verified: true
+    why: measured on 98 probe(s)
+  - id: anthropic_messages.resp.tool_id_head
+    signal: anthropic_messages.resp.tool_id_head
+    op: eq
+    value: call_00
+    weight: 3
+    verified: true
+    why: measured on 3 probe(s)
+  - id: limit.images.max
+    signal: limit.images.max
+    op: eq
+    value: 600
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.images.max_bytes
+    signal: limit.images.max_bytes
+    op: eq
+    value: 14000000
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.images.max_bytes.bounded
+    signal: limit.images.max_bytes.bounded
+    op: eq
+    value: at_least_max
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.images.max_edge
+    signal: limit.images.max_edge
+    op: eq
+    value: 8192
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.images.max_edge.bounded
+    signal: limit.images.max_edge.bounded
+    op: eq
+    value: exact
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.images.max.bounded
+    signal: limit.images.max.bounded
+    op: eq
+    value: exact
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.max_tokens.max.reject_message
+    signal: limit.max_tokens.max.reject_message
+    op: eq
+    value: "Invalid max_tokens value, the valid range of max_tokens is [1, 393216]
+      (request_id: <uuid>)"
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.messages.max
+    signal: limit.messages.max
+    op: eq
+    value: 20000
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.messages.max.bounded
+    signal: limit.messages.max.bounded
+    op: eq
+    value: at_least_max
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.pdf.max_pages.bounded
+    signal: limit.pdf.max_pages.bounded
+    op: eq
+    value: below_min
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.schema.anyof.reject_message
+    signal: limit.schema.anyof.reject_message
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.schema.depth.reject_message
+    signal: limit.schema.depth.reject_message
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.schema.enum_chars.reject_message
+    signal: limit.schema.enum_chars.reject_message
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.schema.enum_size.reject_message
+    signal: limit.schema.enum_size.reject_message
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.schema.properties.reject_message
+    signal: limit.schema.properties.reject_message
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.stop.max.reject_message
+    signal: limit.stop.max.reject_message
+    op: eq
+    value: "Stop string array too long: 17 (request_id: <uuid>)"
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.temperature.max_x10
+    signal: limit.temperature.max_x10
+    op: eq
+    value: 20
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.temperature.max_x10.bounded
+    signal: limit.temperature.max_x10.bounded
+    op: eq
+    value: exact
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.temperature.max_x10.reject_message
+    signal: limit.temperature.max_x10.reject_message
+    op: eq
+    value: "Invalid temperature value, the valid range of temperature is [0, 2]
+      (request_id: <uuid>)"
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.tools.description_max_len
+    signal: limit.tools.description_max_len
+    op: eq
+    value: 400000
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.tools.description_max_len.bounded
+    signal: limit.tools.description_max_len.bounded
+    op: eq
+    value: at_least_max
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.tools.max
+    signal: limit.tools.max
+    op: eq
+    value: 2048
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.tools.max.bounded
+    signal: limit.tools.max.bounded
+    op: eq
+    value: at_least_max
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.tools.name_max_len
+    signal: limit.tools.name_max_len
+    op: eq
+    value: 128
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.tools.schema_enum_size
+    signal: limit.tools.schema_enum_size
+    op: eq
+    value: 5000
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: limit.tools.schema_enum_size.bounded
+    signal: limit.tools.schema_enum_size.bounded
+    op: eq
+    value: at_least_max
+    weight: 5
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.code
+    signal: openai_chat.err.code
+    op: eq
+    value: invalid_request_error
+    weight: 2
+    verified: true
+    why: measured on 18 probe(s)
+  - id: openai_chat.err.envelope
+    signal: openai_chat.err.envelope
+    op: eq
+    value: openai
+    weight: 2
+    verified: true
+    why: measured on 18 probe(s)
+  - id: openai_chat.err.message.AUTO-oai-chat-top-logprobs
+    signal: openai_chat.err.message.AUTO-oai-chat-top-logprobs
+    op: eq
+    value: "Invalid top_logprobs and logprobs value, logprobs must be set to true if
+      top_logprobs is used. (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.ID-oai-err-bad-image-url
+    signal: openai_chat.err.message.ID-oai-err-bad-image-url
+    op: eq
+    value: ".messages[0].content[0]: Unsupported image_url format (request_id:
+      <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.ID-oai-err-bad-model
+    signal: openai_chat.err.message.ID-oai-err-bad-model
+    op: eq
+    value: "The supported API model names are deepseek-flash, deepseek-v4-pro, but
+      you passed gwprobe-no-such-model. (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.ID-oai-err-bad-role
+    signal: openai_chat.err.message.ID-oai-err-bad-role
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type:
+      messages[0].role: unknown variant `wizard`, expected one of `system`,
+      `developer`, `user`, `assistant`, `tool`, `latest_reminder` at line 1
+      column 54 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.ID-oai-err-bad-tool-name
+    signal: openai_chat.err.message.ID-oai-err-bad-tool-name
+    op: eq
+    value: "Invalid 'tools[0].function.name': string does not match pattern.
+      Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.ID-oai-err-n-huge
+    signal: openai_chat.err.message.ID-oai-err-n-huge
+    op: eq
+    value: "Failed to deserialize the JSON body into the target type: n: invalid
+      value: integer `1000`, expected u8 at line 1 column 133 (request_id:
+      <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.ID-oai-err-temperature
+    signal: openai_chat.err.message.ID-oai-err-temperature
+    op: eq
+    value: "Invalid temperature value, the valid range of temperature is [0, 2]
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-image-edge
+    signal: openai_chat.err.message.LIM-image-edge
+    op: eq
+    value: ".messages[0].content[1]: The image is too large to process: its width
+      and height must each be at most 8192 pixels. (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-images-count
+    signal: openai_chat.err.message.LIM-images-count
+    op: eq
+    value: ".messages[0]: Too many images: max 600 images per request, got 601
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-pdf-pages
+    signal: openai_chat.err.message.LIM-pdf-pages
+    op: eq
+    value: ".messages[0].content[1]: file must have a file_id or file_data
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-schema-anyof
+    signal: openai_chat.err.message.LIM-schema-anyof
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-schema-depth
+    signal: openai_chat.err.message.LIM-schema-depth
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-schema-enum-chars
+    signal: openai_chat.err.message.LIM-schema-enum-chars
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-schema-enum-size
+    signal: openai_chat.err.message.LIM-schema-enum-size
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-schema-properties
+    signal: openai_chat.err.message.LIM-schema-properties
+    op: eq
+    value: "This response_format type is unavailable now (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-stop-seqs
+    signal: openai_chat.err.message.LIM-stop-seqs
+    op: eq
+    value: "Stop string array too long: 17 (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-temperature
+    signal: openai_chat.err.message.LIM-temperature
+    op: eq
+    value: "Invalid temperature value, the valid range of temperature is [0, 2]
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.message.LIM-tool-name-len
+    signal: openai_chat.err.message.LIM-tool-name-len
+    op: eq
+    value: "Invalid 'tools[0].function.name': string too long. Expected a string
+      with maximum length 128, but got a string with length 129 instead.
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_chat.err.type
+    signal: openai_chat.err.type
+    op: eq
+    value: invalid_request_error
+    weight: 2
+    verified: true
+    why: measured on 18 probe(s)
+  - id: openai_chat.hdr.server
+    signal: openai_chat.hdr.server
+    op: eq
+    value: elb
+    weight: 3
+    verified: true
+    why: measured on 64 probe(s) (header value shape)
+  - id: openai_chat.hdr.via
+    signal: openai_chat.hdr.via
+    op: eq
+    value: 1.1 e6857984c37d
+    weight: 3
+    verified: true
+    why: measured on 64 probe(s) (header value shape)
+  - id: openai_chat.hdr.x-amz-cf-pop
+    signal: openai_chat.hdr.x-amz-cf-pop
+    op: eq
+    value: LAX53-P6
+    weight: 3
+    verified: true
+    why: measured on 64 probe(s) (header value shape)
+  - id: openai_chat.resp.keys
+    signal: openai_chat.resp.keys
+    op: eq
+    value:
+      - choices
+      - created
+      - id
+      - model
+      - object
+      - system_fingerprint
+      - usage
+    weight: 1
+    verified: true
+    why: measured on 45 probe(s)
+  - id: openai_chat.resp.reasoning_field
+    signal: openai_chat.resp.reasoning_field
+    op: eq
+    value: reasoning_content
+    weight: 2
+    verified: true
+    why: measured on 44 probe(s)
+  - id: openai_chat.resp.tool_id_head
+    signal: openai_chat.resp.tool_id_head
+    op: eq
+    value: call_00
+    weight: 3
+    verified: true
+    why: measured on 3 probe(s)
+  - id: openai_responses.err.code
+    signal: openai_responses.err.code
+    op: eq
+    value: invalid_request_error
+    weight: 2
+    verified: true
+    why: measured on 7 probe(s)
+  - id: openai_responses.err.envelope
+    signal: openai_responses.err.envelope
+    op: eq
+    value: openai
+    weight: 2
+    verified: true
+    why: measured on 7 probe(s)
+  - id: openai_responses.err.message.AUTO-tool-oai-resp-custom
+    signal: openai_responses.err.message.AUTO-tool-oai-resp-custom
+    op: eq
+    value: "Unsupported custom tool: 'gwprobe'. Only 'apply_patch' is supported.
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_responses.err.message.ID-resp-get-missing
+    signal: openai_responses.err.message.ID-resp-get-missing
+    op: eq
+    value: "Not Found (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_responses.err.message.LIM-image-edge
+    signal: openai_responses.err.message.LIM-image-edge
+    op: eq
+    value: "input[0].content[1]: The image is too large to process: its width and
+      height must each be at most 8192 pixels. (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_responses.err.message.LIM-images-count
+    signal: openai_responses.err.message.LIM-images-count
+    op: eq
+    value: "input[0]: Too many images: max 600 images per request, got 601
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_responses.err.message.LIM-max-tokens
+    signal: openai_responses.err.message.LIM-max-tokens
+    op: eq
+    value: "Invalid max_tokens value, the valid range of max_tokens is [1, 393216]
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_responses.err.message.LIM-pdf-pages
+    signal: openai_responses.err.message.LIM-pdf-pages
+    op: eq
+    value: "input[0].content[1]: file_data only accepts images; upload documents and
+      text files through the Files API (purpose 'user_data' for plain text,
+      'text_recognition' or 'rich_layout_recognition' for PDF and Office) and
+      reference them with file_id (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_responses.err.message.LIM-temperature
+    signal: openai_responses.err.message.LIM-temperature
+    op: eq
+    value: "Invalid temperature value, the valid range of temperature is [0, 2]
+      (request_id: <uuid>)"
+    weight: 1
+    verified: true
+    why: measured on 1 probe(s)
+  - id: openai_responses.hdr.server
+    signal: openai_responses.hdr.server
+    op: eq
+    value: elb
+    weight: 3
+    verified: true
+    why: measured on 57 probe(s) (header value shape)
+  - id: openai_responses.hdr.via
+    signal: openai_responses.hdr.via
+    op: eq
+    value: 1.1 e6857984c37d
+    weight: 3
+    verified: true
+    why: measured on 57 probe(s) (header value shape)
+  - id: openai_responses.hdr.x-amz-cf-pop
+    signal: openai_responses.hdr.x-amz-cf-pop
+    op: eq
+    value: LAX53-P6
+    weight: 3
+    verified: true
+    why: measured on 57 probe(s) (header value shape)
+  - id: openai_responses.resp.keys
+    signal: openai_responses.resp.keys
+    op: eq
+    value:
+      - background
+      - completed_at
+      - content_filters
+      - created_at
+      - error
+      - frequency_penalty
+      - id
+      - incomplete_details
+      - instructions
+      - max_output_tokens
+      - max_tool_calls
+      - metadata
+      - model
+      - moderation
+      - object
+      - output
+      - parallel_tool_calls
+      - presence_penalty
+      - previous_response_id
+      - prompt_cache_key
+      - prompt_cache_retention
+      - reasoning
+      - safety_identifier
+      - service_tier
+      - status
+      - store
+      - temperature
+      - text
+      - tool_choice
+      - tools
+      - top_logprobs
+      - top_p
+      - truncation
+      - usage
+      - user
+    weight: 1
+    verified: true
+    why: measured on 50 probe(s)
+  - id: openai_responses.resp.reasoning_field
+    signal: openai_responses.resp.reasoning_field
+    op: eq
+    value: reasoning_item
+    weight: 2
+    verified: true
+    why: measured on 48 probe(s)
+  - id: openai_responses.resp.tool_id_head
+    signal: openai_responses.resp.tool_id_head
+    op: eq
+    value: call_00
+    weight: 3
+    verified: true
+    why: measured on 4 probe(s)
+  - id: openai_responses.resp.usage_keys
+    signal: openai_responses.resp.usage_keys
+    op: eq
+    value:
+      - input_tokens
+      - input_tokens_details
+      - output_tokens
+      - output_tokens_details
+      - total_tokens
+    weight: 2
+    verified: true
+    why: measured on 50 probe(s)
+  - id: hdr.x-amz-cf-id
+    signal: "*.hdr.x-amz-cf-id"
+    op: present
+    weight: 3
+    verified: true
+    why: header observed in a response of this source
+  - id: hdr.x-amz-cf-pop
+    signal: "*.hdr.x-amz-cf-pop"
+    op: present
+    weight: 3
+    verified: true
+    why: header observed in a response of this source
+  - id: hdr.x-cache
+    signal: "*.hdr.x-cache"
+    op: present
+    weight: 3
+    verified: true
+    why: header observed in a response of this source
+  - id: hdr.x-ds-trace-id
+    signal: "*.hdr.x-ds-trace-id"
+    op: present
+    weight: 3
+    verified: true
+    why: header observed in a response of this source

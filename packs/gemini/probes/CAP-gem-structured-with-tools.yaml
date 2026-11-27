@@ -1,0 +1,20 @@
+id: CAP-gem-structured-with-tools
+group: CAP
+title: 结构化输出 + 函数调用同时声明：不被拒绝
+capability: gemini.structured_output_with_tools
+cost: low
+oracle: [shape, baseline_diff]
+protocols: [gemini_generate]
+mock_script: text_only
+request:
+  messages:
+    - { role: user, content: "What is the weather in Paris? Use the function." }
+  max_tokens: 512
+  tools:
+    - { name: get_weather, description: Get the weather for a city., parameters: { type: object, properties: { city: { type: string } }, required: [city] } }
+extra:
+  gemini_generate:
+    generationConfig:
+      responseMimeType: application/json
+      responseJsonSchema: { type: object, properties: { answer: { type: string } }, required: [answer] }
+expect: { ok: true }

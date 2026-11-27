@@ -1,0 +1,16 @@
+id: EP-gem-interactions
+group: EP
+title: POST /v1beta/interactions 是否存在
+capability: gemini.interactions_api
+cost: zero
+oracle: [shape]
+protocols: [gemini_generate]
+request:
+  messages:
+    - { role: user, content: "-" }
+http:
+  method: POST
+  path: /v1beta/interactions
+  body: { model: "{model}", input: hello }
+signals:
+  - { id: ep.gem-interactions.status, from: status }

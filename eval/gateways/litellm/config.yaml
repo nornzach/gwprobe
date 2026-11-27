@@ -1,0 +1,16 @@
+# LiteLLM 代理：把同一个 DeepSeek 以两种方式暴露出来，用来区分"转换"与"透传"：
+#   ds-oai   ：走 OpenAI Chat 兼容端点（Anthropic / Responses 入站都需要 LiteLLM 自己转换）
+#   ds-anth  ：走 DeepSeek 的 Anthropic 端点（/v1/messages 入站可以原样透传）
+model_list:
+  - model_name: ds-oai
+    litellm_params:
+      model: openai/deepseek-flash
+      api_base: http://up-litellm-oai:9001/v1
+      api_key: os.environ/DEEPSEEK_API_KEY
+  - model_name: ds-anth
+    litellm_params:
+      model: anthropic/deepseek-flash
+      api_base: http://up-litellm-anth:9002
+      api_key: os.environ/DEEPSEEK_API_KEY
+general_settings:
+  master_key: sk-litellm-test

@@ -1,0 +1,29 @@
+# CLIProxyAPI v8：同一个 DeepSeek 暴露成两个模型，用来区分"转换"与"透传"：
+#   ds-oai   ：openai-compatibility 上游（Anthropic / Responses 入站由 CLIProxyAPI 转换成 Chat）
+#   ds-anth  ：claude 组的 Anthropic Messages 上游（指向 DeepSeek 的 Anthropic 端点）
+# __KEY__ 在启动时替换，真实 key 不写进仓库。
+config-version: 8
+server:
+  host: ""
+  port: 8317
+access:
+  api-keys:
+    - "sk-cpa-test"
+api-keys:
+  openai-compatibility:
+    - name: deepseek
+      base-url: http://up-cpa-oai:9001/v1
+      keys:
+        - api-key: "__KEY__"
+      models:
+        - name: deepseek-flash
+          alias: ds-oai
+  claude:
+    - name: deepseek-anthropic
+      base-url: http://up-cpa-anth:9002
+      keys:
+        - api-key: "__KEY__"
+      models:
+        - name: deepseek-flash
+          alias: ds-anth
+          is-compat: true

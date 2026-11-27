@@ -1,0 +1,331 @@
+// OpenAI Chat Completions 适配器。
+// 基线要点：arguments 是 JSON 字符串；流式 tool_calls 只有 index 必有，id/name 只出现在首片；
+// include_usage 时 [DONE] 前有一个 choices:[] 的 usage chunk。
+import { resultText, type Resolver } from "../sim.ts";
+import type { Finish, Obj, ResponseIR, SemanticRequest, SemanticTool, SseEvent } from "../types.ts";
+import { clone, compressTokens, flipLastChar, isObj, truncate, tryJson } from "../util.ts";
+import { type Adapter, charLen, errorIR, lastUserText, makeToolCall, normalizeChoice, textOf, usageMetrics } from "./common.ts";
+
+const FINISH: Record<string, Finish> = {
+  stop: "stop",
+  length: "length",
+  tool_calls: "tool_call",
+  function_call: "tool_call",
+  content_filter: "content_filter",
+};
+
+const REASONING_FIELDS = ["reasoning_content", "reasoning", "reasoning_details"];
+
+function renderTools(tools: SemanticTool[]): any[] {
+  return tools.map((t) => ({
+    type: "function",
+    function: {
+      name: t.name,
+      ...(t.description ? { description: t.description } : {}),
+      parameters: t.parameters,
+      ...(t.strict !== undefined ? { strict: t.strict } : {}),
+    },
+  }));
+}
+
+export const openaiChat: Adapter = {
+  protocol: "openai_chat",
+  pathFor: () => "/v1/chat/completions",
+
+  authHeaders: (key) => ({ authorization: `Bearer ${key}` }),
+
+  renderTools,
+
+  render(req: SemanticRequest, model: string): Obj {
+    const messages: Obj[] = [];
+    if (req.system) messages.push({ role: "system", content: req.system });
+    for (const m of req.messages) messages.push({ role: m.role, content: m.content });
+    const body: Obj = { model, messages };
+    // 官方当前字段；部分网关只认 max_tokens，这本身就是一个可观测差异
+    if (req.max_tokens) body[req.max_tokens_field ?? "max_completion_tokens"] = req.max_tokens;
+    const tools = [...(req.tools?.length ? renderTools(req.tools) : []), ...(req.raw_tools?.openai_chat ?? [])];
+    if (tools.length) body.tools = tools;
+    if (req.tool_choice) {
+      body.tool_choice =
+        typeof req.tool_choice === "string"
+          ? req.tool_choice
+          : { type: "function", function: { name: req.tool_choice.name } };
+    }
+    if (req.parallel_tool_calls !== undefined) body.parallel_tool_calls = req.parallel_tool_calls;
+    if (req.response_format) {
+      const rf = req.response_format;
+      body.response_format = { type: "json_schema", json_schema: { name: rf.name, schema: rf.schema, strict: rf.strict ?? true } };
+    }
+    if (req.reasoning) {
+      if (req.reasoning.mode === "off") body.reasoning_effort = "none";
+      else if (req.reasoning.effort) body.reasoning_effort = req.reasoning.effort;
+    }
+    if (req.stop) body.stop = req.stop;
+    if (req.temperature !== undefined) body.temperature = req.temperature;
+    if (req.top_p !== undefined) body.top_p = req.top_p;
+    if (req.stream) {
+      body.stream = true;
+      if (req.include_usage) body.stream_options = { include_usage: true };
+    }
+    return body;
+  },
+
+  parse(status, body): ResponseIR {
+    if (status < 200 || status >= 300 || !isObj(body)) return errorIR("openai_chat", status, body);
+    const ch = body.choices?.[0] ?? {};
+    const msg = ch.message ?? {};
+    // 字段存在即记录（是指纹）；有内容才算 reasoning_present
+    const reasoning_field = REASONING_FIELDS.find((f) => msg[f] !== undefined && msg[f] !== null);
+    const reasoningVal = reasoning_field ? msg[reasoning_field] : undefined;
+    const reasoning_chars = charLen(reasoningVal);
+    const tool_calls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : []).map((tc: Obj) =>
+      tc.type === "custom" || (tc.custom && !tc.function)
+        ? makeToolCall(tc.id, tc.custom?.name, tc.custom?.input, { custom: true })
+        : makeToolCall(tc.id, tc.function?.name, tc.function?.arguments, { signature: tc.extra_content?.google?.thought_signature }),
+    );
+    const annotations: Obj[] = Array.isArray(msg.annotations) ? msg.annotations : [];
+    return {
+      protocol: "openai_chat",
+      status,
+      ok: true,
+      text: textOf(msg.content) ?? "",
+      reasoning_present: reasoning_chars > 0,
+      reasoning_field,
+      reasoning_chars,
+      tool_calls,
+      server_tools: annotations.some((a) => a.type === "url_citation") ? ["web_search"] : [],
+      citations: annotations.filter((a) => a.type === "url_citation").length,
+      finish: ch.finish_reason ? (FINISH[ch.finish_reason] ?? "other") : undefined,
+      finish_raw: ch.finish_reason ?? undefined,
+      usage: body.usage ?? undefined,
+      metrics: usageMetrics("openai_chat", body.usage),
+      body,
+    };
+  },
+
+  parseStream(status, events: SseEvent[]): ResponseIR {
+    const v: string[] = [];
+    const w: string[] = [];
+    const toks: string[] = [];
+    const calls = new Map<number, { id?: string; name?: string; args: string; sig?: string; deltas: number }>();
+    let text = "";
+    let done = false;
+    let usage: Obj | undefined;
+    let usageChunks = 0;
+    let finishRaw: string | undefined;
+    let finishCount = 0;
+    let reasoningField: string | undefined;
+    let sawReasoningKey: string | undefined;
+    let reasoningText = "";
+    const annotations: Obj[] = [];
+    let head: Obj = {};
+
+    for (const ev of events) {
+      if (done) v.push("data received after [DONE]");
+      if (ev.data === "[DONE]") {
+        done = true;
+        toks.push("D");
+        continue;
+      }
+      const p = tryJson(ev.data);
+      if (!p.ok) {
+        v.push(`non-JSON data line: ${truncate(ev.data, 60)}`);
+        continue;
+      }
+      const c = p.value;
+      if (isObj(c.error)) {
+        toks.push("E");
+        v.push(`error object inside stream: ${truncate(JSON.stringify(c.error), 120)}`);
+        continue;
+      }
+      if (!head.id) head = { id: c.id, created: c.created, model: c.model, system_fingerprint: c.system_fingerprint };
+      if (c.object && c.object !== "chat.completion.chunk") v.push(`chunk object is "${c.object}"`);
+      const choices: Obj[] = Array.isArray(c.choices) ? c.choices : [];
+      if (isObj(c.usage)) {
+        usage = c.usage;
+        usageChunks++;
+        toks.push("U");
+        if (choices.length) w.push("usage arrived on a chunk with non-empty choices");
+      }
+      for (const chc of choices) {
+        const d = chc.delta ?? {};
+        if (d.role) toks.push("R");
+        if (Array.isArray(d.annotations)) annotations.push(...d.annotations);
+        if (typeof d.content === "string" && d.content.length) {
+          text += d.content;
+          toks.push("T");
+        }
+        for (const f of REASONING_FIELDS) {
+          if (d[f] !== undefined && d[f] !== null) sawReasoningKey ??= f;
+          if (typeof d[f] === "string" && d[f].length) {
+            reasoningField = f;
+            reasoningText += d[f];
+            if (text.length) w.push("reasoning delta arrived after answer text");
+            toks.push("Th");
+          }
+        }
+        for (const tc of Array.isArray(d.tool_calls) ? d.tool_calls : []) {
+          if (typeof tc.index !== "number") {
+            v.push("tool_call delta without index");
+            continue;
+          }
+          let cur = calls.get(tc.index);
+          if (!cur) {
+            cur = { args: "", deltas: 0 };
+            calls.set(tc.index, cur);
+            toks.push(`S${tc.index}`);
+            if (!tc.id) v.push(`tool_call[${tc.index}] first delta has no id`);
+            if (!tc.function?.name) v.push(`tool_call[${tc.index}] first delta has no function.name`);
+          } else {
+            if (tc.id && cur.id && tc.id !== cur.id) v.push(`tool_call[${tc.index}] id changed mid-stream`);
+            else if (tc.id) w.push(`tool_call[${tc.index}] id repeated on a later delta`);
+            if (tc.function?.name && cur.name && tc.function.name !== cur.name) {
+              v.push(`tool_call[${tc.index}] function.name changed mid-stream`);
+            }
+          }
+          cur.deltas++;
+          cur.id ??= tc.id;
+          if (tc.function?.name) cur.name ??= tc.function.name;
+          cur.sig ??= tc.extra_content?.google?.thought_signature;
+          const a = tc.function?.arguments;
+          if (typeof a === "string") {
+            if (a.length) toks.push(`A${tc.index}`);
+            cur.args += a;
+          } else if (a !== undefined && a !== null) {
+            v.push(`tool_call[${tc.index}] arguments delta is ${typeof a}, expected string`);
+          }
+        }
+        if (chc.finish_reason) {
+          finishCount++;
+          finishRaw = chc.finish_reason;
+          toks.push("F");
+        }
+      }
+    }
+
+    if (!done) v.push("missing [DONE] sentinel");
+    if (finishCount === 0) v.push("no finish_reason in stream");
+    if (finishCount > 1) v.push(`finish_reason emitted ${finishCount} times`);
+    if (usageChunks > 1) v.push(`${usageChunks} usage chunks (expected at most 1)`);
+    const idx = [...calls.keys()].sort((a, b) => a - b);
+    if (idx.some((n, i) => n !== i)) v.push(`tool_call indices not contiguous from 0: ${idx.join(",")}`);
+    for (const [i, c] of calls) {
+      if (c.args !== "" && !tryJson(c.args).ok && finishRaw !== "length") v.push(`tool_call[${i}] concatenated arguments are not valid JSON`);
+    }
+
+    const message: Obj = { role: "assistant", content: text || null };
+    if (annotations.length) message.annotations = annotations;
+    if (reasoningField) message[reasoningField] = reasoningText;
+    else if (sawReasoningKey) message[sawReasoningKey] = "";
+    if (calls.size) {
+      message.tool_calls = idx.map((i) => {
+        const c = calls.get(i)!;
+        return {
+          id: c.id,
+          type: "function",
+          function: { name: c.name, arguments: c.args },
+          ...(c.sig ? { extra_content: { google: { thought_signature: c.sig } } } : {}),
+        };
+      });
+    }
+    const body = { ...head, object: "chat.completion", choices: [{ index: 0, message, finish_reason: finishRaw ?? null }], usage };
+    const ir = openaiChat.parse(status, body);
+    ir.stream = { grammar: compressTokens(toks), violations: v, warnings: w, events: events.length, done_sentinel: done, usage_chunks: usageChunks };
+    return ir;
+  },
+
+  nextTurn(prev, ir, resolve: Resolver, opts = {}) {
+    const body = clone(prev);
+    const msg: Obj = clone(ir.body?.choices?.[0]?.message ?? {});
+    const m: Obj = { role: "assistant", content: msg.content ?? null };
+    const rf = ir.reasoning_field ?? "reasoning_content";
+    const rtext = typeof msg[rf] === "string" ? msg[rf] : "";
+    switch (opts.reasoning_replay ?? "real") {
+      case "real":
+        if (msg.reasoning_content) m.reasoning_content = msg.reasoning_content;
+        break;
+      case "empty":
+        m.reasoning_content = "";
+        break;
+      case "as_text":
+        if (rtext) m.content = `<thinking>${rtext}</thinking>${typeof m.content === "string" ? m.content : ""}`;
+        break;
+      default:
+        break;
+    }
+    let applied = false;
+    if (Array.isArray(msg.tool_calls)) {
+      m.tool_calls = msg.tool_calls;
+      for (const tc of m.tool_calls) {
+        const g = tc.extra_content?.google;
+        if (!g?.thought_signature) continue;
+        if (opts.mutate === "tamper_signature") g.thought_signature = flipLastChar(g.thought_signature);
+        if (opts.mutate === "drop_signature") delete tc.extra_content;
+        applied = !!opts.mutate;
+      }
+    }
+    body.messages = [...(body.messages ?? []), m];
+    const results = ir.tool_calls.map((call) => {
+      const r = resolve(call);
+      const content = r.is_error && !isObj(r.content) ? JSON.stringify({ error: resultText(r) }) : resultText(r);
+      return { role: "tool", tool_call_id: call.id, ...(opts.tool_result_name ? { name: call.name } : {}), content };
+    });
+    if (opts.reverse) results.reverse();
+    body.messages.push(...results);
+    return { body, applied };
+  },
+
+  appendUser(prev, ir, text) {
+    const body = clone(prev);
+    const msg: Obj = ir.body?.choices?.[0]?.message ?? {};
+    const m: Obj = { role: "assistant", content: msg.content ?? "" };
+    if (msg.reasoning_content) m.reasoning_content = msg.reasoning_content;
+    body.messages = [...(body.messages ?? []), m, { role: "user", content: text }];
+    return body;
+  },
+
+  setTools(prev, tools) {
+    const body = clone(prev);
+    body.tools = renderTools(tools);
+    return body;
+  },
+
+  setSystem(prev, text) {
+    const body = clone(prev);
+    const msgs: Obj[] = body.messages ?? [];
+    const i = msgs.findIndex((m) => m.role === "system");
+    if (i >= 0) msgs[i] = { role: "system", content: text };
+    else msgs.unshift({ role: "system", content: text });
+    body.messages = msgs;
+    return body;
+  },
+
+  summarize(body) {
+    const msgs: Obj[] = Array.isArray(body.messages) ? body.messages : [];
+    const sys = msgs.filter((m) => m.role === "system" || m.role === "developer").map((m) => textOf(m.content) ?? "");
+    // 各家"方言"：reasoning_effort / reasoning.effort / thinking.{type,effort} / chat_template_kwargs / enable_thinking / thinking:"none"
+    const ctk: Obj = body.chat_template_kwargs ?? body.chat_template_args ?? {};
+    const effort: string | undefined = [body.reasoning_effort, body.reasoning?.effort, body.thinking?.effort, ctk.reasoning_effort, typeof body.thinking === "string" ? body.thinking : undefined].find((x) => typeof x === "string");
+    const off = effort === "none" || body.thinking?.type === "disabled" || body.thinking === "none" || body.enable_thinking === false || ctk.enable_thinking === false || ctk.thinking === false || body.reasoning?.enabled === false;
+    const hasReasoning = effort !== undefined || off || body.thinking !== undefined || body.enable_thinking !== undefined || Object.keys(ctk).length > 0 || body.reasoning !== undefined;
+    const toolsArr: Obj[] = Array.isArray(body.tools) ? body.tools : [];
+    return {
+      system: sys.length ? sys.join("\n") : undefined,
+      max_tokens: body.max_completion_tokens ?? body.max_tokens,
+      tools: toolsArr.filter((t) => t.type === "function" || t.function).map((t) => ({ name: t.function?.name ?? t.name, strict: t.function?.strict, schema: t.function?.parameters })),
+      raw_tool_types: [...toolsArr.filter((t) => t.type && t.type !== "function").map((t) => t.type), ...(body.web_search_options !== undefined ? ["web_search_options"] : [])],
+      tool_choice: normalizeChoice(body.tool_choice),
+      parallel_single: body.parallel_tool_calls === false,
+      rf_schema: body.response_format?.json_schema?.schema,
+      rf_strict: body.response_format?.json_schema?.strict,
+      has_tool_results: msgs.some((m) => m.role === "tool"),
+      tool_result_count: msgs.filter((m) => m.role === "tool").length,
+      message_count: msgs.length,
+      last_user_text: lastUserText(msgs, (m) => textOf(m.content)),
+      cache_control: JSON.stringify(msgs).includes('"cache_control"'),
+      reasoning: hasReasoning ? { effort: effort === "none" ? undefined : effort, off: off || undefined } : undefined,
+      stop: Array.isArray(body.stop) ? body.stop : typeof body.stop === "string" ? [body.stop] : undefined,
+      temperature: body.temperature,
+    };
+  },
+};

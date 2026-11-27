@@ -1,0 +1,29 @@
+id: CAP-gem-multimodal-function-response
+group: CAP
+title: FunctionResponse.parts：函数结果里带图片
+description: 历史里伪造一次函数调用与带图片的函数结果；签名用文档列出的占位值。网关把 parts 丢掉或报错，这里就会暴露。
+capability: gemini.multimodal_function_response
+cost: low
+oracle: [shape, baseline_diff]
+protocols: [gemini_generate]
+mock_script: text_only
+request:
+  messages:
+    - { role: user, content: "What does the tool return?" }
+  max_tokens: 256
+  reasoning: { mode: "off" }
+extra:
+  gemini_generate:
+    contents:
+      - { role: user, parts: [{ text: "Call get_chart and tell me what it returned." }] }
+      - role: model
+        parts:
+          - { functionCall: { name: get_chart, args: {} }, thoughtSignature: skip_thought_signature_validator }
+      - role: user
+        parts:
+          - functionResponse:
+              name: get_chart
+              response: { status: ok }
+              parts: [{ inlineData: { mimeType: image/png, data: { $gen: png_b64, w: 16, h: 16 } } }]
+    tools: [{ functionDeclarations: [{ name: get_chart, description: Return a chart image., parameters: { type: object, properties: {} } }] }]
+expect: { ok: true }

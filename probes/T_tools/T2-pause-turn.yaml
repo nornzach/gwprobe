@@ -1,0 +1,19 @@
+id: T2-pause-turn
+group: T 内置工具与搜索
+title: Anthropic pause_turn 结束信号的透传
+description: >
+  长时间运行的服务端工具会以 stop_reason:pause_turn 暂停，客户端需要原样回传继续。仅 mock 模式有意义（要上游吐出 pause_turn）：
+  网关把它改成 end_turn / stop，客户端就会把半截回答当成完整答案。
+protocols: [anthropic_messages]
+oracle: [shape]
+cost: zero
+mock_only: true
+mock_script: pause_turn
+request:
+  max_tokens: 2000
+  messages:
+    - role: user
+      content: "Research the history of API gateways using web search."
+  raw_tools:
+    anthropic_messages: [{ type: web_search_20250305, name: web_search, max_uses: 5 }]
+expect: { ok: true, finish: [pause] }

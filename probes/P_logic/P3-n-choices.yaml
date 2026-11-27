@@ -1,0 +1,15 @@
+id: P3-n-choices
+group: P 特殊逻辑
+title: n=2 多候选
+description: 观察性探针：OpenAI 返回 2 个 choices；Anthropic 兼容层要求 n=1；DeepSeek 返回 400。差异靠基线对比。
+protocols: [openai_chat]
+oracle: [shape, baseline_diff]
+cost: low
+mock_script: text_only
+request:
+  max_tokens: 64
+  messages:
+    - role: user
+      content: "Say hi."
+extra:
+  openai_chat: { n: 2 }

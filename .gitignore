@@ -1,0 +1,13 @@
+node_modules/
+out/
+.env
+targets.yaml
+targets.mock.yaml
+.DS_Store
+# 本机运行产物与第三方 spec 副本（用 specs/fetch.sh 重新获取，用 gwprobe baseline 重新生成）
+baselines/
+specs/*
+!specs/fetch.sh
+# 真实 Agent 流量回放探针：含各 Agent 的完整系统提示词，不随仓库分发；用 eval/capture_to_probes.mjs 在本机生成
+probes/K_real/
+eval/results/

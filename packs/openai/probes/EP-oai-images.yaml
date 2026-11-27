@@ -1,0 +1,16 @@
+id: EP-oai-images
+group: EP
+title: POST /v1/images/generations 是否存在
+capability: openai.images
+cost: zero
+oracle: [shape]
+protocols: [openai_chat]
+request:
+  messages:
+    - { role: user, content: "-" }
+http:
+  method: POST
+  path: /v1/images/generations
+  body: { model: "{model}", prompt: "a red dot" }
+signals:
+  - { id: ep.oai-images.status, from: status }

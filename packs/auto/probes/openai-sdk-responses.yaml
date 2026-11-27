@@ -1,0 +1,175 @@
+# 自动生成（gwprobe spec-gen）。不要手改：重新运行会覆盖。字段来自 specs/openai-sdk-types ResponseCreateParamsBase。
+id: AUTO-oai-resp-${key}
+group: AUTO
+title: auto
+description: 由 gwprobe spec-gen 从 specs/openai-sdk-types ResponseCreateParamsBase 自动生成：只检查目标是否接受/转发这个字段（与直连基线对照即可看出被拒、被丢、被改写）。不证明字段生效。
+cost: low
+oracle:
+  - baseline_diff
+protocols:
+  - openai_responses
+request:
+  messages:
+    - role: user
+      content: Reply with the single word OK.
+  max_tokens: 16
+expand:
+  - key: access-programs
+    override:
+      title: openai_responses 接受 access_programs
+      extra:
+        openai_responses:
+          access_programs: {}
+  - key: background
+    override:
+      title: openai_responses 接受 background
+      extra:
+        openai_responses:
+          background: true
+  - key: background-options
+    override:
+      title: openai_responses 接受 background_options
+      extra:
+        openai_responses:
+          background_options: {}
+  - key: context-management
+    override:
+      title: openai_responses 接受 context_management
+      extra:
+        openai_responses:
+          context_management:
+            - type: gwprobe
+  - key: conversation
+    override:
+      title: openai_responses 接受 conversation
+      extra:
+        openai_responses:
+          conversation: gwprobe
+  - key: image
+    override:
+      title: openai_responses 接受 image
+      extra:
+        openai_responses:
+          image: {}
+  - key: include
+    override:
+      title: openai_responses 接受 include
+      extra:
+        openai_responses:
+          include:
+            - file_search_call.results
+  - key: max-output-tokens
+    override:
+      title: openai_responses 接受 max_output_tokens
+      extra:
+        openai_responses:
+          max_output_tokens: 1
+  - key: max-tool-calls
+    override:
+      title: openai_responses 接受 max_tool_calls
+      extra:
+        openai_responses:
+          max_tool_calls: 1
+  - key: moderation
+    override:
+      title: openai_responses 接受 moderation
+      extra:
+        openai_responses:
+          moderation:
+            model: gwprobe
+  - key: parallel-tool-calls
+    override:
+      title: openai_responses 接受 parallel_tool_calls
+      extra:
+        openai_responses:
+          parallel_tool_calls: true
+  - key: previous-response-id
+    override:
+      title: openai_responses 接受 previous_response_id
+      extra:
+        openai_responses:
+          previous_response_id: gwprobe
+  - key: prompt-cache-key
+    override:
+      title: openai_responses 接受 prompt_cache_key
+      extra:
+        openai_responses:
+          prompt_cache_key: gwprobe
+  - key: prompt-cache-options
+    override:
+      title: openai_responses 接受 prompt_cache_options
+      extra:
+        openai_responses:
+          prompt_cache_options: {}
+  - key: prompt-cache-retention
+    override:
+      title: openai_responses 接受 prompt_cache_retention
+      extra:
+        openai_responses:
+          prompt_cache_retention: in_memory
+  - key: prompt-cache-retention-24h
+    override:
+      title: openai_responses 接受 prompt_cache_retention=24h
+      extra:
+        openai_responses:
+          prompt_cache_retention: 24h
+  - key: reasoning
+    override:
+      title: openai_responses 接受 reasoning
+      extra:
+        openai_responses:
+          reasoning: {}
+  - key: safety-identifier
+    override:
+      title: openai_responses 接受 safety_identifier
+      extra:
+        openai_responses:
+          safety_identifier: gwprobe
+  - key: service-tier
+    override:
+      title: openai_responses 接受 service_tier
+      extra:
+        openai_responses:
+          service_tier: auto
+  - key: store
+    override:
+      title: openai_responses 接受 store
+      extra:
+        openai_responses:
+          store: true
+  - key: temperature
+    override:
+      title: openai_responses 接受 temperature
+      extra:
+        openai_responses:
+          temperature: 0.5
+  - key: top-logprobs
+    override:
+      title: openai_responses 接受 top_logprobs
+      extra:
+        openai_responses:
+          top_logprobs: 1
+  - key: top-p
+    override:
+      title: openai_responses 接受 top_p
+      extra:
+        openai_responses:
+          top_p: 0.5
+  - key: truncation
+    override:
+      title: openai_responses 接受 truncation
+      extra:
+        openai_responses:
+          truncation: auto
+  - key: truncation-disabled
+    override:
+      title: openai_responses 接受 truncation=disabled
+      extra:
+        openai_responses:
+          truncation: disabled
+  - key: user
+    override:
+      title: openai_responses 接受 user
+      extra:
+        openai_responses:
+          user: gwprobe

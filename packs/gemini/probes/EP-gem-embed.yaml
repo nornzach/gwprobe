@@ -1,0 +1,16 @@
+id: EP-gem-embed
+group: EP
+title: models/{model}:embedContent 是否存在
+capability: gemini.embed_content
+cost: zero
+oracle: [shape]
+protocols: [gemini_generate]
+request:
+  messages:
+    - { role: user, content: "-" }
+http:
+  method: POST
+  path: /v1beta/models/{model}:embedContent
+  body: { content: { parts: [{ text: hello }] } }
+signals:
+  - { id: ep.gem-embed.status, from: status }

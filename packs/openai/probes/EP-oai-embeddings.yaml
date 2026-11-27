@@ -1,0 +1,16 @@
+id: EP-oai-embeddings
+group: EP
+title: POST /v1/embeddings 是否存在
+capability: openai.embeddings
+cost: zero
+oracle: [shape]
+protocols: [openai_chat]
+request:
+  messages:
+    - { role: user, content: "-" }
+http:
+  method: POST
+  path: /v1/embeddings
+  body: { model: "{model}", input: "hello" }
+signals:
+  - { id: ep.oai-embeddings.status, from: status }

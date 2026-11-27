@@ -1,0 +1,52 @@
+{
+  "name": "gwprobe",
+  "version": "0.1.0",
+  "description": "Black-box compatibility detector for LLM API gateways and relays: tool calls, json_schema, streaming, reasoning, boundaries and provider attribution",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "gwprobe": "src/cli.ts"
+  },
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "gwprobe": "node --env-file-if-exists=.env src/cli.ts",
+    "mock": "node src/cli.ts mock",
+    "selfcheck": "node src/cli.ts selfcheck",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "ui": "node --env-file-if-exists=.env src/cli.ts ui"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nornzach/gwprobe.git"
+  },
+  "homepage": "https://github.com/nornzach/gwprobe#readme",
+  "bugs": {
+    "url": "https://github.com/nornzach/gwprobe/issues"
+  },
+  "keywords": [
+    "llm",
+    "gateway",
+    "api",
+    "compatibility",
+    "openai",
+    "anthropic",
+    "gemini",
+    "litellm",
+    "openrouter",
+    "new-api",
+    "tool-calling",
+    "json-schema",
+    "testing"
+  ]
+}

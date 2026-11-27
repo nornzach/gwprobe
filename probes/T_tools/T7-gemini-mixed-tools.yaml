@@ -1,0 +1,32 @@
+id: T7-gemini-mixed-tools
+group: T 内置工具与搜索
+title: Gemini：内置工具与自定义函数混用
+description: >
+  Gemini 3+ 允许 googleSearch 与 functionDeclarations 同时出现（需要 includeServerSideToolInvocations）。
+  网关常常只保留其中一类。本探针同时声明两者，要求模型调用自定义函数。
+protocols: [gemini_generate]
+oracle: [shape, baseline_diff]
+cost: low
+mock_script: single_tool_call
+request:
+  max_tokens: 2000
+  messages:
+    - role: user
+      content: "What's the weather in Paris? You must call get_weather."
+  tools:
+    - name: get_weather
+      description: Get the current weather for a city.
+      parameters:
+        type: object
+        properties:
+          city: { type: string }
+        required: [city]
+        additionalProperties: false
+  raw_tools:
+    gemini_generate: [{ googleSearch: {} }]
+agent:
+  max_turns: 4
+  sim:
+    get_weather: { builtin: weather }
+expect_first: { ok: true, tool_calls_min: 1 }
+expect: { ok: true, agent_done: true }
