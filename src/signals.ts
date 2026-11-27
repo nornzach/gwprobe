@@ -111,6 +111,7 @@ export function autoSignals(probe: Probe, run: ProbeRun): SignalObs[] {
     if (ir.stream) {
       add("stream.grammar", ir.stream.grammar);
       if (ir.stream.sse_comments?.length) add("stream.sse_comments", ir.stream.sse_comments);
+      if (ir.stream.foreign_events?.length) add("stream.foreign_events", ir.stream.foreign_events);
     }
     if (ir.reasoning_field) add("resp.reasoning_field", ir.reasoning_field);
   } else if (ex.status >= 400 && ir.error) {

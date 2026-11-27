@@ -434,6 +434,8 @@ export interface StreamIR {
   timing?: StreamTiming;
   sse_comments?: string[];
   sse_no_space?: number;
+  /** 流里出现的非官方事件类型（上游内部事件被网关透传）。来源指纹：sub2api 会透传 codex.* */
+  foreign_events?: string[];
 }
 
 export interface ReportMeta {

@@ -190,7 +190,9 @@ export async function runSuite(o: SuiteOptions): Promise<ReportData> {
   };
 }
 
-/** 换芯/冒充交叉检验：1) 已知分词器数字切分硬冲突（OpenAI 3位切 vs DeepSeek/Claude/Gemini/Qwen 1位切）；2) 归属档案与声明冲突 */
+/**
+ * 注意：DeepSeek 不再参与"1 位切分"判定——实测 DeepSeek-V4.1-flash 的数字差值是 14，与 GPT-6 相同（2026-11，直连实测）。
+ * 换芯/冒充交叉检验：1) 已知分词器数字切分硬冲突（OpenAI 3位切 vs DeepSeek/Claude/Gemini/Qwen 1位切）；2) 归属档案与声明冲突 */
 export function checkModelSpoofing(
   targetName: string,
   claimedModelFamily: string | undefined,
@@ -205,6 +207,8 @@ export function checkModelSpoofing(
       const ev = fv.get(`anchor.tok_delta.${proto}.digits`)?.[0];
       if (!ev || typeof ev.value !== "number") continue;
       const digits = ev.value;
+      // 这段文本最多几十个 token，差值落在 [0, 80] 之外只能是后端的隐藏开销在两次请求间波动（实测 new-api 出现过 -1020 / +1055），不是分词器信号
+      if (digits < 0 || digits > 80) continue;
       const probeId = ev.probes[0] ?? "ID-tok-anchor-digits";
       if (claimedModelFamily === "openai" && digits >= 30) {
         out.push({
@@ -217,7 +221,7 @@ export function checkModelSpoofing(
           message: `suspected model spoofing: claimed ${claimedModelFamily} (3-digit BPE, expected digits delta ~12–16), but measured anchor.tok_delta.digits = ${digits} (matches 1-digit tokenizer: DeepSeek/Qwen/Gemini/Claude)`,
           evidence: { claimed: claimedModelFamily, anchor_digits_delta: digits },
         });
-      } else if ((claimedModelFamily === "deepseek" || claimedModelFamily === "claude" || claimedModelFamily === "gemini" || claimedModelFamily === "qwen") && digits > 0 && digits <= 20) {
+      } else if ((claimedModelFamily === "claude" || claimedModelFamily === "gemini" || claimedModelFamily === "qwen") && digits > 0 && digits <= 20) {
         out.push({
           probe_id: probeId,
           target: targetName,

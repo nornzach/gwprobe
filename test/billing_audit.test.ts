@@ -111,4 +111,11 @@ test("inferModelFamily + checkModelSpoofing catches gpt-4o backed by a 1-digit t
   const realRuns = [mkRun("ID-tok-anchor-base", 10), mkRun("ID-tok-anchor-digits", 24)]; // delta=14 -> OpenAI 3-digit BPE
   const f2 = checkModelSpoofing("fake-oai", "openai", collectFeatures(realRuns), realRuns);
   assert.equal(f2.length, 0, describeFindings(f2));
+
+  // 实测：真 DeepSeek-V4.1-flash 的数字差值是 14（和 GPT-6 相同），不能因此判它"换芯"
+  const ds = checkModelSpoofing("deepseek-direct", "deepseek", collectFeatures(realRuns), realRuns);
+  assert.equal(ds.length, 0, describeFindings(ds));
+  // 差值落在物理上不可能的范围（后端隐藏开销波动，实测 new-api 出现过 -1020）：既不报也不当证据
+  const noisy = [mkRun("ID-tok-anchor-base", 2000), mkRun("ID-tok-anchor-digits", 980)];
+  assert.equal(checkModelSpoofing("noisy", "openai", collectFeatures(noisy), noisy).length, 0);
 });

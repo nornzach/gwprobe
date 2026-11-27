@@ -236,7 +236,7 @@ export const openaiResponses: Adapter = {
       }
     }
     const ir = openaiResponses.parse(status, body);
-    ir.stream = { grammar: compressTokens(toks), violations: v, warnings: w, events: events.length, done_sentinel: done, usage_chunks: 0 };
+    ir.stream = { grammar: compressTokens(toks), violations: v, warnings: w, events: events.length, done_sentinel: done, usage_chunks: 0, ...(foreignSeen.size ? { foreign_events: [...foreignSeen].sort() } : {}) };
     return ir;
   },
 
