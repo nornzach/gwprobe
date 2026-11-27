@@ -72,6 +72,7 @@ export const openaiChat: Adapter = {
 
   parse(status, body): ResponseIR {
     if (status < 200 || status >= 300 || !isObj(body)) return errorIR("openai_chat", status, body);
+    if (isObj(body.error)) return errorIR("openai_chat", status, body);
     const ch = body.choices?.[0] ?? {};
     const msg = ch.message ?? {};
     // 字段存在即记录（是指纹）；有内容才算 reasoning_present
@@ -117,6 +118,7 @@ export const openaiChat: Adapter = {
     let reasoningField: string | undefined;
     let sawReasoningKey: string | undefined;
     let reasoningText = "";
+    const reasoningDetails: Obj[] = [];
     const annotations: Obj[] = [];
     let head: Obj = {};
 
@@ -127,12 +129,19 @@ export const openaiChat: Adapter = {
         toks.push("D");
         continue;
       }
+      if (ev.event) {
+        v.push(`unexpected SSE event line "${ev.event}" in Chat Completions stream`);
+      }
       const p = tryJson(ev.data);
       if (!p.ok) {
         v.push(`non-JSON data line: ${truncate(ev.data, 60)}`);
         continue;
       }
       const c = p.value;
+      if (typeof c.type === "string" && /^(ping|message_start|message_delta|message_stop|content_block_start|content_block_delta|content_block_stop)$/.test(c.type)) {
+        v.push(`foreign Anthropic event "${c.type}" leaked into Chat Completions stream`);
+        continue;
+      }
       if (isObj(c.error)) {
         toks.push("E");
         v.push(`error object inside stream: ${truncate(JSON.stringify(c.error), 120)}`);
@@ -157,7 +166,33 @@ export const openaiChat: Adapter = {
         }
         for (const f of REASONING_FIELDS) {
           if (d[f] !== undefined && d[f] !== null) sawReasoningKey ??= f;
-          if (typeof d[f] === "string" && d[f].length) {
+          if (f === "reasoning_details" && Array.isArray(d[f]) && d[f].length) {
+            reasoningField = f;
+            for (const item of d[f]) {
+              if (!isObj(item)) continue;
+              const prev = reasoningDetails.at(-1);
+              if (
+                prev &&
+                typeof item.text === "string" &&
+                typeof prev.text === "string" &&
+                prev.type === item.type &&
+                prev.id === item.id &&
+                prev.index === item.index &&
+                !item.signature &&
+                !item.data &&
+                !prev.signature &&
+                !prev.data
+              ) {
+                prev.text += item.text;
+              } else {
+                reasoningDetails.push(clone(item));
+              }
+              if (typeof item.text === "string") reasoningText += item.text;
+              else if (typeof item.summary === "string") reasoningText += item.summary;
+            }
+            if (text.length) w.push("reasoning delta arrived after answer text");
+            toks.push("Th");
+          } else if (typeof d[f] === "string" && d[f].length) {
             reasoningField = f;
             reasoningText += d[f];
             if (text.length) w.push("reasoning delta arrived after answer text");
@@ -199,6 +234,7 @@ export const openaiChat: Adapter = {
           finishCount++;
           finishRaw = chc.finish_reason;
           toks.push("F");
+          if (chc.finish_reason === "error") v.push("mid-stream error signalled via finish_reason=error");
         }
       }
     }
@@ -215,7 +251,8 @@ export const openaiChat: Adapter = {
 
     const message: Obj = { role: "assistant", content: text || null };
     if (annotations.length) message.annotations = annotations;
-    if (reasoningField) message[reasoningField] = reasoningText;
+    if (reasoningDetails.length) message.reasoning_details = reasoningDetails;
+    else if (reasoningField) message[reasoningField] = reasoningText;
     else if (sawReasoningKey) message[sawReasoningKey] = "";
     if (calls.size) {
       message.tool_calls = idx.map((i) => {
@@ -243,6 +280,7 @@ export const openaiChat: Adapter = {
     switch (opts.reasoning_replay ?? "real") {
       case "real":
         if (msg.reasoning_content) m.reasoning_content = msg.reasoning_content;
+        if (Array.isArray(msg.reasoning_details) && msg.reasoning_details.length) m.reasoning_details = clone(msg.reasoning_details);
         break;
       case "empty":
         m.reasoning_content = "";
@@ -254,6 +292,20 @@ export const openaiChat: Adapter = {
         break;
     }
     let applied = false;
+    if (Array.isArray(m.reasoning_details) && opts.mutate) {
+      for (const rd of m.reasoning_details) {
+        if (!isObj(rd)) continue;
+        if (typeof rd.signature === "string" && rd.signature) {
+          if (opts.mutate === "tamper_signature") rd.signature = flipLastChar(rd.signature);
+          else if (opts.mutate === "drop_signature") delete rd.signature;
+          applied = true;
+        } else if (typeof rd.data === "string" && rd.data) {
+          if (opts.mutate === "tamper_signature") rd.data = flipLastChar(rd.data);
+          else if (opts.mutate === "drop_signature") delete rd.data;
+          applied = true;
+        }
+      }
+    }
     if (Array.isArray(msg.tool_calls)) {
       m.tool_calls = msg.tool_calls;
       for (const tc of m.tool_calls) {

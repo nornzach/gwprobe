@@ -6,11 +6,13 @@ import type { AddressInfo } from "node:net";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Pack } from "../packs.ts";
+import { buildAgentReadiness, buildAuditLedger, buildCredibility, buildEvidenceBreakdown, buildLimitsComparison, buildTargetStats } from "../insights.ts";
+import { PRESET_LIST } from "../presets.ts";
 import { loadProfiles } from "../profiles.ts";
 import { loadProbes, loadTargets, readTargetsRaw, setEnvVar, writeTargetsRaw } from "../config.ts";
-import { type ReportData, summarizeRun, worstSeverity, writeReport } from "../report.ts";
+import { renderHtml, type ReportData, summarizeRun, worstSeverity, writeReport } from "../report.ts";
 import { runSelfcheck, runSuite, type SuiteEvent } from "../suite.ts";
-import { type Finding, PROTOCOLS, type Protocol } from "../types.ts";
+import { type Finding, PROTOCOLS, type Protocol, type Target } from "../types.ts";
 import { isObj } from "../util.ts";
 
 export interface UiOptions {
@@ -69,10 +71,45 @@ function compactEvent(e: SuiteEvent): object {
   };
 }
 
+function loadEnvFile(file: string): void {
+  if (!existsSync(file)) return;
+  for (const raw of readFileSync(file, "utf8").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || process.env[key] !== undefined) continue;
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1);
+    process.env[key] = val;
+  }
+}
+
+export function normalizeBaseUrl(raw: string): { base_url: string; detected_protocol?: Protocol } {
+  let u = raw.trim().replace(/\/+$/, "");
+  let detected_protocol: Protocol | undefined;
+  const rules: [RegExp, Protocol | undefined][] = [
+    [/\/v1\/chat\/completions$/i, "openai_chat"],
+    [/\/v1\/responses$/i, "openai_responses"],
+    [/\/v1\/messages$/i, "anthropic_messages"],
+    [/\/v1$/i, undefined],
+  ];
+  for (const [re, proto] of rules) {
+    if (re.test(u)) {
+      u = u.replace(re, "").replace(/\/+$/, "");
+      if (proto) detected_protocol = proto;
+      break;
+    }
+  }
+  return { base_url: u, ...(detected_protocol ? { detected_protocol } : {}) };
+}
+
 export async function startUi(o: UiOptions): Promise<{ url: string; close(): Promise<void> }> {
   const outDir = resolve(o.outDir ?? "out");
   const baselinesDir = resolve(o.baselinesDir ?? "baselines");
   const envFile = resolve(o.envFile ?? ".env");
+  loadEnvFile(envFile);
   const jobs = new Map<string, Job>();
   let active: Job | undefined;
 
@@ -101,7 +138,8 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       key_set: !!resolved[name]?.api_key,
       key_inline: !!t.api_key,
     }));
-    const probes = loadProbes(o.probesDir, o.packs ?? []).map((p) => ({
+    const allProbes = loadProbes(o.probesDir, o.packs ?? []);
+    const probes = allProbes.map((p) => ({
       id: p.id,
       group: p.group,
       title: p.title,
@@ -118,7 +156,15 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       limit: !!p.limit,
       file: p.file,
     }));
-    return { targets, probes, protocols: PROTOCOLS };
+    const presets = PRESET_LIST.map((ps) => ({
+      id: ps.id,
+      title: ps.title,
+      description: ps.description,
+      protocols: ps.protocols,
+      allowHighCost: !!ps.allowHighCost,
+      probes: allProbes.filter(ps.match).map((p) => p.id),
+    }));
+    return { targets, probes, protocols: PROTOCOLS, presets, data_dir: outDir };
   }
 
   function listReports() {
@@ -168,7 +214,44 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     const protocols: Protocol[] = (Array.isArray(body.protocols) && body.protocols.length ? body.protocols : [...PROTOCOLS]).filter((p: Protocol) =>
       PROTOCOLS.includes(p),
     );
-    const targetNames: string[] = Array.isArray(body.targets) ? body.targets : [];
+    const savedTargets = loadTargets(o.targetsFile, false);
+    const allTargets: Record<string, Target> = { ...savedTargets };
+    let targetNames: string[] = Array.isArray(body.targets) ? body.targets : [];
+
+    if (kind === "run" && isObj(body.inline_target)) {
+      const it = body.inline_target;
+      if (typeof it.base_url !== "string" || !/^https?:\/\//i.test(it.base_url.trim())) {
+        throw Object.assign(new Error("base_url 必须以 http(s):// 开头"), { status: 400 });
+      }
+      const { base_url } = normalizeBaseUrl(it.base_url);
+      let name = typeof it.name === "string" ? it.name.trim() : "";
+      if (!SAFE_NAME.test(name)) {
+        try {
+          name = new URL(base_url).hostname.replace(/[^A-Za-z0-9._-]/g, "-") || "quick-target";
+        } catch {
+          name = "quick-target";
+        }
+      }
+      const models: Partial<Record<Protocol, string>> = {};
+      const defaultModel = typeof it.model === "string" ? it.model.trim() : "";
+      for (const p of protocols) {
+        const m = typeof it.models?.[p] === "string" ? it.models[p].trim() : defaultModel;
+        if (m) models[p] = m;
+      }
+      const enabled = protocols.filter((p) => !!models[p]);
+      if (!enabled.length) throw Object.assign(new Error("请填写 Model ID"), { status: 400 });
+      allTargets[name] = {
+        name,
+        base_url,
+        ...(typeof it.api_key === "string" && it.api_key.trim() ? { api_key: it.api_key.trim() } : {}),
+        protocols: enabled,
+        models,
+        ...(isObj(it.paths) ? { paths: it.paths } : {}),
+        ...(typeof it.anthropic_version === "string" && it.anthropic_version.trim() ? { anthropic_version: it.anthropic_version.trim() } : {}),
+      };
+      targetNames = [name];
+    }
+
     if (kind === "run" && !targetNames.length) throw Object.assign(new Error("至少选择一个目标"), { status: 400 });
 
     const job: Job = { id: stamp(), kind, status: "running", events: [], listeners: new Set(), controller: new AbortController() };
@@ -179,13 +262,14 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       kind === "selfcheck"
         ? runSelfcheck(probes, protocols, onEvent, job.controller.signal)
         : runSuite({
-            targets: loadTargets(o.targetsFile, false),
+            targets: allTargets,
             targetNames,
             baseline: body.baseline ? { target: String(body.baseline) } : body.baseline_dir ? { dir: join(baselinesDir, String(body.baseline_dir)) } : undefined,
             probes,
             protocols,
             profiles: loadProfiles(o.profileDirs ?? []),
             concurrency: Number.isFinite(Number(body.concurrency)) && Number(body.concurrency) > 0 ? Math.min(Number(body.concurrency), 16) : undefined,
+            groupTest: !!body.group_test,
             onEvent,
             signal: job.controller.signal,
           });
@@ -255,6 +339,61 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
 
       if (m === "GET" && p === "/api/config") return send(res, 200, configPayload());
 
+      if (m === "POST" && p === "/api/probe-models") {
+        const b = await readBody(req);
+        if (typeof b.base_url !== "string" || !/^https?:\/\//i.test(b.base_url.trim())) {
+          return send(res, 200, { ok: false, error: "base_url 必须以 http(s):// 开头" });
+        }
+        const { base_url, detected_protocol } = normalizeBaseUrl(b.base_url);
+        const proto: Protocol | undefined = PROTOCOLS.includes(b.protocol) ? b.protocol : detected_protocol;
+        const key = typeof b.api_key === "string" ? b.api_key.trim() : "";
+        const urlEndpoint = proto === "gemini_generate" ? `${base_url}/v1beta/models` : `${base_url}/v1/models`;
+        const headers: Record<string, string> = { accept: "application/json" };
+        if (key) {
+          if (proto === "gemini_generate") headers["x-goog-api-key"] = key;
+          else {
+            headers.authorization = `Bearer ${key}`;
+            headers["x-api-key"] = key;
+            headers["anthropic-version"] = "2023-06-01";
+          }
+        }
+        try {
+          const upstream = await fetch(urlEndpoint, { headers, signal: AbortSignal.timeout(10_000) });
+          const rawText = await upstream.text();
+          let json: any;
+          try { json = JSON.parse(rawText); } catch { json = undefined; }
+          if (!upstream.ok) {
+            return send(res, 200, {
+              ok: false,
+              status: upstream.status,
+              error: json?.error?.message || `HTTP ${upstream.status}`,
+              normalized_base_url: base_url,
+              detected_protocol,
+            });
+          }
+          const ids = new Set<string>();
+          if (Array.isArray(json?.data)) {
+            for (const x of json.data) if (typeof x?.id === "string" && x.id) ids.add(x.id);
+          }
+          if (Array.isArray(json?.models)) {
+            for (const x of json.models) if (typeof x?.name === "string" && x.name) ids.add(x.name.replace(/^models\//, ""));
+          }
+          return send(res, 200, {
+            ok: true,
+            models: [...ids].sort((a, b) => a.localeCompare(b)),
+            normalized_base_url: base_url,
+            detected_protocol,
+          });
+        } catch (err: any) {
+          return send(res, 200, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            normalized_base_url: base_url,
+            detected_protocol,
+          });
+        }
+      }
+
       let mt = /^\/api\/targets\/([^/]+)$/.exec(p);
       if (mt && m === "PUT") {
         saveTarget(decodeURIComponent(mt[1]), await readBody(req));
@@ -291,7 +430,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       }
 
       if (m === "GET" && p === "/api/reports") return send(res, 200, listReports());
-      mt = /^\/api\/reports\/([^/]+)(\/report\.md|\/baseline)?$/.exec(p);
+      mt = /^\/api\/reports\/([^/]+)(\/report\.md|\/report\.html|\/baseline)?$/.exec(p);
       if (mt) {
         const name = decodeURIComponent(mt[1]);
         if (!SAFE_NAME.test(name)) return send(res, 400, { error: "bad name" });
@@ -300,9 +439,36 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
           saveBaseline(name, String(b.target), String(b.name));
           return send(res, 200, listBaselines());
         }
+        if (mt[2] === "/report.html") {
+          const htmlFile = join(outDir, name, "report.html");
+          if (existsSync(htmlFile)) {
+            res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+            return res.end(readFileSync(htmlFile));
+          }
+          const jsonFile = join(outDir, name, "results.json");
+          if (!existsSync(jsonFile)) return send(res, 404, { error: "no such report" });
+          const html = renderHtml(JSON.parse(readFileSync(jsonFile, "utf8")) as ReportData);
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          return res.end(html);
+        }
         const file = join(outDir, name, mt[2] ? "report.md" : "results.json");
         if (!existsSync(file)) return send(res, 404, { error: "no such report" });
-        res.writeHead(200, { "content-type": mt[2] ? "text/markdown; charset=utf-8" : "application/json; charset=utf-8" });
+        if (!mt[2]) {
+          const data = JSON.parse(readFileSync(file, "utf8")) as ReportData;
+          const payload = {
+            ...data,
+            insights: {
+              credibility: buildCredibility(data),
+              stats: buildTargetStats(data),
+              readiness: buildAgentReadiness(data),
+              limits: buildLimitsComparison(data),
+              evidence: buildEvidenceBreakdown(data),
+              ledger: buildAuditLedger(data),
+            },
+          };
+          return send(res, 200, payload);
+        }
+        res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
         return res.end(readFileSync(file));
       }
       if (m === "GET" && p === "/api/baselines") return send(res, 200, listBaselines());

@@ -54,6 +54,10 @@ export const SERVER_TOOL_RE = /^(web_search|web_fetch|code_execution|code_interp
 export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
   text_only: () => ({ text: "Hello from the gwprobe mock upstream." }),
 
+  long_stream_text: () => ({
+    text: "HTTP chunked transfer encoding allows a server to send response data in multiple self-contained chunks without knowing the total content length in advance. Each chunk carries its hexadecimal byte size followed by the payload and a terminating zero-length chunk.",
+  }),
+
   /** 固定吐出一个 JSON 对象：JSON mode / responseJsonSchema 这类没有（或不被 mock 解析）schema 的场景 */
   /** 带推理摘要的回答：Gemini includeThoughts / thinkingLevel 一类探针用 */
   thinking_text: () => ({ text: "17 * 23 = 391.", thinking: "17 * 20 = 340, 17 * 3 = 51, 340 + 51 = 391." }),
@@ -216,4 +220,56 @@ export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
   overloaded: () => ({ error: { status: 529, message: "mock overloaded" } }),
   server_error_html: () => ({ error: { status: 502, message: "Bad Gateway", html: true } }),
   stream_error: () => ({ stream_error: true }),
+
+  thinking_parallel_tools: ({ summary }) =>
+    summary.has_tool_results
+      ? { text: "Paris is sunny and the UTC time has been fetched." }
+      : {
+          thinking: "I need both the Paris weather and the current UTC time.",
+          text: "Checking weather and time now.",
+          calls: [
+            { tool: 0, args: { city: "Paris" } },
+            { tool: 1, args: {} },
+          ],
+        },
+
+  thinking_only_then_answer: ({ summary }) =>
+    summary.message_count <= 2
+      ? {
+          thinking:
+            "Step-by-step reasoning that exhausts the small token budget before emitting any final text. "
+              .repeat(2)
+              .trim(),
+          finish: "length",
+        }
+      : { text: "Continuing cleanly after the previous turn." },
+
+  mega_agent_stream: ({ summary }) => {
+    if (summary.tool_result_count === 0) {
+      return {
+        thinking: "I will fetch Paris weather, current UTC time, and active region in parallel.",
+        calls: [
+          { name: "get_weather", args: { city: "Paris" } },
+          { name: "get_time", args: {} },
+          { name: "flaky_lookup", args: { key: "region" } },
+        ],
+      };
+    }
+    if (summary.tool_result_count === 3) {
+      return {
+        thinking: "The flaky_lookup tool failed on the first call, so I will retry it now.",
+        calls: [{ name: "flaky_lookup", args: { key: "region" } }],
+      };
+    }
+    if (summary.tool_result_count >= 4 && /summarize/i.test(summary.last_user_text)) {
+      return {
+        thinking: "Synthesizing all collected results into a thorough summary.",
+        text: "Paris is currently sunny at 21 degrees Celsius according to the weather tool output. The zero-argument time tool reported the UTC timestamp 2026-11-27T00:00:00Z without requiring parameters. After a transient initial failure, retrying the flaky lookup tool succeeded and confirmed the active deployment region is eu-west-1. All three tool results and reasoning signatures were preserved consistently across turns in this streaming session.",
+      };
+    }
+    return {
+      thinking: "All tools succeeded.",
+      text: "Paris is sunny (21°C), UTC time is 2026-11-27T00:00:00Z, and the region is eu-west-1.",
+    };
+  },
 };

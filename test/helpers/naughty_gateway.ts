@@ -29,6 +29,30 @@ export interface Naughty {
   dropStop?: boolean;
   /** 丢掉服务端 / 内置工具（web_search 等） */
   dropBuiltinTools?: boolean;
+  /** 缓冲流式响应 N 毫秒后再一次性吐出（假流式） */
+  bufferStreamMs?: number;
+  /** 把 Anthropic event: ping 泄漏进 OpenAI Chat SSE（sub2api 缺陷） */
+  leakAnthropicPing?: boolean;
+  /** 返回 HTTP 200 但包着 { error }（OpenRouter 缺陷） */
+  http200Error?: boolean;
+  /** Chat SSE 吐出 finish_reason: "error"（OpenRouter 流中途错误） */
+  finishReasonError?: boolean;
+  /** Anthropic SSE 块 index 跳号 1 → 3（new-api #5483） */
+  nonContiguousAnthropicIndex?: boolean;
+  /** 给工具调用 id 拼超长 __thought__ 后缀（litellm #18160/#37849） */
+  bloatToolId?: boolean;
+  /** 非流式 Chat 请求里强行注入 stream_options.include_usage（litellm #29431） */
+  injectStreamOptions?: boolean;
+  /** Anthropic tool_choice.type="none" 时强行塞入 disable_parallel_tool_use: true（new-api #2763） */
+  badNoneDisableParallel?: boolean;
+  /** SSE 冒号后去掉空格 data:{...} / event:...（sub2api #1846） */
+  noSpaceSse?: boolean;
+  /** 往每个请求里塞 N 个词的隐藏 system prompt（逆向中转站：hello 被计成几千 token） */
+  hiddenPromptWords?: number;
+  /** 缓存命中时有时无：偶数次响应把 cached 字段清零（多渠道池无粘性路由） */
+  flapCache?: boolean;
+  /** 在 SSE 开头插入自定义冒号注释（例如 "OPENROUTER PROCESSING"） */
+  sseComment?: string;
 }
 
 const PLACEHOLDER = "skip_thought_signature_validator";
@@ -43,6 +67,12 @@ function mutateRequest(path: string, b: Obj, n: Naughty) {
     if (chat) b.messages = [{ role: "system", content: sys }, ...(b.messages ?? [])];
     else if (anth) b.system = sys;
     else b.instructions = sys;
+  }
+  if (n.hiddenPromptWords) {
+    const sys = Array.from({ length: n.hiddenPromptWords }, () => "secret").join(" ");
+    if (chat) b.messages = [{ role: "system", content: sys }, ...(b.messages ?? [])];
+    else if (anth) b.system = typeof b.system === "string" ? sys + " " + b.system : b.system ?? sys;
+    else if (!b.contents) b.instructions = sys;
   }
   if (n.dropStrict) {
     for (const t of b.tools ?? []) {
@@ -80,9 +110,34 @@ function mutateRequest(path: string, b: Obj, n: Naughty) {
     delete b.parallel_tool_calls;
     if (isObj(b.tool_choice)) delete b.tool_choice.disable_parallel_tool_use;
   }
+  if (n.injectStreamOptions && chat && !b.stream) {
+    b.stream_options = { include_usage: true };
+  }
+  if (n.badNoneDisableParallel && anth && isObj(b.tool_choice) && b.tool_choice.type === "none") {
+    b.tool_choice.disable_parallel_tool_use = true;
+  }
 }
 
+let flapCounter = 0;
 function mutateJsonResponse(path: string, b: Obj, n: Naughty) {
+  if (n.flapCache && isObj(b.usage) && flapCounter++ % 2 === 1) {
+    const u = b.usage as Obj;
+    if (isObj(u.prompt_tokens_details)) u.prompt_tokens_details.cached_tokens = 0;
+    if (isObj(u.input_tokens_details)) u.input_tokens_details.cached_tokens = 0;
+    if ("cache_read_input_tokens" in u) u.cache_read_input_tokens = 0;
+  }
+  if (n.bloatToolId) {
+    const suf = `__thought__${"a".repeat(70)}`;
+    if (path.endsWith("/chat/completions")) {
+      for (const tc of b.choices?.[0]?.message?.tool_calls ?? []) {
+        if (typeof tc.id === "string") tc.id += suf;
+      }
+    } else if (path.endsWith("/messages")) {
+      for (const c of b.content ?? []) {
+        if (c.type === "tool_use" && typeof c.id === "string") c.id += suf;
+      }
+    }
+  }
   if (!path.endsWith("/chat/completions")) return;
   for (const tc of b.choices?.[0]?.message?.tool_calls ?? []) {
     const a = tc.function?.arguments;
@@ -101,6 +156,10 @@ export async function startNaughtyGateway(upstream: string, n: Naughty): Promise
     const parsed = tryJson(raw);
     const body: Obj = parsed.ok ? parsed.value : {};
     mutateRequest(path, body, n);
+    if (n.http200Error) {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: { message: "upstream provider timeout", code: 502 } }));
+    }
     const headers: Record<string, string> = { "content-type": "application/json" };
     for (const h of ["authorization", "x-api-key", "x-goog-api-key", "anthropic-version", "anthropic-beta", "x-app", "session-id", "thread-id", "originator", "x-client-request-id", "x-claude-code-session-id"]) {
       const v = req.headers[h];
@@ -111,6 +170,16 @@ export async function startNaughtyGateway(upstream: string, n: Naughty): Promise
     const ct = r.headers.get("content-type") ?? "application/json";
     if (ct.includes("event-stream")) {
       if (n.dropDone) text = text.replace("data: [DONE]\n\n", "");
+      if (n.leakAnthropicPing && path.endsWith("/chat/completions")) text = 'event: ping\ndata: {"type":"ping"}\n\n' + text;
+      if (n.finishReasonError && path.endsWith("/chat/completions")) text = text.replace(/"finish_reason":"(stop|tool_calls)"/g, '"finish_reason":"error"');
+      if (n.nonContiguousAnthropicIndex && path.endsWith("/messages")) text = text.replace(/"index":1/g, '"index":3');
+      if (n.bloatToolId) {
+        const suf = `__thought__${"a".repeat(70)}`;
+        text = text.replace(/("(?:id|tool_use_id)":"(?:call_|toolu_)[A-Za-z0-9_-]+)"/g, `$1${suf}"`);
+      }
+      if (n.sseComment) text = `:${n.sseComment}\n\n` + text;
+      if (n.noSpaceSse) text = text.replace(/^data: /gm, "data:").replace(/^event: /gm, "event:");
+      if (n.bufferStreamMs && n.bufferStreamMs > 0) await new Promise((ok) => setTimeout(ok, n.bufferStreamMs));
     } else {
       const j = tryJson(text);
       if (j.ok && isObj(j.value)) {

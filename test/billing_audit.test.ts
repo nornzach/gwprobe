@@ -1,0 +1,114 @@
+// 计费审计：逆向中转站的隐藏提示词注入、token 虚高、缓存时有时无、以及模型冒充/换芯。
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { startMock, type MockServer } from "../src/mock/server.ts";
+import { inferModelFamily } from "../src/profiles.ts";
+import { collectFeatures } from "../src/signals.ts";
+import { checkModelSpoofing } from "../src/suite.ts";
+import type { ProbeRun } from "../src/types.ts";
+import { startNaughtyGateway } from "./helpers/naughty_gateway.ts";
+import { describeFindings, has, mockTarget, probeOnce } from "./helpers/suite.ts";
+
+let mock: MockServer;
+before(async () => {
+  mock = await startMock({ port: 0 });
+});
+after(async () => {
+  await mock.close();
+});
+
+test("hello billed 5000 tokens by a hidden prompt is flagged as S2 on every protocol", async () => {
+  const gw = await startNaughtyGateway(mock.url, { hiddenPromptWords: 5000 });
+  try {
+    for (const proto of ["openai_chat", "anthropic_messages", "openai_responses"] as const) {
+      const { findings, run } = await probeOnce(mockTarget("rev", gw.url, mock.url), "H1-hidden-prompt-overhead", proto);
+      assert.ok(has(findings, "REQUEST_REWRITE", "hidden content suspected"), `${proto}: ${describeFindings(findings)} input=${run.turns[0]?.ir.metrics.input}`);
+      assert.ok(findings.some((f) => f.severity === "S2"));
+    }
+    const { findings } = await probeOnce(mockTarget("rev", gw.url, mock.url), "H2-token-count-linearity", "openai_chat");
+    assert.ok(has(findings, "USAGE_ARITH", "not linear"), describeFindings(findings));
+  } finally {
+    await gw.close();
+  }
+});
+
+test("clean passthrough passes H1/H2/H3 with zero findings", async () => {
+  for (const id of ["H1-hidden-prompt-overhead", "H2-token-count-linearity", "H3-cache-stability"]) {
+    const { findings } = await probeOnce(mockTarget("direct", mock.url, mock.url), id, "openai_chat");
+    assert.equal(findings.length, 0, `${id}: ${describeFindings(findings)}`);
+  }
+});
+
+test("cache that hits only every other request is flagged as unstable", async () => {
+  const gw = await startNaughtyGateway(mock.url, { flapCache: true });
+  try {
+    const { findings } = await probeOnce(mockTarget("flap", gw.url, mock.url), "H3-cache-stability", "openai_chat");
+    assert.ok(has(findings, "SEMANTIC_DEGRADED", "unstable"), describeFindings(findings));
+  } finally {
+    await gw.close();
+  }
+});
+
+test("cache rewrite without hit (<0 read, >0 write) and tiny cache hit ratio (<30%) are flagged as S2", async () => {
+  const { evaluate } = await import("../src/oracle.ts");
+  const { PROBES } = await import("./helpers/suite.ts");
+  const h3 = PROBES.find((p) => p.id === "H3-cache-stability")!;
+  const dummyEx = { url: "http://x", request_headers: {}, request_body: {}, status: 200, headers: {}, raw: "{}", latency_ms: 10, ttfb_ms: 10 };
+  const mkIr = (input: number, cached: number, cache_write = 0) => ({
+    protocol: "anthropic_messages" as const,
+    status: 200,
+    ok: true,
+    text: "OK",
+    reasoning_present: false,
+    reasoning_chars: 0,
+    tool_calls: [],
+    server_tools: [],
+    citations: 0,
+    finish: "stop" as const,
+    metrics: { input, output: 5, cached, cache_write },
+  });
+  const baseRun = (irs: ReturnType<typeof mkIr>[]): ProbeRun => ({
+    probe_id: h3.id,
+    target: "t",
+    protocol: "anthropic_messages",
+    run_id: "r1",
+    turns: [{ exchange: dummyEx, ir: irs[0]! }],
+    sent_bodies: [{}],
+    notes: [],
+    samples: irs.slice(1).map((ir) => ({ ir: [ir], called: [] })),
+    signals: [],
+  });
+
+  const rewriteFindings = evaluate(h3, baseRun([mkIr(4500, 0, 4500), mkIr(4500, 0, 4500), mkIr(4500, 0, 4500), mkIr(4500, 0, 4500)]));
+  assert.ok(has(rewriteFindings, "SEMANTIC_DEGRADED", "rewrites on repeats without hitting"), describeFindings(rewriteFindings));
+
+  const tinyFindings = evaluate(h3, baseRun([mkIr(4500, 0, 4500), mkIr(4500, 500, 0), mkIr(4500, 500, 0), mkIr(4500, 500, 0)]));
+  assert.ok(has(tinyFindings, "SEMANTIC_DEGRADED", "small fraction"), describeFindings(tinyFindings));
+});
+
+test("inferModelFamily + checkModelSpoofing catches gpt-4o backed by a 1-digit tokenizer", () => {
+  assert.equal(inferModelFamily("gpt-4o"), "openai");
+  assert.equal(inferModelFamily("claude-sonnet-5-5"), "claude");
+  assert.equal(inferModelFamily("deepseek-chat"), "deepseek");
+  assert.equal(inferModelFamily("mock-model"), undefined);
+
+  const dummyEx = { url: "http://x", request_headers: {}, request_body: {}, status: 200, headers: {}, raw: "{}", latency_ms: 10, ttfb_ms: 10 };
+  const mkRun = (id: string, digitsInput: number): ProbeRun => ({
+    probe_id: id,
+    target: "fake-oai",
+    protocol: "openai_chat",
+    run_id: "r",
+    turns: [{ exchange: dummyEx, ir: { protocol: "openai_chat", status: 200, ok: true, text: "OK", reasoning_present: false, reasoning_chars: 0, tool_calls: [], server_tools: [], citations: 0, finish: "stop", metrics: { input: digitsInput, output: 2 } } }],
+    sent_bodies: [{}],
+    notes: [],
+    signals: [{ id: `anchor.tok.${id === "ID-tok-anchor-base" ? "base" : "digits"}`, probe_id: id, protocol: "openai_chat", value: digitsInput }],
+  });
+
+  const fakeRuns = [mkRun("ID-tok-anchor-base", 10), mkRun("ID-tok-anchor-digits", 46)]; // delta=36 -> 1-digit tokenizer!
+  const f1 = checkModelSpoofing("fake-oai", "openai", collectFeatures(fakeRuns), fakeRuns);
+  assert.ok(has(f1, "USAGE_ARITH", "suspected model spoofing"), describeFindings(f1));
+
+  const realRuns = [mkRun("ID-tok-anchor-base", 10), mkRun("ID-tok-anchor-digits", 24)]; // delta=14 -> OpenAI 3-digit BPE
+  const f2 = checkModelSpoofing("fake-oai", "openai", collectFeatures(realRuns), realRuns);
+  assert.equal(f2.length, 0, describeFindings(f2));
+});

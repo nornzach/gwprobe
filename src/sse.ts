@@ -6,9 +6,15 @@ export class SseParser {
   private event: string | undefined;
   private data: string[] = [];
   private t0: number;
+  private comments: string[] = [];
+  private noSpaceLines = 0;
 
   constructor(t0 = performance.now()) {
     this.t0 = t0;
+  }
+
+  get meta(): { comments: string[]; noSpaceLines: number } {
+    return { comments: [...this.comments], noSpaceLines: this.noSpaceLines };
   }
 
   push(chunk: string): SseEvent[] {
@@ -36,11 +42,18 @@ export class SseParser {
 
   private line(line: string, out: SseEvent[]) {
     if (line === "") return this.dispatch(out);
-    if (line.startsWith(":")) return;
+    if (line.startsWith(":")) {
+      const c = line.slice(1).trim();
+      if (c && this.comments.length < 20 && !this.comments.includes(c)) this.comments.push(c);
+      return;
+    }
     const i = line.indexOf(":");
     const field = i < 0 ? line : line.slice(0, i);
-    let value = i < 0 ? "" : line.slice(i + 1);
-    if (value.startsWith(" ")) value = value.slice(1);
+    const rawVal = i < 0 ? "" : line.slice(i + 1);
+    if ((field === "event" || field === "data") && rawVal.length > 0 && !rawVal.startsWith(" ")) {
+      this.noSpaceLines++;
+    }
+    const value = rawVal.startsWith(" ") ? rawVal.slice(1) : rawVal;
     if (field === "event") this.event = value;
     else if (field === "data") this.data.push(value);
   }

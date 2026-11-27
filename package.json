@@ -4,6 +4,7 @@
   "description": "Black-box compatibility detector for LLM API gateways and relays: tool calls, json_schema, streaming, reasoning, boundaries and provider attribution",
   "private": true,
   "type": "module",
+  "main": "desktop/main.mjs",
   "bin": {
     "gwprobe": "src/cli.ts"
   },
@@ -16,13 +17,20 @@
     "selfcheck": "node src/cli.ts selfcheck",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "ui": "node --env-file-if-exists=.env src/cli.ts ui"
+    "ui": "node --env-file-if-exists=.env src/cli.ts ui",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "desktop": "node scripts/build-desktop.mjs && electron desktop/main.mjs",
+    "dist:mac": "node scripts/build-desktop.mjs && electron-builder --mac --dir",
+    "dist:dmg": "node scripts/build-desktop.mjs && electron-builder --mac dmg",
+    "dist:win": "node scripts/build-desktop.mjs && electron-builder --win"
   },
   "dependencies": {
     "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
     "typescript": "^7.0.2"
   },
   "license": "MIT",

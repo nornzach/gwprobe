@@ -1,8 +1,8 @@
 // 执行层：发出请求，保留原始字节、响应头、每个 SSE 事件的时间戳。
 import { type Adapter, wantsStream } from "./protocols/index.ts";
 import { SseParser } from "./sse.ts";
-import type { Exchange, Obj, ResponseIR, SseEvent, Target } from "./types.ts";
-import { INVALID_KEY, joinUrl, redactHeaders, tryJson } from "./util.ts";
+import type { Exchange, Obj, ResponseIR, SseEvent, StreamTiming, Target } from "./types.ts";
+import { INVALID_KEY, isObj, joinUrl, redactHeaders, tryJson } from "./util.ts";
 import { errorIR } from "./protocols/common.ts";
 
 export interface SendOptions {
@@ -60,7 +60,7 @@ export async function send(target: Target, adapter: Adapter, body: Obj, opts: Se
       const tail = dec.decode();
       raw += tail;
       events.push(...parser.push(tail), ...parser.end());
-      return { ...base, status: res.status, headers: respHeaders, raw, events, latency_ms: performance.now() - t0, ttfb_ms: ttfb };
+      return { ...base, status: res.status, headers: respHeaders, raw, events, latency_ms: performance.now() - t0, ttfb_ms: ttfb, sse_meta: parser.meta };
     }
     const raw = await res.text();
     const j = tryJson(raw);
@@ -80,6 +80,67 @@ export async function send(target: Target, adapter: Adapter, body: Obj, opts: Se
   }
 }
 
+function isContentSseEvent(ev: SseEvent): boolean {
+  if (ev.data === "[DONE]") return false;
+  const p = tryJson(ev.data);
+  if (!p.ok || !isObj(p.value)) return false;
+  const d = p.value;
+  // Anthropic
+  if (d.type === "content_block_delta") return true;
+  if (d.type === "ping" || d.type === "message_start" || d.type === "message_delta" || d.type === "message_stop" || d.type === "content_block_start" || d.type === "content_block_stop") return false;
+  // OpenAI Responses
+  if (typeof d.type === "string" && d.type.startsWith("response.")) {
+    return d.type.endsWith(".delta");
+  }
+  // OpenAI Chat
+  if (Array.isArray(d.choices)) {
+    const delta = d.choices[0]?.delta;
+    if (isObj(delta) && (typeof delta.content === "string" && delta.content.length > 0 || typeof delta.reasoning_content === "string" || typeof delta.reasoning === "string" || (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) || Array.isArray(delta.tool_calls))) {
+      return true;
+    }
+    return false;
+  }
+  // Gemini
+  if (Array.isArray(d.candidates)) {
+    const parts = d.candidates[0]?.content?.parts;
+    return Array.isArray(parts) && parts.length > 0;
+  }
+  return true;
+}
+
+export function computeStreamTiming(ex: Exchange): StreamTiming | undefined {
+  const events = ex.events;
+  if (!events?.length) return undefined;
+  let ts = events.filter(isContentSseEvent).map((e) => e.t);
+  if (ts.length < 2) {
+    ts = events.filter((e) => e.data !== "[DONE]").map((e) => e.t);
+  }
+  const first = ts[0];
+  const last = ts.at(-1);
+  const span_ms = ts.length >= 2 && first !== undefined && last !== undefined ? Math.max(0, last - first) : 0;
+  const total_ms = Math.max(Math.round(ex.latency_ms), last ?? 0, 1);
+  const ttfb_ms = Math.round(ex.ttfb_ms);
+  let max_gap_ms = 0;
+  for (let i = 1; i < ts.length; i++) {
+    const gap = ts[i]! - ts[i - 1]!;
+    if (gap > max_gap_ms) max_gap_ms = gap;
+  }
+  const tail_burst_ratio =
+    ts.length >= 2 && last !== undefined ? +(ts.filter((t) => t >= last - 50).length / ts.length).toFixed(3) : ts.length === 1 ? 1 : 0;
+  return {
+    ttfb_ms,
+    total_ms,
+    content_chunks: ts.length,
+    first_content_ms: first,
+    last_content_ms: last,
+    span_ms,
+    span_ratio: +(span_ms / total_ms).toFixed(3),
+    ttfb_ratio: +(ttfb_ms / total_ms).toFixed(3),
+    max_gap_ms,
+    tail_burst_ratio,
+  };
+}
+
 /** Exchange → 规范化 IR */
 export function toIR(adapter: Adapter, ex: Exchange, streamRequested: boolean): ResponseIR {
   if (ex.status === 0) {
@@ -87,7 +148,19 @@ export function toIR(adapter: Adapter, ex: Exchange, streamRequested: boolean): 
     ir.error = { envelope: "unknown", message: ex.error };
     return ir;
   }
-  if (ex.events) return adapter.parseStream(ex.status, ex.events);
+  if (ex.events) {
+    const ir = adapter.parseStream(ex.status, ex.events);
+    if (ir.stream) {
+      const timing = computeStreamTiming(ex);
+      if (timing) ir.stream.timing = timing;
+      if (ex.sse_meta?.comments.length) ir.stream.sse_comments = ex.sse_meta.comments;
+      if (ex.sse_meta && ex.sse_meta.noSpaceLines > 0) {
+        ir.stream.sse_no_space = ex.sse_meta.noSpaceLines;
+        ir.stream.warnings.push(`non-standard SSE: ${ex.sse_meta.noSpaceLines} frame(s) omit space after colon`);
+      }
+    }
+    return ir;
+  }
   const ir = adapter.parse(ex.status, ex.json ?? ex.raw);
   if (streamRequested && ir.ok) {
     ir.stream = {

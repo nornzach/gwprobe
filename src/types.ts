@@ -11,6 +11,7 @@ export type Finish = "stop" | "length" | "tool_call" | "refusal" | "content_filt
 export type Severity = "S1" | "S2" | "S3" | "S4";
 export type Cost = "zero" | "low" | "high";
 export type OracleKind = "shape" | "baseline_diff" | "should_fail" | "stat" | "timing";
+export type EvidenceTier = "deterministic" | "baseline_diff" | "behavioral";
 
 /**
  * 偏差分类法（报告「指纹与差异矩阵」一节），外加：
@@ -29,6 +30,7 @@ export type Label =
   | "SEMANTIC_DEGRADED"
   | "PARAM_IGNORED"
   | "STREAM_GRAMMAR"
+  | "STREAM_BUFFERED"
   | "USAGE_ARITH"
   | "REQUEST_REWRITE"
   | "RESPONSE_REWRITE"
@@ -161,7 +163,7 @@ export interface HttpSpec {
 /** 从一次往返里抽取"来源特征"：写入目标的特征向量，由 profiles 评分 */
 export interface SignalSpec {
   id: string;
-  from: "body" | "header" | "status" | "error" | "stream" | "text";
+  from: "body" | "header" | "status" | "error" | "stream" | "text" | "metric";
   /** body：点号路径；header：头名 */
   path?: string;
   /** raw | len | prefix:N | head | type | present | keys | normalized(error 默认) */
@@ -248,6 +250,12 @@ export interface Expect {
   called_tools?: string[];
   /** 最终一轮的缓存命中 token 下限 */
   cached_min?: number;
+  /** 最终一轮 input token 的硬上限：超过说明请求被塞了隐藏内容（system prompt / 工具定义）并计费 */
+  input_tokens_max?: number;
+  /** 最终一轮 input token 应落在 [min, max]：用于已知长度文本的计数线性度（虚高 / 虚低） */
+  input_tokens_range?: [number, number];
+  /** 多次顺序重复同一请求：缓存命中必须稳定，且同一请求的计费 input 不能漂移 */
+  cache_stable?: boolean;
   /** 最终一轮必须有服务端工具执行（web_search 等） */
   server_tool?: boolean;
   citations_min?: number;
@@ -304,6 +312,8 @@ export interface Probe {
   agent?: Agent;
   /** 采样次数 k：整个场景重复 k 次，用于统计型判定 */
   samples?: number;
+  /** 设置后采样改为顺序执行（同一 run_id，间隔 N 毫秒），用于前缀缓存 / 计费稳定性审计 */
+  sequential_ms?: number;
   /** 作用于最后一轮 */
   expect?: Expect;
   /** 按协议覆盖 expect（浅合并） */
@@ -372,6 +382,7 @@ export interface Exchange {
   latency_ms: number;
   ttfb_ms: number;
   error?: string;
+  sse_meta?: { comments: string[]; noSpaceLines: number };
 }
 
 export interface ToolCallIR {
@@ -397,6 +408,19 @@ export interface ErrorIR {
   message?: string;
 }
 
+export interface StreamTiming {
+  ttfb_ms: number;
+  total_ms: number;
+  content_chunks: number;
+  first_content_ms?: number;
+  last_content_ms?: number;
+  span_ms: number;
+  span_ratio: number;
+  ttfb_ratio: number;
+  max_gap_ms: number;
+  tail_burst_ratio: number;
+}
+
 export interface StreamIR {
   /** 事件序列归约成的"事件语法串" */
   grammar: string;
@@ -405,6 +429,26 @@ export interface StreamIR {
   events: number;
   done_sentinel: boolean;
   usage_chunks: number;
+  timing?: StreamTiming;
+  sse_comments?: string[];
+  sse_no_space?: number;
+}
+
+export interface ReportMeta {
+  gwprobe_version: string;
+  node_version: string;
+  git_commit?: string;
+  oracle_modes: string[];
+  target_models: Record<string, Partial<Record<Protocol, string>>>;
+  execution_mode?: "atomic" | "group_test";
+  probes_digest?: string;
+  http_requests?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
+  duration_ms?: number;
+  group_test_saved_requests?: number;
+  samples_max?: number;
 }
 
 /** 跨协议归一化的 token 统计 */
@@ -487,6 +531,7 @@ export interface ProbeRun {
   /** 整个 agent 过程调用过的工具名（第 1 次采样） */
   called_tools?: string[];
   mock?: MockJournalEntry[];
+  batch?: { id: string; size: number; bisected?: boolean };
   notes: string[];
   skipped?: string;
 }
@@ -507,4 +552,5 @@ export interface Finding {
   message: string;
   turn?: number;
   evidence?: unknown;
+  evidence_tier?: EvidenceTier;
 }

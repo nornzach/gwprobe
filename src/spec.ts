@@ -151,8 +151,11 @@ interface PyType {
   kind: "class" | "alias";
   name: string;
   fields: { name: string; ann: string }[]; // class
+  bases?: string[]; // class 继承的父类名
   expr: string; // alias
 }
+
+const IGNORE_PY_BASES = new Set(["TypedDict", "Required", "NotRequired", "Generic", "Protocol", "object"]);
 
 function listPy(dir: string): string[] {
   return readdirSync(dir)
@@ -180,7 +183,11 @@ function parsePyFile(src: string, into: Map<string, PyType>): void {
     const line = lines[i]!;
     const cm = /^class (\w+)\(([^)]*)\):/.exec(line);
     if (cm) {
-      cur = { kind: "class", name: cm[1]!, fields: [], expr: "" };
+      const bases = cm[2]!
+        .split(",")
+        .map((b) => b.replace(/\[.*$/, "").trim())
+        .filter((b) => b && !IGNORE_PY_BASES.has(b));
+      cur = { kind: "class", name: cm[1]!, fields: [], bases, expr: "" };
       into.set(cur.name, cur);
       continue;
     }
@@ -233,6 +240,7 @@ export function extractAnthropic(dirs: string[], roots: string[], vendor: Leaf["
       for (const id of identsOf(t.expr)) visitType(id, surface, parentOwner, parentField);
       return;
     }
+    for (const base of t.bases ?? []) visitType(base, surface);
     for (const f of t.fields) {
       addLeaf(w, surface, name, f.name, "field");
       visitExpr(f.ann, name, f.name, surface);

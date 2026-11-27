@@ -11,7 +11,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
-import type { FeatureEvidence, FeatureVector } from "./signals.ts";
+import { normalizeMessage, type FeatureEvidence, type FeatureVector } from "./signals.ts";
 import { isObj } from "./util.ts";
 
 export type Op = "eq" | "ne" | "in" | "regex" | "present" | "absent" | "contains" | "gt" | "ge" | "lt" | "le" | "between";
@@ -143,11 +143,14 @@ export function evalRule(rule: Rule, fv: FeatureVector): RuleStatus {
     return evs.length ? { status: "mismatch", hit: hit(evs.map((e) => e.value), evs.flatMap((e) => e.probes)) } : { status: "missing", hit: hit() };
   }
   if (!evs.length) return { status: "missing", hit: hit() };
-  const values = flat(evs);
+  const rawValues = flat(evs);
+  const normErr = rule.op === "contains" && (rule.signal.includes(".err.message.") || rule.signal.endsWith(".reject_message"));
+  const values = normErr ? rawValues.map((v) => (typeof v === "string" ? normalizeMessage(v) : v)) : rawValues;
+  const expected = normErr && typeof rule.value === "string" ? normalizeMessage(rule.value) : rule.value;
   const probes = [...new Set(evs.flatMap((e) => e.probes))];
-  const results = values.map((v) => opFn!(v, rule.value));
+  const results = values.map((v) => opFn!(v, expected));
   const ok = rule.mode === "all" ? results.every(Boolean) : results.some(Boolean);
-  return { status: ok ? "match" : "mismatch", hit: hit(values, probes) };
+  return { status: ok ? "match" : "mismatch", hit: hit(rawValues, probes) };
 }
 
 // ---------- 归属 ----------
@@ -170,6 +173,13 @@ export interface ProfileScore {
   unverified_matched: number;
 }
 
+export interface BehavioralHint {
+  id: string;
+  title: string;
+  signals: string[];
+  weight: number;
+}
+
 export interface Attribution {
   ranked: ProfileScore[];
   /** 通过门槛（支持度、覆盖率、命中权重）的最佳档案；没有就是 undefined——"不认识这个来源"也是一种结论 */
@@ -179,6 +189,8 @@ export interface Attribution {
   confidence: "high" | "medium" | "low" | "none";
   /** 按模型家族聚合后的最佳得分，回答"是不是 Claude" */
   by_model_family: { model_family: string; best_profile: string; score: number; support: number }[];
+  /** 响应头被剥离时，仅凭非响应头行为特征命中的中间层线索 */
+  behavioral_hints?: BehavioralHint[];
   notes: string[];
 }
 
@@ -236,7 +248,21 @@ export function attribute(profiles: Profile[], fv: FeatureVector, layer: "upstre
   const second = live.find((r) => r !== best);
   const notes: string[] = [];
   let confidence: Attribution["confidence"] = "none";
-  if (closest && !best) notes.push(`没有已知档案达到命名门槛（支持度 ≥ ${MIN_SUPPORT * 100}%、覆盖率 ≥ ${MIN_COVERAGE * 100}%、命中权重 ≥ ${MIN_MATCHED_WEIGHT}）。最接近的是 ${closest.profile.id}（支持度 ${(closest.support * 100).toFixed(0)}%，覆盖率 ${(closest.coverage * 100).toFixed(0)}%），只供参考。`);
+  const behavioral_hints: BehavioralHint[] = [];
+  if (layer === "gateway" && !best) {
+    for (const r of ranked) {
+      if (r.excluded) continue;
+      const nonHdrMatched = r.matched.filter((m) => !m.rule.signal.includes(".hdr.") && !(m.rule.op === "present" && m.rule.signal.includes(".hdr.")));
+      const matchedWeight = nonHdrMatched.reduce((n, m) => n + W(m.rule) * (m.rule.decisive ? 2 : 1), 0);
+      const onlyHdrMismatched = r.mismatched.length > 0 && r.mismatched.every((m) => m.rule.signal.includes(".hdr.") && m.rule.op === "present");
+      if (nonHdrMatched.length >= 1 && matchedWeight >= 4 && onlyHdrMismatched) {
+        const sigs = nonHdrMatched.map((m) => `${m.rule.signal}=${JSON.stringify(m.rule.value)}`);
+        behavioral_hints.push({ id: r.profile.id, title: r.profile.title, signals: sigs, weight: matchedWeight });
+        notes.push(`响应头缺失（可能被反代/CDN 剥离），但命中了 ${r.profile.id} 的行为特征（${sigs.join(", ")}），疑似经由该中间层。`);
+      }
+    }
+  }
+  if (closest && !best && !behavioral_hints.length) notes.push(`没有已知档案达到命名门槛（支持度 ≥ ${MIN_SUPPORT * 100}%、覆盖率 ≥ ${MIN_COVERAGE * 100}%、命中权重 ≥ ${MIN_MATCHED_WEIGHT}）。最接近的是 ${closest.profile.id}（支持度 ${(closest.support * 100).toFixed(0)}%，覆盖率 ${(closest.coverage * 100).toFixed(0)}%），只供参考。`);
   if (best) {
     const margin = best.score - (second?.score ?? 0);
     if (best.support >= 0.9 && best.w_matched >= 10 && margin >= 5) confidence = "high";
@@ -244,7 +270,7 @@ export function attribute(profiles: Profile[], fv: FeatureVector, layer: "upstre
     else confidence = "low";
     if (best.unverified_matched === best.matched.length && best.matched.length) notes.push("命中的规则全部来自文档、未经实测：这是假设，不是结论。用真实服务跑一次并执行 profile-from-run 才能把它们变成实测依据。");
     if (second && margin < 2) notes.push(`与 ${second.profile.id} 难以区分（分差 ${margin.toFixed(1)}）：缺少能区分两者的探针结果。`);
-  } else if (!closest) notes.push("没有任何已知档案得到支持：可能是新的来源，或者探针覆盖不足。");
+  } else if (!closest && !behavioral_hints.length) notes.push("没有任何已知档案得到支持：可能是新的来源，或者探针覆盖不足。");
   const fam = new Map<string, ProfileScore>();
   for (const r of ranked) {
     const f = r.profile.model_family;
@@ -258,8 +284,20 @@ export function attribute(profiles: Profile[], fv: FeatureVector, layer: "upstre
     closest,
     confidence,
     by_model_family: [...fam.entries()].map(([model_family, r]) => ({ model_family, best_profile: r.profile.id, score: r.score, support: r.support })).sort((a, b) => b.score - a.score),
+    ...(behavioral_hints.length ? { behavioral_hints } : {}),
     notes,
   };
+}
+
+/** 从用户填写的 model ID 自动推断其声称的模型家族，用于换芯/冒充校验 */
+export function inferModelFamily(model: string): string | undefined {
+  const m = model.trim().toLowerCase().replace(/^[^/]+\//, "");
+  if (/^(anthropic\.)?claude/.test(m)) return "claude";
+  if (/^(gpt-|o[134]($|[-_])|chatgpt)/.test(m)) return "openai";
+  if (/^gemini/.test(m)) return "gemini";
+  if (/^deepseek/.test(m)) return "deepseek";
+  if (/^qwen/.test(m)) return "qwen";
+  return undefined;
 }
 
 /** 目标声明的来源与归属结果是否一致 */
@@ -281,16 +319,17 @@ export function checkClaim(claim: { family?: string; model_family?: string } | u
 export interface AttributionSummary {
   confidence: Attribution["confidence"];
   closest?: { id: string; support: number; coverage: number };
-  best?: { id: string; title: string; family: string; model_family?: string; score: number; support: number; coverage: number; unverified_matched: number; matched: { signal: string; op: string; value: unknown; observed: unknown[]; weight: number; verified: boolean; why?: string }[]; mismatched: { signal: string; op: string; value: unknown; observed: unknown[]; weight: number; why?: string }[] };
+  best?: { id: string; title: string; family: string; model_family?: string; score: number; support: number; coverage: number; unverified_matched: number; matched: { signal: string; op: string; value: unknown; observed: unknown[]; probes: string[]; weight: number; verified: boolean; why?: string }[]; mismatched: { signal: string; op: string; value: unknown; observed: unknown[]; probes: string[]; weight: number; why?: string }[] };
   ranked: { id: string; family: string; score: number; support: number; coverage: number; excluded?: string }[];
   by_model_family: Attribution["by_model_family"];
+  behavioral_hints?: BehavioralHint[];
   notes: string[];
   claim_issues: string[];
 }
 
 export function summarizeAttribution(a: Attribution, claim?: { family?: string; model_family?: string }): AttributionSummary {
   const b = a.best;
-  const fmt = (h: RuleHit) => ({ signal: h.rule.signal, op: h.rule.op, value: h.rule.value, observed: h.observed.slice(0, 3), weight: h.rule.weight ?? 1, verified: !!h.rule.verified, why: h.rule.why });
+  const fmt = (h: RuleHit) => ({ signal: h.rule.signal, op: h.rule.op, value: h.rule.value, observed: h.observed.slice(0, 3), probes: h.probes.slice(0, 8), weight: h.rule.weight ?? 1, verified: !!h.rule.verified, why: h.rule.why });
   return {
     confidence: a.confidence,
     closest: a.closest && !b ? { id: a.closest.profile.id, support: a.closest.support, coverage: a.closest.coverage } : undefined,
@@ -308,6 +347,7 @@ export function summarizeAttribution(a: Attribution, claim?: { family?: string; 
     },
     ranked: a.ranked.slice(0, 8).map((r) => ({ id: r.profile.id, family: r.profile.family, score: r.score, support: r.support, coverage: r.coverage, excluded: r.excluded })),
     by_model_family: a.by_model_family,
+    ...(a.behavioral_hints?.length ? { behavioral_hints: a.behavioral_hints } : {}),
     notes: a.notes,
     claim_issues: checkClaim(claim, a),
   };
@@ -316,11 +356,15 @@ export function summarizeAttribution(a: Attribution, claim?: { family?: string; 
 // ---------- 从一次真实运行学习档案 ----------
 
 const LEARN_WEIGHT: [RegExp, number][] = [
-  // token 计数锚点：固定提示词的 input_tokens 由分词器决定，是"到底是哪个模型"的强证据
+  // token 计数锚点：固定提示词的 input_tokens 与差值向量由分词器决定，是"到底是哪个模型"的强证据
+  [/^anchor\.tok_delta\./, 5],
   [/^anchor\./, 4],
   [/\.resp\.id_head$/, 4],
   [/\.resp\.tool_id_head$/, 3],
-  [/^limit\.[^.]+(\.[^.]+)*$/, 5],
+  [/^limit\.[^.]+\.[^.]+\.bounded$/, 1],
+  [/^limit\.[^.]+\.[^.]+\.reject_message$/, 1],
+  [/^limit\.[^.]+\.[^.]+$/, 5],
+  [/\.err\.wrapper$/, 4],
   [/\.resp\.usage_keys$/, 2],
   [/\.resp\.reasoning_field$/, 2],
   [/\.hdr\.(?!names$|content-type$)/, 3],
@@ -333,12 +377,24 @@ const LEARN_WEIGHT: [RegExp, number][] = [
 /** 到处都有的通用头：没有区分度 */
 const COMMON_HEADERS = /^(content-(type|length|encoding|security-policy)|date|connection|keep-alive|transfer-encoding|vary|cache-control|server|via|etag|access-control-allow-credentials|strict-transport-security|x-content-type-options|x-frame-options|alt-svc|age|expires|pragma)$/;
 
-/** 不学习：每次都变，或本身不稳定 */
-const LEARN_SKIP = /(\.resp\.id_len$|\.resp\.tool_id_len$|\.resp\.model$|\.hdr\.(date|content-length|x-request-id|request-id|cf-ray|apim-request-id|x-amzn-requestid)$|\.hdr\.x-ratelimit|retry-after|\.err\.status\.)/;
+/** 不学习：每次都变，或本身不稳定（瞬态 CDN/边缘节点头、长度、随机 id、分协议冗余边界、未做差值的原始 token 锚点） */
+const LEARN_SKIP = /(\.resp\.id_len$|\.resp\.tool_id_len$|\.resp\.model$|\.hdr\.(date|content-length|x-request-id|request-id|cf-ray|apim-request-id|x-amzn-requestid|x-amz-cf-pop|x-amz-cf-id|via|x-served-by|x-cache|x-cache-hits|x-envoy-upstream-service-time)$|\.hdr\.x-ratelimit|retry-after|\.err\.status\.|^(openai_chat|anthropic_messages|openai_responses|gemini_generate)\.limit\.|^anchor\.tok\.|^anchor\.tok_delta\.(openai_chat|anthropic_messages|openai_responses|gemini_generate)\.)/;
+
+/** 提取核心错误短语（剥离前导 JSON 路径与尾部 request_id/列号），供 contains 规则匹配并避免对包装敏感 */
+function coreErrorPhrase(msg: string): string {
+  let s = normalizeMessage(msg);
+  // 去掉开头的路径前缀，如 ".messages[0].content[0]: " 或 "messages.0.content.0: "
+  s = s.replace(/^\.?[a-z_][a-z0-9_[\].]*:\s+/i, "");
+  // 截断至首个 <n> / <uuid> 之前过长的可变尾部或限制在 120 字符内
+  if (s.length > 120) s = s.slice(0, 120).replace(/\s+\S*$/, "");
+  return s.trim();
+}
 
 /** 把一个目标的特征向量里"稳定"的特征（只观测到唯一取值）变成 verified:true 的规则 */
 export function profileFromFeatures(fv: FeatureVector, meta: { id: string; title?: string; family: string; model_family?: string; notes?: string; layer?: "upstream" | "gateway" }, minus?: FeatureVector): Profile {
   const rules: Rule[] = [];
+  const seenErrorPhrases = new Set<string>();
+  const seenWrappers = new Set<string>();
   // minus：只学"相对基线多出来 / 不同"的特征——用直连结果做基线，剩下的就是中间层自己的指纹
   const same = (signal: string, evs: FeatureEvidence[]) => {
     const b = minus?.get(signal);
@@ -346,12 +402,37 @@ export function profileFromFeatures(fv: FeatureVector, meta: { id: string; title
   };
   for (const [signal, evs] of [...fv.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (LEARN_SKIP.test(signal) || same(signal, evs)) continue;
-    // 中间层只学响应头：错误措辞、边界、usage 这些随路由变化，学了只会过拟合；头在各路由上都稳定
-    if (meta.layer === "gateway") continue;
+    // 中间层（gateway）学习：响应头存在性 + 剥不掉的错误包装（err.wrapper）+ 相对直连明确改变的边界（如截断 stop）
+    if (meta.layer === "gateway") {
+      if (/\.err\.wrapper$/.test(signal) && evs.length === 1 && typeof evs[0]!.value === "string") {
+        const wv = evs[0]!.value;
+        if (!seenWrappers.has(wv)) {
+          seenWrappers.add(wv);
+          rules.push({ id: `err.wrapper.${wv}`, signal: "*.err.wrapper", op: "eq", value: wv, weight: 4, verified: true, why: "gateway error wrapper observed in error responses (survives header stripping)" });
+        }
+      }
+      if (/^limit\.[^.]+\.[^.]+$/.test(signal) && !signal.endsWith(".bounded") && !signal.endsWith(".reject_message") && evs.length === 1 && typeof evs[0]!.value === "number") {
+        const baseEvs = minus?.get(signal);
+        if (baseEvs && baseEvs.length === 1 && typeof baseEvs[0]!.value === "number" && baseEvs[0]!.value !== evs[0]!.value) {
+          rules.push({ id: `gw.${signal}`, signal, op: "eq", value: evs[0]!.value, weight: 2, verified: true, why: `gateway modified effective limit (${baseEvs[0]!.value} → ${evs[0]!.value})` });
+        }
+      }
+      continue;
+    }
+    // 跳过批量生成的 AUTO-* 错误消息，避免同源报错权重淹没高价值指纹
+    if (/\.err\.message\.AUTO-/.test(signal)) continue;
     const w = LEARN_WEIGHT.find(([re]) => re.test(signal))?.[1];
     if (!w || evs.length !== 1) continue;
     const v = evs[0]!.value;
     if (v === null || v === undefined) continue;
+    const isErrMsg = /\.err\.message\./.test(signal) || /\.reject_message$/.test(signal);
+    if (isErrMsg && typeof v === "string") {
+      const phrase = coreErrorPhrase(v);
+      if (!phrase || phrase.length < 10 || seenErrorPhrases.has(phrase)) continue;
+      seenErrorPhrases.add(phrase);
+      rules.push({ id: signal, signal, op: "contains", value: phrase, weight: w, verified: true, why: `measured on ${evs[0]!.probes.length} probe(s) (normalized error phrase)` });
+      continue;
+    }
     const isHdr = /\.hdr\./.test(signal);
     rules.push({ id: signal, signal, op: "eq", value: v, weight: w, verified: true, why: `measured on ${evs[0]!.probes.length} probe(s)${isHdr ? " (header value shape)" : ""}` });
   }

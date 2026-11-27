@@ -257,7 +257,17 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
 
   const k = Math.max(1, probe.samples ?? 1);
   // 所有采样并发；第 1 次用 run_id（带 mock 日志），其余用派生的 id
-  const results = await Promise.all(Array.from({ length: k }, (_, i) => runScenario(probe, target, protocol, run.model!, i === 0 ? run.run_id : `${run.run_id}s${i}`)));
+  let results: Awaited<ReturnType<typeof runScenario>>[];
+  if (probe.sequential_ms !== undefined) {
+    // 缓存 / 计费稳定性审计：必须顺序发送同一请求，并发的请求谈不上命中缓存
+    results = [];
+    for (let i = 0; i < k; i++) {
+      if (i > 0 && probe.sequential_ms > 0 && !target.upstream_mock) await new Promise((ok) => setTimeout(ok, probe.sequential_ms));
+      results.push(await runScenario(probe, target, protocol, run.model!, run.run_id));
+    }
+  } else {
+    results = await Promise.all(Array.from({ length: k }, (_, i) => runScenario(probe, target, protocol, run.model!, i === 0 ? run.run_id : `${run.run_id}s${i}`)));
+  }
   const [first, ...rest] = results;
   run.turns = first.turns;
   run.sent_bodies = first.sent;

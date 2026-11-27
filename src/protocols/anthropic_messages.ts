@@ -57,7 +57,7 @@ export const anthropicMessages: Adapter = {
           ? { type: { auto: "auto", none: "none", required: "any" }[req.tool_choice] }
           : { type: "tool", name: req.tool_choice.name };
     }
-    if (req.parallel_tool_calls === false) {
+    if (req.parallel_tool_calls === false && tc?.type !== "none") {
       tc ??= { type: "auto" };
       tc.disable_parallel_tool_use = true;
     }
@@ -88,6 +88,7 @@ export const anthropicMessages: Adapter = {
     const server_tools: string[] = [];
     const tool_calls = [];
     for (const b of Array.isArray(body.content) ? body.content : []) {
+      if (!isObj(b)) continue;
       if (b.type === "text") {
         text += b.text ?? "";
         if (Array.isArray(b.citations)) citations += b.citations.length;
@@ -239,7 +240,7 @@ export const anthropicMessages: Adapter = {
     if (msg && !msg.stop_reason) v.push("stop_reason never set");
     if (events.length && noEventLine === events.length) v.push("SSE frames have no `event:` lines");
 
-    const body = { ...(msg ?? {}), content: blocks };
+    const body = { ...(msg ?? {}), content: blocks.filter(Boolean) };
     const ir = anthropicMessages.parse(status, body);
     ir.stream = { grammar: compressTokens(toks), violations: v, warnings: w, events: events.length, done_sentinel: done, usage_chunks: 0 };
     return ir;

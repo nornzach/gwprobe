@@ -4,9 +4,10 @@
 //   3) mock 上游日志（网关把请求改成了什么、签名是否原样回传、上游会不会拒绝）
 // 在此之上：多采样的统计判定、agent 场景的跨轮不变量、跨探针的 compare（如 reasoning effort 是否真的生效）。
 import { validate } from "./jsonschema.ts";
-import { ADAPTERS, ARGUMENTS_WIRE_TYPE, EXPECTED_ENVELOPE } from "./protocols/index.ts";
+import { ADAPTERS, ARGUMENTS_WIRE_TYPE, EXPECTED_ENVELOPE, wantsStream } from "./protocols/index.ts";
 import { schemaKeywords } from "./schema_rules.ts";
 import type {
+  EvidenceTier,
   Exchange,
   Expect,
   Finding,
@@ -21,7 +22,7 @@ import type {
 } from "./types.ts";
 import { flattenLeaves, getPath, getPathAll, idClass, isObj, mean, shapeOf, stableStringify, truncate, tryJson } from "./util.ts";
 
-type Add = (label: Label, severity: Severity, message: string, extra?: { turn?: number; evidence?: unknown }) => void;
+type Add = (label: Label, severity: Severity, message: string, extra?: { turn?: number; evidence?: unknown; tier?: EvidenceTier }) => void;
 
 const SEV: Severity[] = ["S1", "S2", "S3", "S4"];
 const capS3 = (s: Severity): Severity => (s === "S1" || s === "S2" ? "S3" : s);
@@ -47,47 +48,109 @@ function viewsOf(run: ProbeRun): SampleView[] {
 export function evaluate(probe: Probe, run: ProbeRun, baseline?: ProbeRun | null): Finding[] {
   if (run.skipped) return [];
   const findings: Finding[] = [];
-  const add: Add = (label, severity, message, extra = {}) =>
-    findings.push({ probe_id: probe.id, target: run.target, protocol: run.protocol, label, severity, message, ...extra });
-  const addStatic: Add = add;
+  const mkAdd = (defaultTier: EvidenceTier): Add => (label, severity, message, extra = {}) => {
+    const { tier, ...rest } = extra;
+    findings.push({ probe_id: probe.id, target: run.target, protocol: run.protocol, label, severity, message, evidence_tier: tier ?? defaultTier, ...rest });
+  };
+  const addDet = mkAdd("deterministic");
+  const addBase = mkAdd("baseline_diff");
+  const addBehav = mkAdd("behavioral");
 
   // 边界搜索和通用 HTTP 探针的往返不是"一次完整的生成"：静态不变量对它们没有意义（被拒的那次本来就是错误）
   const generic = !!probe.http || !!probe.limit;
   if (!generic) {
-    run.turns.forEach((t, i) => staticChecks(run.protocol, t.ir, i + 1, addStatic));
-    if (run.turns.length > 2) agentInvariants(run, add);
+    run.turns.forEach((t, i) => staticChecks(run.protocol, t.ir, i + 1, addDet));
+    if (run.turns.length > 2) agentInvariants(run, addDet);
   }
-  if (probe.limit) limitChecks(probe, run, baseline, add);
+  if (probe.limit) limitChecks(probe, run, baseline, addDet);
 
   const views = viewsOf(run);
   const mutationNA = run.notes.find((n) => n.startsWith("mutation"));
   const multiTurn = !!probe.followup || !!probe.agent;
 
-  if (probe.expect_first) checkExpect(probe, probe.expect_first, views[0], 1, add);
-  if (probe.expect_each) run.turns.forEach((_, i) => checkExpect(probe, probe.expect_each!, views[0], i + 1, add));
+  if (probe.expect_first) checkExpect(probe, probe.expect_first, views[0], 1, addBehav);
+  if (probe.expect_each) run.turns.forEach((_, i) => checkExpect(probe, probe.expect_each!, views[0], i + 1, addBehav));
 
   const expect: Expect | undefined = probe.expect || probe.expect_by_protocol?.[run.protocol] ? { ...probe.expect, ...probe.expect_by_protocol?.[run.protocol] } : undefined;
   if (expect) {
-    if (mutationNA) add("INCONCLUSIVE", "S4", mutationNA);
+    if (mutationNA) addDet("INCONCLUSIVE", "S4", mutationNA);
     else if (probe.followup && !probe.agent && run.turns.length < 2) {
-      add("INCONCLUSIVE", "S4", `final-turn expectations not checked: ${run.notes.join("; ") || "turn 2 did not run"}`);
-    } else sampledExpect(probe, expect, views, multiTurn, add);
+      addDet("INCONCLUSIVE", "S4", `final-turn expectations not checked: ${run.notes.join("; ") || "turn 2 did not run"}`);
+    } else sampledExpect(probe, expect, views, multiTurn, addBehav);
+    if (expect.cache_stable) cacheStability(views, addBehav);
   }
 
   if (probe.oracle.includes("baseline_diff") && baseline !== undefined) {
     if (!baseline || baseline.skipped) {
-      add("INCONCLUSIVE", "S4", baseline ? `baseline skipped: ${baseline.skipped}` : "no baseline run for this probe/protocol");
-    } else diffAgainstBaseline(run, baseline, add);
+      addBase("INCONCLUSIVE", "S4", baseline ? `baseline skipped: ${baseline.skipped}` : "no baseline run for this probe/protocol");
+    } else diffAgainstBaseline(run, baseline, addBase);
   }
   if (probe.classify && run.outcome) {
     const ref = probe.reference?.[run.protocol];
-    if (ref && ref !== run.outcome) add("ENUM_REMAPPED", "S4", `outcome "${run.outcome}" differs from the reference behaviour "${ref}" (reference from research notes, partly unverified)`);
-    if (baseline && baseline.outcome && baseline.outcome !== run.outcome) add("ENUM_REMAPPED", "S3", `outcome "${run.outcome}", baseline "${baseline.outcome}"`);
+    if (ref && ref !== run.outcome) addBehav("ENUM_REMAPPED", "S4", `outcome "${run.outcome}" differs from the reference behaviour "${ref}" (reference from research notes, partly unverified)`);
+    if (baseline && baseline.outcome && baseline.outcome !== run.outcome) addBase("ENUM_REMAPPED", "S3", `outcome "${run.outcome}", baseline "${baseline.outcome}"`);
   }
-  if (probe.oracle.includes("timing")) add("INCONCLUSIVE", "S4", "timing oracle is not implemented");
-  if (run.mock) mockChecks(probe, run, add);
+  if (probe.oracle.includes("timing")) timingChecks(run, baseline, addDet);
+  if (run.mock) mockChecks(probe, run, addDet);
   // tolerate：探针明确接受的标签（例如观察性探针里上游本来就会拒绝某些取值）
   return dedupe(findings.filter((f) => !probe.tolerate?.includes(f.label)));
+}
+
+// ---------- 缓存 / 计费稳定性（顺序重复同一请求） ----------
+
+function cacheStability(views: SampleView[], add: Add) {
+  const rows = views.map((v) => v.turns.at(-1)).filter((ir): ir is ResponseIR => !!ir && ir.ok && ir.metrics.input !== undefined);
+  if (rows.length < 3) return add("INCONCLUSIVE", "S4", `cache stability: only ${rows.length} successful repeat(s), need ≥ 3`);
+  const inputs = rows.map((r) => r.metrics.input!);
+  const spread = (Math.max(...inputs) - Math.min(...inputs)) / Math.max(1, Math.max(...inputs));
+  if (spread > 0.1) add("USAGE_ARITH", "S2", `the identical request was billed different input sizes across repeats: [${inputs.join(", ")}] (hidden per-channel injection or unstable usage accounting)`, { tier: "behavioral", evidence: { inputs } });
+  const warm = rows.slice(1).map((r) => r.metrics.cached);
+  if (warm.every((c) => c === undefined)) return add("MISSING", "S3", "usage has no cached-token field in any repeat (cache fields dropped, or the upstream does not report caching)");
+  const hits = warm.map((c) => c ?? 0);
+  const n = hits.filter((c) => c > 0).length;
+  const shown = `[${rows.map((r) => r.metrics.cached ?? 0).join(", ")}]`;
+  const warmWrites = rows.slice(1).filter((r) => (r.metrics.cache_write ?? 0) > 0 && (r.metrics.cached ?? 0) === 0).length;
+  const maxIn = Math.max(...inputs);
+  if (n === 0 && warmWrites > 0) {
+    add("SEMANTIC_DEGRADED", "S2", `prompt cache rewrites on repeats without hitting (${warmWrites}/${hits.length} warm repeats billed cache_write while cached=0; cached per round ${shown}) — typical of dynamic prefix injection or account rotation`, { tier: "behavioral", evidence: { cached: rows.map((r) => r.metrics.cached ?? 0), writes: rows.map((r) => r.metrics.cache_write ?? 0) } });
+  } else if (n === 0) add("MISSING", "S3", `no prompt-cache hit in ${hits.length} sequential repeats of an identical long prefix: cached tokens per round ${shown}`, { tier: "behavioral" });
+  else if (n < hits.length) add("SEMANTIC_DEGRADED", "S2", `prompt cache is unstable: ${n}/${hits.length} warm repeats hit, cached tokens per round ${shown} (typical of a multi-account / multi-channel pool without sticky routing: misses are billed at full price)`, { tier: "behavioral", evidence: { cached: rows.map((r) => r.metrics.cached ?? 0) } });
+  else if (maxIn >= 1000 && Math.min(...hits) < maxIn * 0.3) {
+    add("SEMANTIC_DEGRADED", "S2", `only a small fraction of the long prefix hit cache (${Math.min(...hits)}/${maxIn} tokens, <30%; cached per round ${shown})`, { tier: "behavioral", evidence: { inputs, cached: rows.map((r) => r.metrics.cached ?? 0) } });
+  } else if (Math.min(...hits) < Math.max(...hits) * 0.6) add("SEMANTIC_DEGRADED", "S3", `cache hit size fluctuates: cached tokens per round ${shown}`, { tier: "behavioral" });
+}
+
+// ---------- 0. 流式时序检测（假流式 / 缓冲转发） ----------
+
+function timingChecks(run: ProbeRun, baseline: ProbeRun | null | undefined, add: Add) {
+  run.turns.forEach((t, idx) => {
+    const ir = t.ir;
+    const timing = ir.stream?.timing;
+    if (!ir.ok || !timing) return;
+    if (timing.total_ms < 250 || timing.content_chunks < 4) return;
+    const turn = idx + 1;
+    const buffered =
+      (timing.span_ratio < 0.12 && timing.ttfb_ratio > 0.85) ||
+      (timing.total_ms >= 350 && timing.span_ms <= 40 && timing.tail_burst_ratio >= 0.9);
+    if (buffered) {
+      add(
+        "STREAM_BUFFERED",
+        "S2",
+        `suspected buffered/fake streaming: TTFB ${timing.ttfb_ms}ms / total ${timing.total_ms}ms (${(timing.ttfb_ratio * 100).toFixed(0)}%), ${timing.content_chunks} content chunks arrived within ${timing.span_ms}ms`,
+        { turn, evidence: timing },
+      );
+      return;
+    }
+    const baseTiming = baseline?.turns[idx]?.ir.stream?.timing;
+    if (baseTiming && baseTiming.total_ms >= 250 && baseTiming.span_ratio >= 0.35 && timing.span_ratio < 0.15) {
+      add(
+        "STREAM_BUFFERED",
+        "S2",
+        `stream pacing collapsed vs baseline: span ratio ${(timing.span_ratio * 100).toFixed(0)}% vs baseline ${(baseTiming.span_ratio * 100).toFixed(0)}%`,
+        { turn, evidence: { target: timing, baseline: baseTiming } },
+      );
+    }
+  });
 }
 
 // ---------- 1. 静态不变量 ----------
@@ -104,6 +167,13 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
     return;
   }
   if (!ir.ok) {
+    if (ir.status >= 200 && ir.status < 300) {
+      add("TYPE_CHANGED", "S2", `HTTP ${ir.status} response carried an error payload: ${truncate(ir.error?.message ?? "", 160)}`, {
+        turn,
+        evidence: truncate(JSON.stringify(ir.body) ?? "", 400),
+      });
+      return;
+    }
     const exp = EXPECTED_ENVELOPE[protocol];
     if (ir.error?.envelope !== exp) {
       add("TYPE_CHANGED", "S3", `error envelope looks like "${ir.error?.envelope}", ${protocol} clients expect "${exp}"`, {
@@ -114,6 +184,9 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
     // 校验类错误官方都是 400；422 常见于 Rust/serde 风格的网关
     if (ir.status === 422) add("ENUM_REMAPPED", "S4", "validation error returned as HTTP 422 (official APIs use 400)", { turn });
     return;
+  }
+  if (ir.finish_raw === "error") {
+    add("SEMANTIC_DEGRADED", "S2", "response terminated with finish_reason=error", { turn });
   }
   const wire = ARGUMENTS_WIRE_TYPE[protocol];
   const ids = new Set<string>();
@@ -137,6 +210,11 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
       ids.add(tc.id);
       if (protocol === "anthropic_messages" && !/^[a-zA-Z0-9_-]+$/.test(tc.id)) {
         add("ID_SHAPE", "S3", `tool_use id "${tc.id}" violates ^[a-zA-Z0-9_-]+$`, { turn });
+      }
+      if (tc.id.length > 64 && (protocol === "anthropic_messages" || protocol === "openai_chat" || protocol === "openai_responses")) {
+        add("ID_SHAPE", "S2", `tool call id length ${tc.id.length} exceeds 64-char limit (possible thought_signature pollution)`, { turn });
+      } else if (tc.id.length > 40 && (protocol === "openai_chat" || protocol === "openai_responses")) {
+        add("ID_SHAPE", "S3", `tool call id length ${tc.id.length} exceeds OpenAI 40-char convention`, { turn });
       }
     }
     if (!tc.name) add("MISSING", "S2", `tool_call[${i}] has no name`, { turn });
@@ -210,7 +288,7 @@ function agentInvariants(run: ProbeRun, add: Add) {
 
 function sampledExpect(probe: Probe, e: Expect, views: SampleView[], multiTurn: boolean, add: Add) {
   const n = views.length;
-  type Raw = { label: Label; severity: Severity; message: string; turn?: number; evidence?: unknown };
+  type Raw = { label: Label; severity: Severity; message: string; turn?: number; evidence?: unknown; tier?: EvidenceTier };
   const perSample = views.map((v) => {
     const out: Raw[] = [];
     const collect: Add = (label, severity, message, extra = {}) => out.push({ label, severity, message, ...extra });
@@ -232,12 +310,12 @@ function sampledExpect(probe: Probe, e: Expect, views: SampleView[], multiTurn: 
   const rate = probe.expect_rate;
   for (const { raw, count } of groups.values()) {
     if (n === 1) {
-      add(raw.label, raw.severity, raw.message, { turn: raw.turn ?? (multiTurn ? views[0].turns.length : undefined), evidence: raw.evidence });
+      add(raw.label, raw.severity, raw.message, { turn: raw.turn ?? (multiTurn ? views[0].turns.length : undefined), evidence: raw.evidence, tier: raw.tier });
       continue;
     }
     if (rate !== undefined && (n - count) / n >= rate) continue;
     const all = count === n;
-    add(raw.label, all ? raw.severity : capS3(raw.severity), `${raw.message} (${count}/${n} samples)`, { turn: raw.turn, evidence: raw.evidence });
+    add(raw.label, all ? raw.severity : capS3(raw.severity), `${raw.message} (${count}/${n} samples)`, { turn: raw.turn, evidence: raw.evidence, tier: raw.tier });
   }
 }
 
@@ -245,28 +323,29 @@ function checkExpect(probe: Probe, e: Expect, view: SampleView, turn: number, ad
   const ir = view.turns[turn - 1];
   if (!ir || ir.status === 0) return;
   if (e.ok === true && !ir.ok) {
-    add("REJECT_FLIP", probe.severity ?? "S1", `expected success, got HTTP ${ir.status} ${ir.error?.type ?? ""}: ${truncate(ir.error?.message ?? "", 160)}`, { turn });
+    add("REJECT_FLIP", probe.severity ?? "S1", `expected success, got HTTP ${ir.status} ${ir.error?.type ?? ""}: ${truncate(ir.error?.message ?? "", 160)}`, { turn, tier: "deterministic" });
   }
   if (e.ok === false && ir.ok) {
     add("ACCEPT_FLIP", probe.severity ?? "S2", `expected the request to be rejected, but got HTTP ${ir.status}`, {
       turn,
       evidence: truncate(ir.text || JSON.stringify(ir.tool_calls.map((t) => t.arguments_raw)), 300),
+      tier: "deterministic",
     });
   }
   if (e.status && !e.status.includes(ir.status) && (e.ok === undefined || e.ok === ir.ok)) {
-    add("ENUM_REMAPPED", "S3", `HTTP status ${ir.status}, expected ${e.status.join("/")}`, { turn });
+    add("ENUM_REMAPPED", "S3", `HTTP status ${ir.status}, expected ${e.status.join("/")}`, { turn, tier: "deterministic" });
   }
   for (const h of e.headers_has ?? []) {
     const ex = view.exchanges?.[turn - 1];
-    if (ex && !(h.toLowerCase() in ex.headers)) add("MISSING", "S3", `response header "${h}" is missing`, { turn });
+    if (ex && !(h.toLowerCase() in ex.headers)) add("MISSING", "S3", `response header "${h}" is missing`, { turn, tier: "deterministic" });
   }
   if (e.stream_error) {
     const v = ir.stream?.violations.some((x) => /error/i.test(x));
-    if (ir.ok && !v) add("SEMANTIC_DEGRADED", "S2", "upstream failed mid-stream but the client saw no error event (the error was swallowed or the stream ended silently)", { turn });
+    if (ir.ok && !v) add("SEMANTIC_DEGRADED", "S2", "upstream failed mid-stream but the client saw no error event (the error was swallowed or the stream ended silently)", { turn, tier: "deterministic" });
   }
   if (!ir.ok) {
     for (const re of e.error_matches ?? []) {
-      if (!new RegExp(re, "i").test(ir.error?.message ?? "")) add("ENUM_REMAPPED", "S4", `error message does not match /${re}/: ${truncate(ir.error?.message ?? "", 120)}`, { turn });
+      if (!new RegExp(re, "i").test(ir.error?.message ?? "")) add("ENUM_REMAPPED", "S4", `error message does not match /${re}/: ${truncate(ir.error?.message ?? "", 120)}`, { turn, tier: "deterministic" });
     }
     return;
   }
@@ -277,18 +356,18 @@ function checkExpect(probe: Probe, e: Expect, view: SampleView, turn: number, ad
     if (!ir.finish) add("MISSING", "S3", "no finish / stop reason", { turn });
     else if (!e.finish.includes(ir.finish)) add("ENUM_REMAPPED", "S3", `finish "${ir.finish_raw}" (→${ir.finish}), expected ${e.finish.join("/")}`, { turn });
   }
-  if (e.json_text && !tryJson(ir.text.trim()).ok) add("SEMANTIC_DEGRADED", "S2", "response text is not valid JSON", { turn, evidence: truncate(ir.text, 200) });
+  if (e.json_text && !tryJson(ir.text.trim()).ok) add("SEMANTIC_DEGRADED", "S2", "response text is not valid JSON", { turn, evidence: truncate(ir.text, 200), tier: "deterministic" });
   if (e.schema_valid) {
     const schema = probe.request.response_format?.schema;
     const p = tryJson(ir.text.trim());
-    if (!p.ok) add("SEMANTIC_DEGRADED", "S2", "response text is not valid JSON", { turn, evidence: truncate(ir.text, 200) });
+    if (!p.ok) add("SEMANTIC_DEGRADED", "S2", "response text is not valid JSON", { turn, evidence: truncate(ir.text, 200), tier: "deterministic" });
     else {
       const errs = validate(p.value, schema);
-      if (errs.length) add("SEMANTIC_DEGRADED", "S2", `output violates the requested schema: ${errs[0]}`, { turn, evidence: errs.slice(0, 5) });
+      if (errs.length) add("SEMANTIC_DEGRADED", "S2", `output violates the requested schema: ${errs[0]}`, { turn, evidence: errs.slice(0, 5), tier: "deterministic" });
     }
   }
-  if (e.stream_valid && !ir.stream) add("STREAM_GRAMMAR", "S2", "expected a streamed response", { turn });
-  if (e.usage_chunk && ir.stream && ir.stream.usage_chunks !== 1) add("MISSING", "S3", `include_usage: expected exactly 1 usage chunk, got ${ir.stream.usage_chunks}`, { turn });
+  if (e.stream_valid && !ir.stream) add("STREAM_GRAMMAR", "S2", "expected a streamed response", { turn, tier: "deterministic" });
+  if (e.usage_chunk && ir.stream && ir.stream.usage_chunks !== 1) add("MISSING", "S3", `include_usage: expected exactly 1 usage chunk, got ${ir.stream.usage_chunks}`, { turn, tier: "deterministic" });
 
   if (e.reasoning_present === true && !ir.reasoning_present) add("MISSING", "S3", "no reasoning content in the response", { turn });
   if (e.reasoning_present === false && ir.reasoning_present) add("PARAM_IGNORED", "S2", `reasoning content (${ir.reasoning_chars} chars) present although reasoning was disabled`, { turn });
@@ -308,6 +387,15 @@ function checkExpect(probe: Probe, e: Expect, view: SampleView, turn: number, ad
     const c = ir.metrics.cached;
     if (c === undefined) add("MISSING", "S3", "usage has no cached-token field", { turn });
     else if (c < e.cached_min) add("MISSING", "S3", `cached tokens ${c} < ${e.cached_min} (prompt cache not hit, or cache fields dropped)`, { turn });
+  }
+  const inTok = ir.metrics.input;
+  if (e.input_tokens_max !== undefined && inTok !== undefined && inTok > e.input_tokens_max) {
+    add("REQUEST_REWRITE", "S2", `hidden content suspected: this request billed ${inTok} input tokens, a plain request should be ≤ ${e.input_tokens_max} (≈${inTok - e.input_tokens_max}+ tokens were added by the gateway/upstream — injected system prompt, tool definitions or inflated usage)`, { turn, tier: "deterministic", evidence: { input_tokens: inTok, max: e.input_tokens_max } });
+  }
+  if (e.input_tokens_range && inTok !== undefined && (inTok < e.input_tokens_range[0] || inTok > e.input_tokens_range[1])) {
+    const [lo, hi] = e.input_tokens_range;
+    const heavy = inTok > hi * 1.5 || inTok < lo / 1.5;
+    add("USAGE_ARITH", heavy ? "S2" : "S3", `token count is not linear in text length: text worth ≈${Math.round((lo + hi) / 2)} tokens was billed ${inTok} (${inTok > hi ? "over-counted: inflated usage or hidden prompt" : "under-counted: different tokenizer or truncated input"})`, { turn, tier: "deterministic", evidence: { input_tokens: inTok, range: e.input_tokens_range } });
   }
   if (e.server_tool && ir.server_tools.length === 0) {
     add("PARAM_IGNORED", "S2", "server-side tool was not executed although it was requested (silently dropped, or the model chose not to use it)", { turn });
@@ -384,7 +472,7 @@ function limitChecks(probe: Probe, run: ProbeRun, baseline: ProbeRun | null | un
 export function evaluateCompare(probe: Probe, run: ProbeRun, against: ProbeRun | undefined): Finding[] {
   const c = probe.compare;
   if (!c || run.skipped) return [];
-  const mk = (label: Label, severity: Severity, message: string): Finding[] => [{ probe_id: probe.id, target: run.target, protocol: run.protocol, label, severity, message }];
+  const mk = (label: Label, severity: Severity, message: string): Finding[] => [{ probe_id: probe.id, target: run.target, protocol: run.protocol, label, severity, message, evidence_tier: "behavioral" }];
   if (!against || against.skipped) return mk("INCONCLUSIVE", "S4", `compare skipped: no run of ${c.against}`);
   const vals = (r: ProbeRun) => viewsOf(r).map((v) => metricOf(v.turns.at(-1), c.metric)).filter((x): x is number => x !== undefined);
   const a = vals(run);
@@ -661,6 +749,7 @@ function requestRewriteChecks(protocol: Protocol, sent: Obj, e: MockJournalEntry
   if (sa.cache_control && !sb.cache_control) rw("S2", "cache_control breakpoint dropped");
   if (sa.stop?.length && !sb.stop?.length) rw("S2", "stop sequences dropped");
   if (sa.temperature !== undefined && sb.temperature !== sa.temperature) rw("S3", `temperature ${sa.temperature} → ${sb.temperature}`);
+  if (!wantsStream(sent) && isObj(e.body.stream_options)) rw("S2", "gateway injected stream_options into a non-streaming request");
 
   if (!cross) rawDiff(sent, e.body, rw);
 }

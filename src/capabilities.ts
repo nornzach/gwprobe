@@ -106,6 +106,17 @@ export function lint(probes: Probe[], caps: Capability[], profiles: Profile[]): 
     if (p.limit && p.cost === "zero") issues.push({ level: "warn", where: p.id, message: "limit probes send many requests; cost should not be 'zero'" });
     for (const c of asList(p.capability)) if (!capIds.has(c)) issues.push({ level: "error", where: p.id, message: `unknown capability "${c}"` });
   }
+  if (produced.has("anchor.tok.base")) {
+    for (const sig of [...produced]) {
+      const m = /^anchor\.tok\.([a-z0-9_-]+)$/.exec(sig);
+      if (m && m[1] !== "base") {
+        produced.add(`anchor.tok_delta.${m[1]}`);
+        for (const proto of ["openai_chat", "anthropic_messages", "openai_responses", "gemini_generate"]) {
+          produced.add(`anchor.tok_delta.${proto}.${m[1]}`);
+        }
+      }
+    }
+  }
   for (const c of caps) {
     for (const pat of c.probes ?? []) if (![...probeIds].some((id) => matchesProbe(pat, id))) issues.push({ level: "error", where: c.id, message: `capability links "${pat}" which matches no probe` });
   }

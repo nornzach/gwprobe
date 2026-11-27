@@ -6,6 +6,14 @@ layer: gateway
 notes: learned from target "litellm-oai,litellm-anth" at
   2026-11-27T04:10:08.167Z, minus the baseline "deepseek"
 rules:
+  - id: err.wrapper.litellm
+    signal: "*.err.wrapper"
+    op: eq
+    value: litellm
+    weight: 4
+    verified: true
+    why: gateway error wrapper observed in error responses (survives header
+      stripping)
   - id: hdr.x-litellm-attempted-fallbacks
     signal: "*.hdr.x-litellm-attempted-fallbacks"
     op: present

@@ -6,12 +6,13 @@ import { parseArgs } from "node:util";
 import { capabilityCoverage, loadCapabilities, lint } from "./capabilities.ts";
 import { costAllowed, loadProbes, loadTargets } from "./config.ts";
 import { startMock } from "./mock/server.ts";
-import { type ReportData, worstSeverity, writeReport } from "./report.ts";
+import { type ReportData, renderHtml, renderMarkdown, worstSeverity, writeReport } from "./report.ts";
 import { runSelfcheck, runSuite, type SuiteEvent } from "./suite.ts";
 import { type Cost, PROTOCOLS, type Probe, type Protocol } from "./types.ts";
 import { discoverPacks, filterPacks, loadPlugins, packRoots } from "./packs.ts";
+import { findPreset, matchPreset } from "./presets.ts";
 import { attribute, loadProfiles, type Profile, profileFromFeatures, summarizeAttribution } from "./profiles.ts";
-import { collectFeatures, type FeatureVector } from "./signals.ts";
+import { collectFeatures, enrichFeatures, type FeatureVector } from "./signals.ts";
 import { anthropicFields, geminiFields, geminiToolNames, openaiFields, renderProbeFile, renderToolProbeFile, unionVariants } from "./specgen.ts";
 import { coverage, extractAnthropic, extractGemini, extractOpenAI, loadCorpus, renderSpecDiff, specDiff, type IgnoreRule } from "./spec.ts";
 import { startUi } from "./ui/server.ts";
@@ -34,6 +35,8 @@ const HELP = `gwprobe — LLM 网关黑盒兼容性检测器
   gwprobe spec-gen  --openai-sdk <types 目录> --gemini <discovery.json> --anthropic-sdk <types 目录> [--out packs/auto]
                                                              从官方 spec 自动生成"字段接受度探针"（顶层字段 + 枚举值 + anthropic-beta 名）
   gwprobe attribute --from <结果目录> [--target <名>]        用当前档案对已保存的结果重新做来源归属（不联网）
+  gwprobe render    --from <结果目录> [--out <目录>] [--reattribute]
+                                                             从已有 results.json 重新渲染 report.md 与 report.html
   gwprobe profile-from-run --from <结果目录> --target <名> --id <档案id> --family <来源> [--model-family <模型>]
                            [--layer gateway --minus-from <直连结果目录> [--minus-target <名>]]   只学相对直连多出来的特征 = 中间层指纹
                                                              把一次真实运行里稳定的特征固化成实测档案
@@ -42,6 +45,8 @@ const HELP = `gwprobe — LLM 网关黑盒兼容性检测器
   --targets <文件>     目标配置（默认 targets.yaml；key 放在 .env）
   --probes <目录>      探针目录（默认 probes）
   --only <id,...>      只跑这些探针（前缀匹配）
+  --preset <名>        预设套件：quick / compact / agent:claude / agent:codex / agent:opencode / agent:pi / identity / boundaries
+  --group-test         对可合并的 SM Schema 探针启用先合后拆分组探测（省流）
   --protocol <p,...>   只跑这些协议：${PROTOCOLS.join(", ")}
   --max-cost <c>       zero | low | high（默认 low）
   --concurrency <n>    同时在途的运行数（默认 4；被测服务限流敏感时调低）
@@ -58,6 +63,9 @@ const { positionals, values } = parseArgs({
     "baseline-dir": { type: "string" },
     probes: { type: "string", default: "probes" },
     only: { type: "string" },
+    preset: { type: "string" },
+    "group-test": { type: "boolean", default: false },
+    reattribute: { type: "boolean", default: false },
     protocol: { type: "string" },
     "max-cost": { type: "string", default: "low" },
     concurrency: { type: "string" },
@@ -101,7 +109,11 @@ const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const err = (...a: unknown[]) => console.error(...a);
 
 function selectProbes(): Probe[] {
-  let probes = loadProbes(values.probes!, PACKS).filter((p) => costAllowed(p.cost, values["max-cost"] as Cost));
+  const all = loadProbes(values.probes!, PACKS);
+  const preset = values.preset ? findPreset(values.preset) : undefined;
+  let probes = preset ? matchPreset(values.preset!, all) : all;
+  const maxCost = (preset?.allowHighCost && values["max-cost"] === "low" ? "high" : values["max-cost"]) as Cost;
+  probes = probes.filter((p) => costAllowed(p.cost, maxCost));
   if (values.only) {
     const ids = values.only.split(",");
     probes = probes.filter((p) => ids.some((id) => p.id.startsWith(id)));
@@ -109,7 +121,11 @@ function selectProbes(): Probe[] {
   return probes;
 }
 
-const protocolFilter = (): Protocol[] => (values.protocol ? (values.protocol.split(",") as Protocol[]) : [...PROTOCOLS]);
+const protocolFilter = (): Protocol[] => {
+  if (values.protocol) return values.protocol.split(",") as Protocol[];
+  const preset = values.preset ? findPreset(values.preset) : undefined;
+  return preset?.protocols?.length ? [...preset.protocols] : [...PROTOCOLS];
+};
 
 function progress(e: SuiteEvent) {
   if (e.type === "phase") err(`${e.phase === "baseline" ? "基线" : "目标"}: ${e.target}`);
@@ -123,9 +139,9 @@ function progress(e: SuiteEvent) {
 }
 
 function finish(data: ReportData, outDir: string) {
-  const { md, json } = writeReport(outDir, data);
+  const { md, html, json } = writeReport(outDir, data);
   const worst = worstSeverity(data.findings);
-  err(`\n报告: ${md}\n数据: ${json}\n最严重: ${worst ?? "无"}`);
+  err(`\n报告: ${md}\n网页: ${html}\n数据: ${json}\n最严重: ${worst ?? "无"}`);
   const failOn = values["fail-on"];
   const order = ["S1", "S2", "S3", "S4"];
   if (failOn && worst && order.indexOf(worst) <= order.indexOf(failOn)) process.exitCode = 1;
@@ -141,6 +157,7 @@ async function cmdRun() {
     protocols: protocolFilter(),
     profiles: loadProfiles(profileDirs()),
     concurrency: values.concurrency ? Number(values.concurrency) : undefined,
+    groupTest: values["group-test"],
     onEvent: progress,
   });
   finish(data, values.out ?? join("out", stamp()));
@@ -322,7 +339,7 @@ const featuresOf = (data: ReportData, target: string): FeatureVector => {
   if (!f) throw new Error(`结果里没有目标 ${target} 的特征向量（可用：${Object.keys(data.features ?? {}).join(", ") || "无"}）`);
   const fv: FeatureVector = new Map();
   for (const [k, v] of Object.entries(f)) fv.set(k, v as { value: any; probes: string[] }[]);
-  return fv;
+  return enrichFeatures(fv);
 };
 
 function cmdAttribute() {
@@ -341,6 +358,7 @@ function cmdAttribute() {
     if (profiles.some((p) => p.layer === "gateway")) {
       const g = summarizeAttribution(attribute(profiles, featuresOf(data, t), "gateway"));
       console.log(g.best ? `  中间层: ${g.best.title}  置信度 ${g.confidence}  支持度 ${(g.best.support * 100).toFixed(0)}%  覆盖率 ${(g.best.coverage * 100).toFixed(0)}%` : `  中间层: 没有已知的中间层匹配${g.closest ? `（最接近 ${g.closest.id}，支持 ${(g.closest.support * 100).toFixed(0)}%）` : ""}`);
+      for (const h of g.behavioral_hints ?? []) console.log(`  ⚠ 剥头行为线索: 疑似 ${h.title}（${h.signals.join(", ")}）`);
     }
   }
 }
@@ -385,6 +403,34 @@ function cmdProfileFromRun() {
   err(`已写入 ${file}（${profile.rules.length} 条实测规则）`);
 }
 
+function cmdRender() {
+  if (!values.from) throw new Error("--from <结果目录> is required");
+  const data = loadResults(values.from);
+  if (values.reattribute) {
+    const profiles = loadProfiles(profileDirs());
+    const attribution: NonNullable<ReportData["attribution"]> = {};
+    const gateway: NonNullable<ReportData["gateway"]> = {};
+    for (const t of data.targets ?? Object.keys(data.features ?? {})) {
+      if (!data.features?.[t]) continue;
+      const fv = featuresOf(data, t);
+      if (profiles.some((p) => (p.layer ?? "upstream") === "upstream")) attribution[t] = summarizeAttribution(attribute(profiles, fv));
+      if (profiles.some((p) => p.layer === "gateway")) gateway[t] = summarizeAttribution(attribute(profiles, fv, "gateway"));
+    }
+    if (Object.keys(attribution).length) data.attribution = attribution;
+    if (Object.keys(gateway).length) data.gateway = gateway;
+  }
+  if (values.out) {
+    finish(data, values.out);
+    return;
+  }
+  const dir = existsSync(join(values.from, "results.json")) ? values.from : resolve(values.from, "..");
+  const md = join(dir, "report.md");
+  const html = join(dir, "report.html");
+  writeFileSync(md, renderMarkdown(data));
+  writeFileSync(html, renderHtml(data));
+  err(`\n报告: ${md}\n网页: ${html}`);
+}
+
 const COMMANDS: Record<string, () => unknown> = {
   packs: cmdPacks,
   coverage: cmdCoverage,
@@ -392,6 +438,7 @@ const COMMANDS: Record<string, () => unknown> = {
   "spec-diff": cmdSpecDiff,
   "spec-gen": cmdSpecGen,
   attribute: cmdAttribute,
+  render: cmdRender,
   "profile-from-run": cmdProfileFromRun,
   run: cmdRun,
   baseline: cmdBaseline,

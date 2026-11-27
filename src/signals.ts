@@ -9,16 +9,26 @@
 import type { Exchange, Obj, Probe, ProbeRun, Protocol, SignalObs, SignalSpec, Turn } from "./types.ts";
 import { getPath, isObj } from "./util.ts";
 
-/** 把错误消息里每次都变的部分（请求 id、uuid、时间戳、长随机串）抹掉，保留措辞和数字（数字常常就是上限） */
+/** 把错误消息里每次都变的部分（请求 id、uuid、时间戳、行列号、长随机串）抹掉，保留措辞和数字（数字常常就是上限） */
 export function normalizeMessage(msg: string): string {
   return msg
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<uuid>")
     .replace(/\b(req|request|msg|resp|chatcmpl|toolu|call|rs|fc)[_-][A-Za-z0-9_-]{8,}\b/g, "<$1-id>")
     .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?/g, "<ts>")
+    .replace(/\bat line \d+ column \d+\b/gi, "at line <n> column <n>")
+    .replace(/\s*\(request_id:\s*[^)]+\)/gi, "")
     .replace(/\b[A-Za-z0-9_-]{28,}\b/g, "<id>")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 400);
+}
+
+/** 从错误消息中抽取包装前缀（例如 litellm.BadRequestError → "litellm"） */
+export function detectErrorWrapper(msg: string): string | undefined {
+  if (/^litellm\.[A-Za-z0-9_]+Error\b/.test(msg)) return "litellm";
+  const m = /^([A-Za-z0-9_.-]+Exception)\s*[-:]/.exec(msg);
+  if (m) return m[1]!;
+  return undefined;
 }
 
 /** id 的"头部"：能区分来源的那一截（msg_01、msg_bdrk_01、chatcmpl-、resp_、toolu_vrtx_01 …） */
@@ -98,13 +108,20 @@ export function autoSignals(probe: Probe, run: ProbeRun): SignalObs[] {
       if (isObj(ir.usage)) add("resp.usage_keys", Object.keys(ir.usage).sort());
     }
     if (ir.finish_raw) add("resp.finish_raw", ir.finish_raw);
-    if (ir.stream) add("stream.grammar", ir.stream.grammar);
+    if (ir.stream) {
+      add("stream.grammar", ir.stream.grammar);
+      if (ir.stream.sse_comments?.length) add("stream.sse_comments", ir.stream.sse_comments);
+    }
     if (ir.reasoning_field) add("resp.reasoning_field", ir.reasoning_field);
   } else if (ex.status >= 400 && ir.error) {
     add("err.envelope", ir.error.envelope);
     if (ir.error.type) add("err.type", String(ir.error.type));
     if (ir.error.code !== undefined && ir.error.code !== null) add("err.code", String(ir.error.code));
-    if (ir.error.message) add(`err.message.${probe.id}`, normalizeMessage(ir.error.message));
+    if (ir.error.message) {
+      add(`err.message.${probe.id}`, normalizeMessage(ir.error.message));
+      const wrapper = detectErrorWrapper(ir.error.message);
+      if (wrapper) add("err.wrapper", wrapper);
+    }
     add(`err.status.${probe.id}`, ex.status);
   }
   return out;
@@ -155,6 +172,9 @@ function declared(spec: SignalSpec, probe: Probe, run: ProbeRun): SignalObs | un
     case "stream":
       raw = ir.stream?.grammar;
       break;
+    case "metric":
+      raw = (ir.metrics as Obj)?.[spec.path ?? ""];
+      break;
   }
   const as = spec.as ?? (spec.from === "error" ? "normalized" : undefined);
   const value = transform(raw, as);
@@ -170,10 +190,14 @@ export function extractSignals(probe: Probe, run: ProbeRun): SignalObs[] {
     if (o) out.push(o);
   }
   if (run.limit) {
-    const base = `limit.${probe.limit?.signal ?? probe.id}`;
+    const sig = probe.limit?.signal ?? probe.id;
+    const base = `limit.${sig}`;
     const l = run.limit;
     const here = { probe_id: probe.id, protocol: run.protocol };
-    if (l.value !== undefined && l.bounded !== "inconclusive") out.push({ id: base, value: l.value, ...here });
+    if (l.value !== undefined && l.bounded !== "inconclusive") {
+      out.push({ id: base, value: l.value, ...here });
+      out.push({ id: `${run.protocol}.${base}`, value: l.value, ...here });
+    }
     out.push({ id: `${base}.bounded`, value: l.bounded, ...here });
     if (l.reject_message) out.push({ id: `${base}.reject_message`, value: normalizeMessage(l.reject_message), ...here });
   }
@@ -190,19 +214,75 @@ export type FeatureVector = Map<string, FeatureEvidence[]>;
 
 const key = (v: SignalObs["value"]) => JSON.stringify(v);
 
-export function collectFeatures(runs: ProbeRun[]): FeatureVector {
-  const out: FeatureVector = new Map();
-  for (const r of runs) {
-    for (const s of r.signals ?? []) {
-      const list = out.get(s.id) ?? [];
-      const hit = list.find((e) => key(e.value) === key(s.value));
-      if (hit) {
-        if (!hit.probes.includes(s.probe_id)) hit.probes.push(s.probe_id);
-      } else list.push({ value: s.value, probes: [s.probe_id] });
-      out.set(s.id, list);
+function pushEvidence(fv: FeatureVector, id: string, value: SignalObs["value"], probes: string[]) {
+  const list = fv.get(id) ?? [];
+  const hit = list.find((e) => key(e.value) === key(value));
+  if (hit) {
+    for (const p of probes) if (!hit.probes.includes(p)) hit.probes.push(p);
+  } else {
+    list.push({ value, probes: [...new Set(probes)] });
+  }
+  fv.set(id, list);
+}
+
+/** 从已有特征向量派生衍生特征（分词器差值锚点 + 离线结果错误包装识别） */
+export function enrichFeatures(fv: FeatureVector): FeatureVector {
+  // 1) 从 anchor.tok.<proto>.base 与同协议锚点派生差值（抵消网关注入 system prompt 带来的常数偏移）
+  const baseByProto = new Map<string, { value: number; probes: string[] }>();
+  for (const [id, evs] of fv.entries()) {
+    const m = /^anchor\.tok\.([a-z0-9_]+)\.base$/.exec(id);
+    if (m && evs.length === 1 && typeof evs[0]!.value === "number") {
+      baseByProto.set(m[1]!, { value: evs[0]!.value, probes: evs[0]!.probes });
     }
   }
-  return out;
+  const cross = new Map<string, { val: number; probes: string[] }[]>();
+  for (const [id, evs] of [...fv.entries()]) {
+    const m = /^anchor\.tok\.([a-z0-9_]+)\.([a-z0-9_-]+)$/.exec(id);
+    if (!m || m[2] === "base" || evs.length !== 1 || typeof evs[0]!.value !== "number") continue;
+    const base = baseByProto.get(m[1]!);
+    if (!base) continue;
+    const delta = evs[0]!.value - base.value;
+    const probes = [...new Set([...base.probes, ...evs[0]!.probes])];
+    pushEvidence(fv, `anchor.tok_delta.${m[1]}.${m[2]}`, delta, probes);
+    (cross.get(m[2]!) ?? cross.set(m[2]!, []).get(m[2]!)!).push({ val: delta, probes });
+  }
+  for (const [k, items] of cross) {
+    const uniq = new Set(items.map((x) => x.val));
+    if (uniq.size === 1) {
+      pushEvidence(fv, `anchor.tok_delta.${k}`, items[0]!.val, items.flatMap((x) => x.probes));
+    }
+  }
+  // 2) 兼容历史 results.json：从 *.err.message.* 中补抽 *.err.wrapper
+  for (const [id, evs] of [...fv.entries()]) {
+    const m = /^([a-z0-9_]+)\.err\.message\./.exec(id);
+    if (!m) continue;
+    for (const ev of evs) {
+      if (typeof ev.value !== "string") continue;
+      const w = detectErrorWrapper(ev.value);
+      if (w) pushEvidence(fv, `${m[1]}.err.wrapper`, w, ev.probes);
+    }
+  }
+  return fv;
+}
+
+export function collectFeatures(runs: ProbeRun[]): FeatureVector {
+  const out: FeatureVector = new Map();
+  // 按协议索引 anchor.tok.<k>（支持不带协议前缀的通用探针信号，在收集时展开到分协议信号）
+  const perProtoTok = new Map<string, { value: number; probes: string[] }>();
+  for (const r of runs) {
+    for (const s of r.signals ?? []) {
+      pushEvidence(out, s.id, s.value, [s.probe_id]);
+      const tm = /^anchor\.tok\.([a-z0-9_-]+)$/.exec(s.id);
+      if (tm && typeof s.value === "number") {
+        perProtoTok.set(`${r.protocol}:${tm[1]}`, { value: s.value, probes: [s.probe_id] });
+      }
+    }
+  }
+  for (const [pk, v] of perProtoTok) {
+    const [proto, name] = pk.split(":");
+    pushEvidence(out, `anchor.tok.${proto}.${name}`, v.value, v.probes);
+  }
+  return enrichFeatures(out);
 }
 
 export function featuresToJson(fv: FeatureVector): Obj {

@@ -22,6 +22,8 @@ export interface MockOptions {
   /** 只记录违规，不按真实上游那样返回 400 */
   lenient?: boolean;
   log?: boolean;
+  /** 流式响应帧间延迟（毫秒），用于端到端测试真流式 vs 假流式 */
+  streamDelayMs?: number;
 }
 
 export interface MockServer {
@@ -132,7 +134,7 @@ function resolve(protocol: Protocol, spec: ScriptTurn, s: RequestSummary, body: 
 
   const outLen = (text?.length ?? 0) + resolvedCalls.reduce((n, c) => n + c.args_str.length, 0);
   const reasoning_tokens = thinking ? Math.ceil(thinking.length / 4) : 0;
-  const input_tokens = Math.ceil(JSON.stringify(body).length / 4);
+  const input_tokens = approxTokens(body);
   // 请求里带了哪些"需要在响应里体现"的可选特性（logprobs、predicted outputs、background、includeThoughts、safetySettings）
   const gc = body.generationConfig ?? {};
   const feat: Resolved["feat"] = {
@@ -157,13 +159,26 @@ function resolve(protocol: Protocol, spec: ScriptTurn, s: RequestSummary, body: 
   };
 }
 
+/** 近似分词：剥除内部 mock 标记后只数请求里的字符串值，单词、每 3 位数字、标点各算 1 个 token，外加固定信封开销 */
+function approxTokens(body: unknown): number {
+  const texts: string[] = [];
+  const walk = (v: unknown) => {
+    if (typeof v === "string") texts.push(v.replace(/\[mock:[^\]]+\]/g, ""));
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") Object.values(v).forEach(walk);
+  };
+  walk(body);
+  const n = texts.join(" ").match(/\p{L}+|\d{1,3}|[^\s\p{L}\d]/gu)?.length ?? 0;
+  return n + 7;
+}
+
 export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
   const journal: MockJournalEntry[] = [];
   const issued = new Map<string, Set<string>>();
   /** 每个 run 上一轮的输入 token 数：用来模拟前缀缓存命中 */
   const lastInput = new Map<string, number>();
   /** Responses 的已发出响应：id → 累计的工具结果数（previous_response_id 续写时还原上下文） */
-  const responses = new Map<string, { toolResults: number; script: string; run: string }>();
+  const responses = new Map<string, { toolResults: number; script: string; run: string; tokens: number }>();
   const log = (...a: unknown[]) => opts.log && console.error("[mock]", ...a);
 
   const json = (res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
@@ -297,9 +312,11 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
       const prev = lastInput.get(run) ?? 0;
       const cached = prev >= 256 ? Math.floor((prev * 0.9) / 64) * 64 : 0;
       const r = resolve(protocol, spec, summary, body, stream, cached);
+      // Responses 链式续写：上游会把前序对话也算进 input
+      if (inherited) r.input_tokens += inherited.tokens;
       if (protocol === "openai_responses") {
         r.response_id = `resp_${randHex(12)}`;
-        responses.set(r.response_id, { toolResults: summary.tool_result_count, script, run });
+        responses.set(r.response_id, { toolResults: summary.tool_result_count, script, run, tokens: r.input_tokens + r.output_tokens });
       }
       lastInput.set(run, r.input_tokens);
       if (r.signature) {
@@ -312,7 +329,17 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
       log(protocol, run, script, stream ? "stream" : "json", `${r.calls.length} call(s)`);
       if (stream) {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-        res.end(renderSse(protocol, r, model, body.stream_options?.include_usage === true));
+        const payload = renderSse(protocol, r, model, body.stream_options?.include_usage === true);
+        if (opts.streamDelayMs && opts.streamDelayMs > 0) {
+          const frames = payload.split("\n\n").filter(Boolean);
+          for (const f of frames) {
+            res.write(f + "\n\n");
+            await new Promise((ok) => setTimeout(ok, opts.streamDelayMs));
+          }
+          res.end();
+        } else {
+          res.end(payload);
+        }
       } else {
         json(res, 200, renderJson(protocol, r, model));
       }

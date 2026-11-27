@@ -1,5 +1,8 @@
 node_modules/
 out/
+dist/
+release/
+desktop/icon.png
 .env
 targets.yaml
 targets.mock.yaml

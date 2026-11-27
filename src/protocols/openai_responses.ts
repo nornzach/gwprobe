@@ -144,6 +144,7 @@ export const openaiResponses: Adapter = {
     let done = false;
     const items = new Map<number, Obj>();
     const argBuf = new Map<string, string>();
+    const doneArgs = new Map<string, string>();
 
     for (const ev of events) {
       if (ev.data === "[DONE]") {
@@ -184,6 +185,7 @@ export const openaiResponses: Adapter = {
           break;
         case "response.function_call_arguments.done": {
           const acc = argBuf.get(d.item_id);
+          if (typeof d.item_id === "string" && typeof d.arguments === "string") doneArgs.set(d.item_id, d.arguments);
           if (acc !== undefined && acc !== d.arguments) v.push("function_call_arguments deltas do not concatenate to .done arguments");
           break;
         }
@@ -207,6 +209,14 @@ export const openaiResponses: Adapter = {
     if ((!Array.isArray(body.output) || body.output.length === 0) && streamed.length) {
       if (terminal) w.push("terminal response has empty output; rebuilt from output_item events");
       body = { ...body, output: streamed };
+    }
+    for (const item of Array.isArray(body.output) ? body.output : []) {
+      if (item?.type === "function_call" && typeof item.id === "string" && doneArgs.has(item.id)) {
+        const expectedArgs = doneArgs.get(item.id)!;
+        if (expectedArgs.length > 0 && (!item.arguments || item.arguments === "")) {
+          v.push(`function_call "${item.name ?? item.id}" arguments from .done event were dropped in final output`);
+        }
+      }
     }
     const ir = openaiResponses.parse(status, body);
     ir.stream = { grammar: compressTokens(toks), violations: v, warnings: w, events: events.length, done_sentinel: done, usage_chunks: 0 };

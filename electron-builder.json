@@ -1,0 +1,27 @@
+{
+  "appId": "dev.gwprobe.desktop",
+  "productName": "gwprobe",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "desktop/**/*",
+    "package.json",
+    "node_modules/yaml/**/*"
+  ],
+  "extraResources": [
+    { "from": "probes", "to": "probes" },
+    { "from": "packs", "to": "packs" },
+    { "from": "profiles", "to": "profiles" }
+  ],
+  "mac": {
+    "category": "public.app-category.developer-tools",
+    "icon": "desktop/icon.png",
+    "target": ["dir", "dmg"]
+  },
+  "win": {
+    "icon": "desktop/icon.png",
+    "target": ["nsis"]
+  }
+}

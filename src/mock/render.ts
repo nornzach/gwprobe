@@ -91,7 +91,7 @@ function chatSse(r: Resolved, model: string, includeUsage: boolean): string {
   const delta = (d: Obj, finish: string | null = null) => chunks.push({ ...base, choices: [{ index: 0, delta: d, finish_reason: finish }], ...u });
   delta({ role: "assistant", content: "", refusal: null });
   for (const part of r.thinking ? splitParts(r.thinking, 2) : []) delta({ reasoning_content: part });
-  for (const part of r.text ? splitParts(r.text, 2) : []) delta({ content: part });
+  for (const part of r.text ? splitParts(r.text, r.text.length > 120 ? 6 : 2) : []) delta({ content: part });
   const tcs = chatToolCalls(r);
   tcs.forEach((tc: Obj, i) => {
     const args: string = tc.type === "custom" ? tc.custom.input : tc.function.arguments;
@@ -175,7 +175,7 @@ function anthropicSse(r: Resolved, model: string): string {
       frames.push({ type: "content_block_delta", index: i, delta: { type: "signature_delta", signature: block.signature } });
     } else if (block.type === "text") {
       frames.push({ type: "content_block_start", index: i, content_block: { type: "text", text: "" } });
-      for (const part of splitParts(block.text, 2)) frames.push({ type: "content_block_delta", index: i, delta: { type: "text_delta", text: part } });
+      for (const part of splitParts(block.text, block.text.length > 120 ? 6 : 2)) frames.push({ type: "content_block_delta", index: i, delta: { type: "text_delta", text: part } });
       for (const c of block.citations ?? []) frames.push({ type: "content_block_delta", index: i, delta: { type: "citations_delta", citation: c } });
     } else if (block.type === "tool_use" || block.type === "server_tool_use") {
       const call = r.calls.find((c) => c.id === block.id);
@@ -262,7 +262,7 @@ function responsesSse(r: Resolved, model: string): string {
       const part = item.content[0];
       e("response.output_item.added", { output_index, item: { ...item, status: "in_progress", content: [] } });
       e("response.content_part.added", { item_id: item.id, output_index, content_index: 0, part: { ...part, text: "", annotations: [] } });
-      for (const delta of splitParts(part.text, 2)) e("response.output_text.delta", { item_id: item.id, output_index, content_index: 0, delta });
+      for (const delta of splitParts(part.text, part.text.length > 120 ? 6 : 2)) e("response.output_text.delta", { item_id: item.id, output_index, content_index: 0, delta });
       e("response.output_text.done", { item_id: item.id, output_index, content_index: 0, text: part.text });
       e("response.content_part.done", { item_id: item.id, output_index, content_index: 0, part });
     } else if (item.type === "function_call") {
@@ -333,7 +333,7 @@ function geminiSse(r: Resolved, model: string): string {
   // 每个 part 一个 chunk（文本再拆开）；最后一个 chunk 带 finishReason 与 usage
   const chunks: Obj[][] = [];
   for (const p of parts) {
-    if (typeof p.text === "string" && p.text.length > 1 && !p.thoughtSignature) chunks.push(splitParts(p.text, 2).map((t) => ({ ...p, text: t })));
+    if (typeof p.text === "string" && p.text.length > 1 && !p.thoughtSignature) chunks.push(splitParts(p.text, p.text.length > 120 ? 6 : 2).map((t) => ({ ...p, text: t })));
     else chunks.push([p]);
   }
   const flat = chunks.flat();

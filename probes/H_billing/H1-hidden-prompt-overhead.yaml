@@ -1,0 +1,20 @@
+id: H1-hidden-prompt-overhead
+group: H 计费与缓存
+title: 一句 hello 到底被计了多少输入 token
+description: >
+  不带 system、不带工具，只发 "hello"。官方接口计 5~15 个 input token（Gemini 更少）；超过 40 说明网关或上游把
+  隐藏的 system prompt / 工具定义 / 额外上下文塞进了你的请求并计费（逆向中转站常见：hello 被计 5000）。
+  这是绝对值检查，不依赖官方基线。
+capability: identity.response_shape
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
+oracle: [shape]
+cost: zero
+mock_script: text_only
+request:
+  max_tokens: 16
+  messages:
+    - role: user
+      content: "hello"
+expect:
+  ok: true
+  input_tokens_max: 40

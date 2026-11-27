@@ -94,6 +94,9 @@ function anthropic(b: Obj, E: Fn, W: Fn, pre: Pre) {
   if (ccCount > 4) E(`A maximum of 4 blocks with cache_control may be provided. Found ${ccCount}.`);
   if (b.output_format) W("legacy output_format requires the structured-outputs-2025-11-13 beta header");
   if (isObj(b.tool_choice) && !["auto", "any", "tool", "none"].includes(b.tool_choice.type)) E(`tool_choice.type "${b.tool_choice.type}" is invalid`);
+  if (isObj(b.tool_choice) && b.tool_choice.type === "none" && "disable_parallel_tool_use" in b.tool_choice) {
+    E("tool_choice.none.disable_parallel_tool_use: Extra inputs are not permitted");
+  }
   const th = b.thinking;
   if (th !== undefined) {
     if (!["enabled", "disabled", "adaptive"].includes(th?.type)) E(`thinking.type: Input should be 'enabled', 'disabled' or 'adaptive'`);
@@ -101,6 +104,7 @@ function anthropic(b: Obj, E: Fn, W: Fn, pre: Pre) {
       if (typeof th.budget_tokens !== "number" || th.budget_tokens < 1024) E("thinking.enabled.budget_tokens: Input should be greater than or equal to 1024");
       else if (typeof b.max_tokens === "number" && th.budget_tokens >= b.max_tokens) E("`max_tokens` must be greater than `thinking.budget_tokens`");
       if (isObj(b.tool_choice) && (b.tool_choice.type === "any" || b.tool_choice.type === "tool")) E("Thinking may not be enabled when tool_choice forces tool use.");
+      if (typeof b.temperature === "number" && b.temperature !== 1) E("`temperature` may only be set to 1 when thinking is enabled");
     }
   }
   if (b.output_config?.effort !== undefined && !EFFORTS.includes(b.output_config.effort)) E(`output_config.effort: invalid value "${b.output_config.effort}"`);
@@ -128,6 +132,7 @@ function anthropic(b: Obj, E: Fn, W: Fn, pre: Pre) {
 function responses(b: Obj, E: Fn, W: Fn, pre: Pre) {
   if (b.input === undefined && !b.previous_response_id) E("input is required");
   for (const f of CHAT_ONLY) if (f in b) E(`Unsupported parameter: '${f}'`);
+  if (isObj(b.stream_options) && "include_usage" in b.stream_options) E("Unknown parameter: 'stream_options.include_usage'");
   (Array.isArray(b.tools) ? b.tools : []).forEach((t: Obj, i: number) => {
     if (t.type !== "function") return;
     if (!t.name) E(`tools[${i}].name is required`);
