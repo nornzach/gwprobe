@@ -53,6 +53,19 @@ node --env-file=.env src/cli.ts run --target my-gateway --only LIM,ID- --max-cos
 node src/cli.ts attribute --from out/<结果目录> --target my-gateway
 ```
 
+**不想花钱、先看看效果**（零成本、不需要任何 key）：
+
+```bash
+node src/cli.ts mock --port 8790 &                       # 起 mock 上游
+cp targets.mock.example.yaml targets.yaml                # mock 扮演 Anthropic 官方 / Bedrock / Azure Foundry / OpenAI / Azure OpenAI
+node src/cli.ts run --target mock-bedrock-claude,mock-anthropic-1p --only LIM-images-count,LIM-temperature --max-cost high --protocol anthropic_messages
+
+# 离线重放仓库里自带的真实实测结果（DeepSeek 直连 + LiteLLM / CLIProxyAPI / new-api）
+node src/cli.ts attribute --from examples/results/litellm --target litellm-anth
+```
+
+**自己搭网关测试床**：`targets.gateways.example.yaml` 对应 [eval/](eval/) 里的 Docker 网关（LiteLLM / CLIProxyAPI / new-api，上游同一个 DeepSeek），步骤见 [eval/README.md](eval/README.md)。
+
 直连基线可以存成快照复用，不必每次重复花钱：
 
 ```bash
@@ -62,7 +75,7 @@ node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
 
 ## 能力一览
 
-- **547 个探针**，声明式 YAML：工具调用（并行、强制、strict、自定义工具）、`json_schema` 关键字矩阵、流式事件语法、推理控制（effort / budget / 各家方言）、多轮 Agent 循环（带工具模拟器）、内置/服务端工具、缓存、错误处理，以及对 Claude Code / Codex / opencode / pi 的接入形态探针。
+- **559 个探针**，声明式 YAML：工具调用（并行、强制、strict、自定义工具）、`json_schema` 关键字矩阵、流式事件语法、推理控制（effort / budget / 各家方言）、多轮 Agent 循环（带工具模拟器）、内置/服务端工具、缓存、错误处理，以及对 Claude Code / Codex / opencode / pi 的接入形态探针。
 - **三档判定**：静态不变量（协议规定的类型、信封、流式语法、usage 算术）→ 直连基线逐字段差分 → mock 上游日志（网关把请求改成了什么、推理签名是否原样回传）。
 - **边界自动二分**（`limit:` 探针）：把 `${n}` 从小加到大再二分，收敛到"最大被接受的取值"，同时记下拒绝时的错误原文。只把 400 / 413 / 422 当作"被拒"，限流与连接错误不会被误读成上限；`verify` 防止"功能被静默忽略"被误读成"没有上限"。
 - **来源识别**：自动抽取响应 id 形状、响应头、usage 字段集、错误措辞、边界数值等特征，用档案（`profiles/*.yaml`）打分，给出排序、命中/不符证据、支持度与覆盖率；**证据不够时明说"不认识"**，不会硬挑一个。上游来源与中间层分开判定。
@@ -75,7 +88,7 @@ node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
 ## 诚实性
 
 - **没有实测的东西不会被当成结论。** 来自厂商文档、没有对真实服务测过的规则，在档案里一律 `verified: false`，报告里标 ◌；对真实服务跑一次后用 `profile-from-run` 才会变成实测规则（✔）。
-- 仓库里的**实测档案只有 DeepSeek 与三个网关**（`profiles/measured/`）。Anthropic 官方 / Bedrock / Vertex / Azure / OpenAI / Gemini 的档案目前都是文档假设——欢迎有这些服务访问权限的人跑一遍、提交实测档案。
+- 仓库里的**实测档案只有 DeepSeek 与三个网关**（`examples/results/` 是产生它们的真实运行结果）（`profiles/measured/`）。Anthropic 官方 / Bedrock / Vertex / Azure / OpenAI / Gemini 的档案目前都是文档假设——欢迎有这些服务访问权限的人跑一遍、提交实测档案。
 - "语义探针"（带可判定预期）与"接受度探针"（只说明字段被接受/转发）在 `gwprobe coverage` 里分开统计，后者不证明功能生效。
 - 响应头指纹会随网关版本变化；`spec-diff` 的"覆盖"按名字匹配，会高估。
 
@@ -101,6 +114,7 @@ gwprobe coverage       # 能力清单 × 探针
 ## 目录
 
 ```
+examples/   真实实测结果（精简版，不含请求体）：可离线跑 attribute / profile-from-run
 src/        检测器：协议适配、执行、判定、边界搜索、信号与档案、spec 抽取、mock、Web 控制台
 probes/     核心探针        packs/   各厂商与主题的包（含 spec-gen 生成的 auto 包）
 profiles/   来源档案        eval/    真实 Agent 评测镜像

@@ -53,6 +53,19 @@ node --env-file=.env src/cli.ts run --target my-gateway --only LIM,ID- --max-cos
 node src/cli.ts attribute --from out/<result dir> --target my-gateway
 ```
 
+**Try it without spending anything** (no keys needed):
+
+```bash
+node src/cli.ts mock --port 8790 &                       # start the mock upstream
+cp targets.mock.example.yaml targets.yaml                # mock impersonates Anthropic first-party / Bedrock / Azure Foundry / OpenAI / Azure OpenAI
+node src/cli.ts run --target mock-bedrock-claude,mock-anthropic-1p --only LIM-images-count,LIM-temperature --max-cost high --protocol anthropic_messages
+
+# replay the real measured results shipped in this repo (DeepSeek direct + LiteLLM / CLIProxyAPI / new-api), offline
+node src/cli.ts attribute --from examples/results/litellm --target litellm-anth
+```
+
+**Your own gateway test bed**: `targets.gateways.example.yaml` matches the Docker gateways in [eval/](eval/) (LiteLLM / CLIProxyAPI / new-api, one shared DeepSeek upstream); steps in [eval/README.md](eval/README.md).
+
 Snapshot the direct baseline once instead of paying for it every run:
 
 ```bash
@@ -62,7 +75,7 @@ node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
 
 ## Features
 
-- **547 declarative YAML probes**: tool calls (parallel, forced, strict, custom), a `json_schema` keyword matrix, streaming grammar, reasoning controls (effort / budget / vendor dialects), multi-turn agent loops with a tool simulator, built-in / server tools, caching, error handling, and wire-shape probes for Claude Code, Codex, opencode and pi.
+- **559 declarative YAML probes**: tool calls (parallel, forced, strict, custom), a `json_schema` keyword matrix, streaming grammar, reasoning controls (effort / budget / vendor dialects), multi-turn agent loops with a tool simulator, built-in / server tools, caching, error handling, and wire-shape probes for Claude Code, Codex, opencode and pi.
 - **Three-tier oracle**: static invariants (protocol types, envelopes, stream grammar, usage arithmetic) → field-by-field diff against a direct baseline → mock-upstream journal (what the gateway rewrote, whether reasoning signatures round-trip).
 - **Automatic boundary search** (`limit:` probes): grows `${n}` then bisects to the largest accepted value and records the rejection text. Only 400 / 413 / 422 count as rejections; rate limits and connection errors are never read as limits; `verify` stops "feature silently ignored" from being read as "no limit".
 - **Provider attribution**: extracts response-id shapes, headers, usage field sets, error wording and boundary values, scores them against profiles (`profiles/*.yaml`) and reports ranking, matched/mismatched evidence, support and coverage. **It says "unknown" when the evidence is insufficient** instead of guessing. Upstream provider and middle layer are judged separately.

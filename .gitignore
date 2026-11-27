@@ -8,6 +8,6 @@ targets.mock.yaml
 baselines/
 specs/*
 !specs/fetch.sh
-# 真实 Agent 流量回放探针：含各 Agent 的完整系统提示词，不随仓库分发；用 eval/capture_to_probes.mjs 在本机生成
-probes/K_real/
+# Claude Code 的流量回放探针含其专有系统提示词，不随仓库分发；用 eval/capture_to_probes.mjs 在本机生成
+probes/K_real/KR-claude-*
 eval/results/

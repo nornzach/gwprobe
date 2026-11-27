@@ -61,7 +61,7 @@ node eval/analyze.mjs eval/results/direct
 
 - `litellm/config.yaml`：`ds-oai`（openai/ 提供方，Anthropic / Responses 入站由 LiteLLM 转换）与 `ds-anth`（anthropic/ 提供方，可透传）
 - `cliproxy/config.template.yaml`：`ds-oai`（openai-compatibility）与 `ds-anth`（claude 组）；`__KEY__` 启动时替换
-- `newapi/setup.mjs`：初始化 new-api（管理员、两个渠道、令牌），打印令牌 key
+- `newapi/setup.mjs`：初始化 new-api（管理员、两个渠道、令牌），打印令牌 key。初始管理员密码从环境变量 `NEWAPI_ROOT_PASSWORD` 读取（随便定一个，只用于这个一次性容器），`add_quota.mjs` 也读它
 
 ```bash
 docker network create gwnet

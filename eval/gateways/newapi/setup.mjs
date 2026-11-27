@@ -1,4 +1,7 @@
 // 初始化 new-api：建管理员、建两个渠道（OpenAI 兼容 / Claude 消息格式，都指向 DeepSeek）、建一个令牌，打印令牌 key。
+// 管理员密码来自环境变量，不在仓库里写死
+const ROOT_PASSWORD = process.env.NEWAPI_ROOT_PASSWORD;
+if (!ROOT_PASSWORD) throw new Error("set NEWAPI_ROOT_PASSWORD (any value; it becomes the initial root password of the throwaway new-api container)");
 // 在评测镜像里、与 gw-newapi 同一个 docker 网络下运行：  docker run -i --network gwnet -e DEEPSEEK_API_KEY=... --entrypoint node gwprobe-eval - < setup.mjs
 const BASE = process.env.NEWAPI ?? "http://gw-newapi:3000";
 const KEY = process.env.DEEPSEEK_API_KEY;
@@ -17,8 +20,8 @@ async function call(method, path, body) {
 const st = await call("GET", "/api/status");
 const onlyKey = process.argv.includes("--key-only");
 console.error("status.setup =", st.data?.setup, "version =", st.data?.version);
-if (st.data && st.data.setup === false) console.error("setup:", JSON.stringify(await call("POST", "/api/setup", { username: "root", password: "root12345", confirmPassword: "root12345", SelfUseModeEnabled: true, DemoSiteEnabled: false })).slice(0, 200));
-const login = await call("POST", "/api/user/login", { username: "root", password: "root12345" });
+if (st.data && st.data.setup === false) console.error("setup:", JSON.stringify(await call("POST", "/api/setup", { username: "root", password: ROOT_PASSWORD, confirmPassword: ROOT_PASSWORD, SelfUseModeEnabled: true, DemoSiteEnabled: false })).slice(0, 200));
+const login = await call("POST", "/api/user/login", { username: "root", password: ROOT_PASSWORD });
 uid = String(login.data?.user?.id ?? login.data?.id ?? "1");
 bearer = login.data?.access_token ?? "";
 console.error("login:", login.success, "uid", uid);
