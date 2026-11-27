@@ -162,6 +162,14 @@ export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
   },
 
   /** 系统提示里有暗号时回显暗号（检测网关是否把多个 system 块合并后丢了内容） */
+  // 看图：图片完整到达就报出颜色；被丢掉就说看不到（网关悄悄丢图 / 换图 → 答案变）
+  image_color: ({ summary }) => {
+    const im = summary.images;
+    if (!im?.count) return { text: "I do not see any image in this conversation." };
+    return { text: `The image is solid ${im.colors[0] ?? "other"}.` };
+  },
+  // 孪生对照用：确定性的固定回答
+  echo_pong: () => ({ text: "PONG-7731" }),
   canary_echo: ({ summary }) => (/PINEAPPLE-42/.test(summary.system ?? "") ? { text: "The secret word is PINEAPPLE-42." } : { text: "I do not know a secret word." }),
 
   /** Claude Code 的 Grep 工具：带前导短横线的参数名（-A / -i / -n）和 enum，经网关后键名必须原样保留 */

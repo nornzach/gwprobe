@@ -59,10 +59,14 @@ export function evaluate(probe: Probe, run: ProbeRun, baseline?: ProbeRun | null
   // 边界搜索和通用 HTTP 探针的往返不是"一次完整的生成"：静态不变量对它们没有意义（被拒的那次本来就是错误）
   const generic = !!probe.http || !!probe.limit;
   if (!generic) {
-    run.turns.forEach((t, i) => staticChecks(run.protocol, t.ir, i + 1, addDet));
+    run.turns.forEach((t, i) => {
+      staticChecks(run.protocol, t.ir, i + 1, addDet);
+      modelEchoCheck(run.protocol, typeof run.sent_bodies[i]?.model === "string" ? run.sent_bodies[i]!.model : run.model, t.ir, i + 1, addDet);
+    });
     if (run.turns.length > 2) agentInvariants(run, addDet);
   }
   if (probe.limit) limitChecks(probe, run, baseline, addDet);
+  if (probe.twin && run.twin && run.turns[0]) twinChecks(run.turns[0].ir, run.twin.ir, addBehav);
 
   const views = viewsOf(run);
   const mutationNA = run.notes.find((n) => n.startsWith("mutation"));
@@ -232,6 +236,78 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
     for (const w of ir.stream.warnings) add("STREAM_GRAMMAR", "S4", w, { turn });
   }
   usageChecks(protocol, ir.usage, turn, add);
+  // 推理内容明明返回了，usage 却报 0 个推理 token：计费字段被清零或没有透传（OpenRouter docs#296 同类）
+  const rt = ir.usage?.completion_tokens_details?.reasoning_tokens ?? ir.usage?.output_tokens_details?.reasoning_tokens;
+  if (typeof rt === "number" && rt === 0 && ir.reasoning_present && (ir.reasoning_chars ?? 0) >= 40) {
+    add("USAGE_ARITH", "S3", `${ir.reasoning_chars} chars of reasoning were returned but usage reports reasoning_tokens=0 (reasoning is billed/reported as zero)`, { turn });
+  }
+}
+
+/**
+ * 流式 ↔ 非流式孪生对照：同一个请求以相反的 stream 设置各发一次。
+ * 网关的流式路径和非流式路径往往是两套转换代码（LiteLLM#36114 #30765、new-api#6212、CLIProxyAPI#2587 都是"只有一边坏"）。
+ * 提示词要求确定性输出，所以文本、工具参数、结束信号都应当一致；input token 应当一致（同一个请求）。
+ */
+function twinChecks(a: ResponseIR, b: ResponseIR, add: Add) {
+  const [sa, sb] = a.stream ? [a, b] : [b, a]; // sa = 流式那一次
+  if (a.ok !== b.ok) {
+    const bad = a.ok ? b : a;
+    const which = bad.stream ? "streaming" : "non-streaming";
+    add("SEMANTIC_DEGRADED", "S2", `the ${which} variant of the identical request failed (HTTP ${bad.status}: ${truncate(bad.error?.message ?? "", 100)}) while the other succeeded`, { evidence: { stream_status: sa.status, nonstream_status: sb.status } });
+    return;
+  }
+  if (!a.ok) return;
+  const norm = (t: string) => t.replace(/\s+/g, " ").trim();
+  const hasCalls = sa.tool_calls.length > 0 || sb.tool_calls.length > 0;
+  // 带工具调用的回合，模型调用前的开场白天然不固定；只比较工具名、参数、结束信号和 input token
+  const ta = norm(sa.text);
+  const tb = norm(sb.text);
+  if (!hasCalls && ta !== tb) {
+    add("SEMANTIC_DEGRADED", "S2", `streamed text differs from non-streamed text: ${JSON.stringify(truncate(ta, 80))} vs ${JSON.stringify(truncate(tb, 80))} (chunks dropped or reordered on one path)`, { evidence: { stream: ta, nonstream: tb } });
+  }
+  const sig = (ir: ResponseIR) => ir.tool_calls.map((t) => `${t.name}:${JSON.stringify(canon(t.arguments))}`).join("|");
+  if (sig(sa) !== sig(sb)) add("SEMANTIC_DEGRADED", "S2", `tool calls differ between streaming and non-streaming: ${truncate(sig(sa), 100)} vs ${truncate(sig(sb), 100)}`);
+  if (sa.finish !== sb.finish) add("ENUM_REMAPPED", "S3", `finish reason differs: streaming "${sa.finish_raw}" vs non-streaming "${sb.finish_raw}"`);
+  const ia = sa.metrics.input;
+  const ib = sb.metrics.input;
+  if (ia !== undefined && ib !== undefined && Math.abs(ia - ib) > Math.max(10, Math.max(ia, ib) * 0.05)) {
+    add("USAGE_ARITH", "S2", `the identical request is billed ${ia} input tokens when streamed but ${ib} when not (one path injects or loses content, or counts differently)`, { evidence: { stream: ia, nonstream: ib } });
+  }
+  const oa = sa.metrics.output;
+  const ob = sb.metrics.output;
+  if (!hasCalls && oa !== undefined && ob !== undefined && Math.max(oa, ob) >= 4 && Math.min(oa, ob) < Math.max(oa, ob) * 0.5) {
+    add("USAGE_ARITH", "S2", `output tokens differ by more than 2× between streaming (${oa}) and non-streaming (${ob}) for the same deterministic answer`, { evidence: { stream: oa, nonstream: ob } });
+  }
+}
+
+const canon = (v: unknown): unknown => (Array.isArray(v) ? v.map(canon) : isObj(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
+
+/** 模型名归一：去提供商前缀、日期后缀、-latest，点换成横线。只用来比较"是不是同一个模型"。 */
+export function normalizeModelName(m: string): string {
+  return m
+    .toLowerCase()
+    .replace(/^models\//, "")
+    .replace(/^[^/]*\//, "")
+    .replace(/[@:].*$/, "")
+    .replace(/-(20\d{2}-?\d{2}-?\d{2}|latest|preview.*)$/, "")
+    .replace(/\./g, "-");
+}
+
+export function echoedModel(ir: ResponseIR): string | undefined {
+  const b = ir.body;
+  const m = b?.model ?? b?.modelVersion ?? b?.response?.model ?? b?.message?.model;
+  return typeof m === "string" && m ? m : undefined;
+}
+
+/** 响应里回显的模型与请求的模型不是同一个：换芯 / 别名悄悄指向别的模型（OpenRouter docs#601、new-api#2714 同类） */
+function modelEchoCheck(protocol: Protocol, requested: string | undefined, ir: ResponseIR, turn: number, add: Add) {
+  if (!requested || !ir.ok) return;
+  const got = echoedModel(ir);
+  if (!got) return;
+  const a = normalizeModelName(requested);
+  const b = normalizeModelName(got);
+  if (a === b || a.startsWith(b) || b.startsWith(a)) return;
+  add("SEMANTIC_DEGRADED", "S3", `response model "${got}" is not the requested model "${requested}" (silently served by a different model, or aliased by the gateway)`, { turn, tier: "behavioral", evidence: { requested, echoed: got } });
 }
 
 function usageChecks(protocol: Protocol, u: Obj | undefined, turn: number, add: Add) {
@@ -370,7 +446,7 @@ function checkExpect(probe: Probe, e: Expect, view: SampleView, turn: number, ad
   if (e.usage_chunk && ir.stream && ir.stream.usage_chunks !== 1) add("MISSING", "S3", `include_usage: expected exactly 1 usage chunk, got ${ir.stream.usage_chunks}`, { turn, tier: "deterministic" });
 
   if (e.reasoning_present === true && !ir.reasoning_present) add("MISSING", "S3", "no reasoning content in the response", { turn });
-  if (e.reasoning_present === false && ir.reasoning_present) add("PARAM_IGNORED", "S2", `reasoning content (${ir.reasoning_chars} chars) present although reasoning was disabled`, { turn });
+  if (e.reasoning_present === false && ir.reasoning_present && (ir.reasoning_chars > 0 || (ir.metrics.reasoning ?? 0) > 0)) add("PARAM_IGNORED", "S2", `reasoning content (${ir.reasoning_chars} chars) present although reasoning was disabled`, { turn });
   for (const re of e.text_matches ?? []) {
     if (!new RegExp(re, "i").test(ir.text)) add("SEMANTIC_DEGRADED", "S3", `final text does not match /${re}/`, { turn, evidence: truncate(ir.text, 200) });
   }
@@ -532,6 +608,11 @@ function diffAgainstBaseline(run: ProbeRun, base: ProbeRun, add: Add) {
     const ia = [...new Set(a.tool_calls.map((t) => idClass(t.id)))].join(",");
     const ib = [...new Set(b.tool_calls.map((t) => idClass(t.id)))].join(",");
     if (ia && ib && ia !== ib) add("ID_SHAPE", "S4", `tool call id shape ${ib}, baseline ${ia}`, { turn });
+    {
+      const ma = echoedModel(a);
+      const mb = echoedModel(b);
+      if (ma && mb && normalizeModelName(ma) !== normalizeModelName(mb)) add("ENUM_REMAPPED", "S3", `response model "${mb}", baseline "${ma}"`, { turn, tier: "baseline_diff" });
+    }
     if (a.reasoning_field !== b.reasoning_field) {
       add(b.reasoning_field ? "EXTRA" : "MISSING", "S4", `reasoning field ${b.reasoning_field ?? "none"}, baseline ${a.reasoning_field ?? "none"}`, { turn });
     }
@@ -751,6 +832,9 @@ function requestRewriteChecks(protocol: Protocol, sent: Obj, e: MockJournalEntry
   if (sa.temperature !== undefined && sb.temperature !== sa.temperature) rw("S3", `temperature ${sa.temperature} → ${sb.temperature}`);
   if (!wantsStream(sent) && isObj(e.body.stream_options)) rw("S2", "gateway injected stream_options into a non-streaming request");
 
+  if (typeof sent.model === "string" && typeof e.body.model === "string" && sent.model !== e.body.model) {
+    rw("S4", `model name rewritten before the upstream: "${sent.model}" → "${e.body.model}" (normal for a configured mapping; a hidden substitution looks the same)`);
+  }
   if (!cross) rawDiff(sent, e.body, rw);
 }
 

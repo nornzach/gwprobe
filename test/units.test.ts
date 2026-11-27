@@ -97,3 +97,15 @@ describe("stream reducers", () => {
     assert.ok(bad.stream?.violations.some((x) => x.includes("do not concatenate")));
   });
 });
+
+test("model echo: normalization ignores provider prefix, date suffix and dots but not the model family", async () => {
+  const { normalizeModelName } = await import("../src/oracle.ts");
+  assert.equal(normalizeModelName("anthropic/claude-sonnet-4.5"), normalizeModelName("claude-sonnet-4-5-20250929"));
+  assert.equal(normalizeModelName("gpt-4o-2024-08-06"), normalizeModelName("gpt-4o"));
+  assert.notEqual(normalizeModelName("claude-sonnet-4-5"), normalizeModelName("claude-haiku-3-5"));
+});
+
+test("shapeOf treats undefined-valued keys as absent (snapshot baselines lose them in JSON)", async () => {
+  const { shapeOf } = await import("../src/util.ts");
+  assert.deepEqual([...shapeOf({ a: 1, usage: undefined }).keys()], [...shapeOf(JSON.parse(JSON.stringify({ a: 1, usage: undefined }))).keys()]);
+});

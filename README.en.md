@@ -75,7 +75,7 @@ node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
 
 ## Features
 
-- **559 declarative YAML probes**: tool calls (parallel, forced, strict, custom), a `json_schema` keyword matrix, streaming grammar, reasoning controls (effort / budget / vendor dialects), multi-turn agent loops with a tool simulator, built-in / server tools, caching, error handling, and wire-shape probes for Claude Code, Codex, opencode and pi.
+- **582 declarative YAML probes** (232 of them are `spec-gen` field-acceptance probes that only mean something against a direct baseline; the rest are hand-written semantic probes): tool calls (parallel, forced, strict, custom), a `json_schema` keyword matrix, streaming grammar, reasoning controls (effort / budget / vendor dialects), multi-turn agent loops with a tool simulator, built-in / server tools, caching, error handling, and wire-shape probes for Claude Code, Codex, opencode and pi.
 - **Three-tier oracle**: static invariants (protocol types, envelopes, stream grammar, usage arithmetic) → field-by-field diff against a direct baseline → mock-upstream journal (what the gateway rewrote, whether reasoning signatures round-trip).
 - **Automatic boundary search** (`limit:` probes): grows `${n}` then bisects to the largest accepted value and records the rejection text. Only 400 / 413 / 422 count as rejections; rate limits and connection errors are never read as limits; `verify` stops "feature silently ignored" from being read as "no limit".
 - **Provider attribution**: extracts response-id shapes, headers, usage field sets, error wording and boundary values, scores them against profiles (`profiles/*.yaml`) and reports ranking, matched/mismatched evidence, support and coverage. **It says "unknown" when the evidence is insufficient** instead of guessing. Upstream provider and middle layer are judged separately.
@@ -85,9 +85,22 @@ node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
 - **Web console**: diff matrix, evidence drawer (redacted request, copy-paste curl, SSE timeline), measured-boundary table, attribution view, history and baselines.
 - **Eval image** ([eval/](eval/)): runs the real Claude Code, Codex, opencode and pi in Docker behind a capture proxy, so you can compare what they actually send through different gateways.
 
+## What you can see depends on where you stand
+
+The same defect is visible or invisible depending on your vantage point. `npm run recall` reproduces 58 real defects from the LiteLLM / new-api / sub2api / CLIProxyAPI / OpenRouter issue trackers on a pass-through gateway, asserts every one is caught, and asserts the clean gateway yields zero findings.
+
+| Scenario | What you have | What you can see |
+|---|---|---|
+| Self-hosted gateway whose upstream channel is gwprobe's mock | the exact request the gateway sent upstream | everything, including silent request rewrites (dropped fields, rewritten ids, injected placeholder text, rewritten `model`) |
+| Black-box relay + direct baseline | responses + official responses | stream grammar, tool arguments, finish reasons, usage arithmetic, whether images / system prompts take effect, stream-vs-non-stream consistency, model echo; **not** "request was rewritten but upstream didn't complain" |
+| Black-box, no baseline | responses only | static invariants and each probe's own expectations; weakest |
+
+The `JOURNAL_ONLY` and `MOCK_LIMITED` sets in `test/recall.slow.ts` list what each limitation hides.
+
 ## Honesty about evidence
 
 - **Nothing unmeasured is presented as a conclusion.** Rules taken from vendor docs and never checked against the real service are `verified: false` (shown as ◌); `profile-from-run` against a real service turns them into measured rules (✔).
+- **OpenRouter and sub2api have no measured profile yet**, only a few response-feature rules (mostly weak). The defects their issue trackers expose are in the recall fault catalog, but have not been run against the real services.
 - The **measured profiles in this repo cover DeepSeek and three gateways only** (`profiles/measured/`). Profiles for Anthropic first-party / Bedrock / Vertex / Azure / OpenAI / Gemini are documentation hypotheses. If you have access to those services, running the probes and contributing measured profiles is the most valuable contribution.
 - "Semantic probes" (with a checkable expectation) and "acceptance probes" (the field is accepted / forwarded, nothing more) are counted separately in `gwprobe coverage`.
 - Header fingerprints change between gateway versions, and `spec-diff` matches by name, so it overestimates coverage.

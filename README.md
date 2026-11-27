@@ -34,6 +34,7 @@ OpenRouter、LiteLLM、new-api / one-api、CLIProxyAPI、sub2api，以及 vLLM /
 git clone https://github.com/nornzach/gwprobe && cd gwprobe
 npm install
 npm test                       # 单元 + 端到端：自检零发现，坏网关的各种改写全部被检出
+npm run recall                 # 慢（1–2 分钟）：58 个上游 issue 缺陷逐个复现，断言全部被检出、干净网关零发现
 node src/cli.ts selfcheck      # 起一个临时 mock 上游，所有探针自比，任何发现都是检测器自己的误报
 node src/cli.ts list           # 列出探针
 npm run ui                     # Web 控制台 http://127.0.0.1:7788（只监听本机）
@@ -75,7 +76,7 @@ node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
 
 ## 能力一览
 
-- **559 个探针**，声明式 YAML：工具调用（并行、强制、strict、自定义工具）、`json_schema` 关键字矩阵、流式事件语法、推理控制（effort / budget / 各家方言）、多轮 Agent 循环（带工具模拟器）、内置/服务端工具、缓存、错误处理，以及对 Claude Code / Codex / opencode / pi 的接入形态探针。
+- **582 个探针**（其中 232 个是 `spec-gen` 自动生成的字段接受度探针，只有对照直连基线才有判定意义；其余是手写的语义探针），声明式 YAML：工具调用（并行、强制、strict、自定义工具）、`json_schema` 关键字矩阵、流式事件语法、推理控制（effort / budget / 各家方言）、多轮 Agent 循环（带工具模拟器）、内置/服务端工具、缓存、错误处理，以及对 Claude Code / Codex / opencode / pi 的接入形态探针。
 - **三档判定**：静态不变量（协议规定的类型、信封、流式语法、usage 算术）→ 直连基线逐字段差分 → mock 上游日志（网关把请求改成了什么、推理签名是否原样回传）。
 - **边界自动二分**（`limit:` 探针）：把 `${n}` 从小加到大再二分，收敛到"最大被接受的取值"，同时记下拒绝时的错误原文。只把 400 / 413 / 422 当作"被拒"，限流与连接错误不会被误读成上限；`verify` 防止"功能被静默忽略"被误读成"没有上限"。
 - **来源识别**：自动抽取响应 id 形状、响应头、usage 字段集、错误措辞、边界数值等特征，用档案（`profiles/*.yaml`）打分，给出排序、命中/不符证据、支持度与覆盖率；**证据不够时明说"不认识"**，不会硬挑一个。上游来源与中间层分开判定。
@@ -85,9 +86,22 @@ node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
 - **Web 控制台**：差异矩阵、证据抽屉（脱敏的请求、一键复制的 curl、SSE 时间线）、实测边界表、来源归属、历史与基线管理。
 - **评测镜像**（[eval/](eval/)）：Docker 里跑真实的 Claude Code、Codex、opencode、pi，经抓包代理记录它们真正发出的请求，再放到不同网关后面对比。
 
+## 能扫出什么，取决于你站在哪
+
+同一个缺陷，在不同场景下能不能被看见是不一样的。`npm run recall` 把 58 个来自 LiteLLM / new-api / sub2api / CLIProxyAPI / OpenRouter 上游 issue 的真实缺陷逐个复现到透传网关上，断言它们被检出、且干净网关零发现：
+
+| 场景 | 你有什么 | 能看见什么 |
+|---|---|---|
+| 自建网关，上游渠道指向 gwprobe 的 mock | 网关发给上游的请求原文 | 全部，包括静默改写请求（丢字段、改 id、插占位文本、改写 model） |
+| 黑盒中转站 + 直连基线 | 响应 + 官方响应 | 流式语法、工具参数、结束信号、usage 算术、图片/system 是否生效、流式与非流式是否一致、model 回显等；**看不见**"改了请求但上游没报错"这一类 |
+| 黑盒、没有基线 | 只有响应 | 静态不变量与探针自带的期望，能力最弱 |
+
+两条要点：**请求被悄悄改写但回答恰好还对**，只有 mock 日志看得见；mock 的缓存按 run 而不是前缀内容模拟，`tool_choice` 降级这类也要在真实上游上由 G6 / H3 / B3 判定。召回测试里的 `JOURNAL_ONLY` / `MOCK_LIMITED` 两个集合就是这两类的清单。
+
 ## 诚实性
 
 - **没有实测的东西不会被当成结论。** 来自厂商文档、没有对真实服务测过的规则，在档案里一律 `verified: false`，报告里标 ◌；对真实服务跑一次后用 `profile-from-run` 才会变成实测规则（✔）。
+- **OpenRouter 与 sub2api 目前没有实测档案**，只有少量响应特征规则（多数标为 weak）；它们在上游 issue 里暴露的缺陷已写进召回测试的故障目录，但没有对真实服务跑过。
 - 仓库里的**实测档案只有 DeepSeek 与三个网关**（`examples/results/` 是产生它们的真实运行结果）（`profiles/measured/`）。Anthropic 官方 / Bedrock / Vertex / Azure / OpenAI / Gemini 的档案目前都是文档假设——欢迎有这些服务访问权限的人跑一遍、提交实测档案。
 - "语义探针"（带可判定预期）与"接受度探针"（只说明字段被接受/转发）在 `gwprobe coverage` 里分开统计，后者不证明功能生效。
 - 响应头指纹会随网关版本变化；`spec-diff` 的"覆盖"按名字匹配，会高估。

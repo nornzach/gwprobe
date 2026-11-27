@@ -35,6 +35,8 @@ export interface RequestSummary {
   reasoning?: { effort?: string; off?: boolean; budget?: number };
   stop?: string[];
   temperature?: number;
+  /** 请求里内联 PNG 的数量与第一个像素的颜色名（mock 用来"看图"） */
+  images?: { count: number; colors: string[] };
 }
 
 export interface NextTurn {

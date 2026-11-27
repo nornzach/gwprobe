@@ -120,7 +120,7 @@ function chunk(type: string, data: Buffer): Buffer {
 }
 
 /** w×h 的 RGB PNG。noise=false：纯色（几个字节就能表达很大的像素数，用来测"像素上限"）；noise=true：伪随机像素（几乎不可压缩，用来测"字节上限"） */
-export function makePng(w: number, h: number, opts: { noise?: boolean; seed?: number } = {}): Buffer {
+export function makePng(w: number, h: number, opts: { noise?: boolean; seed?: number; rgb?: [number, number, number] } = {}): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0);
   ihdr.writeUInt32BE(h, 4);
@@ -137,9 +137,10 @@ export function makePng(w: number, h: number, opts: { noise?: boolean; seed?: nu
         raw[o + i] = x >>> 24;
       }
     } else {
-      // 纯色，颜色随 seed 变化，让每张图的字节都不同（避免被去重）
-      raw[o + 1] = (opts.seed ?? 0) & 255;
-      raw[o + 2] = ((opts.seed ?? 0) >> 8) & 255;
+      // 纯色，颜色随 seed 变化，让每张图的字节都不同（避免被去重）；rgb 指定时用指定颜色
+      raw[o + 1] = opts.rgb ? opts.rgb[0] : (opts.seed ?? 0) & 255;
+      raw[o + 2] = opts.rgb ? opts.rgb[1] : ((opts.seed ?? 0) >> 8) & 255;
+      if (opts.rgb) raw[o + 3] = opts.rgb[2];
       for (let i = 4; i < stride; i++) raw[o + i] = raw[o + 1 + ((i - 1) % 3)]!;
     }
   }
@@ -150,6 +151,7 @@ export function makePng(w: number, h: number, opts: { noise?: boolean; seed?: nu
  * images：count 张图。size 用 w/h（像素），或 bytes_target（用噪声图逼近这个字节数，单张）。
  * 默认 8×8，约 70 字节，所以"300 张"也只有几十 KB，测的是"张数上限"而不是体积。
  */
+const COLORS: Record<string, [number, number, number]> = { red: [230, 20, 20], green: [20, 200, 20], blue: [20, 20, 230] };
 registerGenerator("images", (a): Attachment[] => {
   let w = num(a.w, 8);
   let h = num(a.h, 8);
@@ -162,7 +164,7 @@ registerGenerator("images", (a): Attachment[] => {
   return Array.from({ length: num(a.count, 1) }, (_, i) => ({
     kind: "image" as const,
     media_type: "image/png",
-    data: makePng(w, h, { noise, seed: i + 1 + num(a.seed, 0) }).toString("base64"),
+    data: makePng(w, h, { noise, seed: i + 1 + num(a.seed, 0), rgb: COLORS[String(a.color ?? "")] }).toString("base64"),
     name: `img${i}.png`,
   }));
 });

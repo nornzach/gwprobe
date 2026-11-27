@@ -22,7 +22,8 @@
     "desktop": "node scripts/build-desktop.mjs && electron desktop/main.mjs",
     "dist:mac": "node scripts/build-desktop.mjs && electron-builder --mac --dir",
     "dist:dmg": "node scripts/build-desktop.mjs && electron-builder --mac dmg",
-    "dist:win": "node scripts/build-desktop.mjs && electron-builder --win"
+    "dist:win": "node scripts/build-desktop.mjs && electron-builder --win",
+    "recall": "node --test test/recall.slow.ts"
   },
   "dependencies": {
     "yaml": "^2.9.1"

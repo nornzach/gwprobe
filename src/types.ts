@@ -314,6 +314,8 @@ export interface Probe {
   samples?: number;
   /** 设置后采样改为顺序执行（同一 run_id，间隔 N 毫秒），用于前缀缓存 / 计费稳定性审计 */
   sequential_ms?: number;
+  /** 孪生对照：同一请求再以相反的流式设置发一次（stream ↔ 非流式），比较两次的文本、工具调用、结束信号与 usage */
+  twin?: boolean;
   /** 作用于最后一轮 */
   expect?: Expect;
   /** 按协议覆盖 expect（浅合并） */
@@ -531,6 +533,8 @@ export interface ProbeRun {
   /** 整个 agent 过程调用过的工具名（第 1 次采样） */
   called_tools?: string[];
   mock?: MockJournalEntry[];
+  /** twin 探针：以相反的 stream 设置发出的第二次请求（第一次是 turns[0]） */
+  twin?: Turn;
   batch?: { id: string; size: number; bisected?: boolean };
   notes: string[];
   skipped?: string;

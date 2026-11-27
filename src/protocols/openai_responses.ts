@@ -142,6 +142,7 @@ export const openaiResponses: Adapter = {
     let lastSeq = -1;
     let missingSeq = 0;
     let done = false;
+    const foreignSeen = new Set<string>();
     const items = new Map<number, Obj>();
     const argBuf = new Map<string, string>();
     const doneArgs = new Map<string, string>();
@@ -161,6 +162,15 @@ export const openaiResponses: Adapter = {
       }
       const d = p.value;
       const t: string = d.type;
+      // 官方 Responses 流的事件类型都以 "response." 开头（外加 "error"）。别的（codex.rate_limits、responsesapi.*……）是上游内部遥测，
+      // 网关原样透传意味着把上游账号信息（套餐、用量、重置时间、turn-state 令牌）暴露给了每个终端用户。
+      if (typeof t === "string" && !t.startsWith("response.") && t !== "error") {
+        if (!foreignSeen.has(t)) {
+          foreignSeen.add(t);
+          v.push(`foreign event "${t}" leaked into the Responses stream (upstream-internal telemetry${/rate_limit|plan_type|account|credit/i.test(JSON.stringify(d)) ? "; carries upstream account / quota information" : ""})`);
+        }
+        continue;
+      }
       if (ev.event && ev.event !== t) v.push(`event line "${ev.event}" does not match data.type "${t}"`);
       if (typeof d.sequence_number !== "number") missingSeq++;
       else {
@@ -189,9 +199,16 @@ export const openaiResponses: Adapter = {
           if (acc !== undefined && acc !== d.arguments) v.push("function_call_arguments deltas do not concatenate to .done arguments");
           break;
         }
-        case "response.output_item.done":
+        case "response.output_item.done": {
+          const before = items.get(d.output_index);
+          if (before?.type === "function_call" && d.item?.type === "function_call") {
+            for (const k of ["call_id", "name", "id"] as const) {
+              if (before[k] && d.item[k] && before[k] !== d.item[k]) v.push(`function_call ${k} changed between output_item.added and .done: ${truncate(String(before[k]), 40)} → ${truncate(String(d.item[k]), 40)}`);
+            }
+          }
           items.set(d.output_index, clone(d.item));
           break;
+        }
         case "error":
           v.push(`error event in stream: ${truncate(JSON.stringify(d), 120)}`);
           break;

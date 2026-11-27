@@ -121,6 +121,7 @@ export const openaiChat: Adapter = {
     const reasoningDetails: Obj[] = [];
     const annotations: Obj[] = [];
     let head: Obj = {};
+    let idWarned = false;
 
     for (const ev of events) {
       if (done) v.push("data received after [DONE]");
@@ -148,6 +149,10 @@ export const openaiChat: Adapter = {
         continue;
       }
       if (!head.id) head = { id: c.id, created: c.created, model: c.model, system_fingerprint: c.system_fingerprint };
+      else if (typeof c.id === "string" && c.id !== head.id && !idWarned) {
+        idWarned = true;
+        w.push(`chunk id changed mid-stream (${truncate(String(head.id), 24)} → ${truncate(c.id, 24)}): the gateway mixed chunks from different upstream responses, or rewrote ids per chunk`);
+      }
       if (c.object && c.object !== "chat.completion.chunk") v.push(`chunk object is "${c.object}"`);
       const choices: Obj[] = Array.isArray(c.choices) ? c.choices : [];
       if (isObj(c.usage)) {

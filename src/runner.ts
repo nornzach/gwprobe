@@ -51,11 +51,12 @@ function injectMarkerIntoWire(body: Obj, marker: string): void {
   }
 }
 
-async function runScenario(probe: Probe, target: Target, protocol: Protocol, model: string, runId: string): Promise<ScenarioResult> {
+async function runScenario(probe: Probe, target: Target, protocol: Protocol, model: string, runId: string, flipStream = false): Promise<ScenarioResult> {
   const adapter = ADAPTERS[protocol];
   const notes: string[] = [];
   const called: string[] = [];
   const req = clone(probe.request);
+  if (flipStream) req.stream = !req.stream;
   if (target.upstream_mock && probe.mock_script) {
     // 剧本标记放进最后一条用户消息：任何协议转换都会原样带过去
     const last = [...req.messages].reverse().find((m) => m.role === "user");
@@ -283,6 +284,10 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
     );
   }
   run.outcome = classify(probe, results.map((r) => r.turns.map((t) => t.ir)));
+  if (probe.twin) {
+    const t = await runScenario(probe, target, protocol, run.model!, `${run.run_id}t`, true);
+    run.twin = t.turns[0];
+  }
   if (target.upstream_mock) run.mock = await fetchJournal(target.upstream_mock.journal_url, run.run_id);
   run.signals = extractSignals(probe, run);
   return run;

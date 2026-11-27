@@ -74,7 +74,8 @@ export function shapeOf(v: unknown, path = "$", out = new Map<string, Set<string
   if (!s) out.set(path, (s = new Set()));
   s.add(t);
   if (t === "array") for (const x of v as unknown[]) shapeOf(x, path + "[]", out);
-  else if (t === "object") for (const [k, x] of Object.entries(v as Obj)) shapeOf(x, `${path}.${k}`, out);
+  // 值为 undefined 的键等同于不存在（JSON 序列化会丢掉它；否则"快照基线 vs 实时目标"会凭空多出 / 少掉一个字段）
+  else if (t === "object") for (const [k, x] of Object.entries(v as Obj)) if (x !== undefined) shapeOf(x, `${path}.${k}`, out);
   return out;
 }
 
@@ -85,7 +86,7 @@ export function flattenLeaves(v: unknown, path = "$", out = new Map<string, stri
     v.forEach((x, i) => flattenLeaves(x, `${path}[${i}]`, out));
   } else if (isObj(v)) {
     if (Object.keys(v).length === 0) out.set(path, "{}");
-    for (const [k, x] of Object.entries(v)) flattenLeaves(x, `${path}.${k}`, out);
+    for (const [k, x] of Object.entries(v)) if (x !== undefined) flattenLeaves(x, `${path}.${k}`, out);
   } else {
     out.set(path, JSON.stringify(v));
   }

@@ -14,3 +14,4 @@ specs/*
 # Claude Code 的流量回放探针含其专有系统提示词，不随仓库分发；用 eval/capture_to_probes.mjs 在本机生成
 probes/K_real/KR-claude-*
 eval/results/
+targets.live.yaml
