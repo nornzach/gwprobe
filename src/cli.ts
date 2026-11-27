@@ -306,7 +306,7 @@ function cmdSpecGen() {
   }
   if (values["openai-sdk"]) {
     const T = values["openai-sdk"];
-    for (const [file, dirs, root, proto, prefix] of [["openai-sdk-chat.yaml", [T, join(T, "shared_params"), join(T, "chat")], "CompletionCreateParamsBase", "openai_chat", "oai-chat"], ["openai-sdk-responses.yaml", [T, join(T, "shared_params"), join(T, "responses")], "ResponseCreateParamsBase", "openai_responses", "oai-resp"]] as const) {
+    for (const [file, dirs, root, proto, prefix] of [["openai-sdk-chat.yaml", [T, join(T, "shared_params"), join(T, "chat")], "CompletionCreateParamsBase", "openai_chat", "oai-sdk-chat"], ["openai-sdk-responses.yaml", [T, join(T, "shared_params"), join(T, "responses")], "ResponseCreateParamsBase", "openai_responses", "oai-sdk-resp"]] as const) {
       const { fields } = anthropicFields([...dirs], root);
       put(file, renderProbeFile({ prefix, protocol: proto, vendor: "openai", spec: `${T} ${root}`, fields }), fields.length);
     }

@@ -269,6 +269,36 @@ export function loadCorpus(dirs: string[], extraFiles: string[] = []): string {
   return parts.join("\n");
 }
 
+/** 从探针 YAML 提取显式 covers 叶子键（spec-gen 生成的探针带着它们）。
+    覆盖判定分两层：exact = 叶子键出现在某个探针的 covers 里（确定）；name = 只有名字匹配（弱证据，会高估） */
+export function extractCovers(dirs: string[]): Set<string> {
+  const out = new Set<string>();
+  const visit = (p: string) => {
+    let st;
+    try {
+      st = statSync(p);
+    } catch {
+      return;
+    }
+    if (st.isDirectory()) for (const n of readdirSync(p)) visit(join(p, n));
+    else if (/\.ya?ml$/.test(p) && !/node_modules/.test(p)) {
+      try {
+        const raw = parseYaml(readFileSync(p, "utf8"));
+        const collect = (obj: any) => {
+          if (Array.isArray(obj?.covers)) for (const c of obj.covers) if (typeof c === "string") out.add(c);
+        };
+        collect(raw);
+        if (Array.isArray(raw?.expand)) for (const item of raw.expand) {
+          collect(item);
+          collect(item?.override);
+        }
+      } catch { /* 非探针 YAML（pack.yaml、capabilities 等）跳过 */ }
+    }
+  };
+  for (const d of dirs) visit(d);
+  return out;
+}
+
 export function isCovered(corpus: string, leaf: Leaf): boolean {
   const token = leaf.name;
   if (!token) return true;
@@ -285,18 +315,22 @@ export interface CoverageRow {
   field?: string;
   surfaces: string[];
   covered: boolean;
+  /** exact = 探针显式 covers 了这个叶子键（确定）；name = 只有名字匹配（弱证据，会高估）；none = 未覆盖 */
+  mode: "exact" | "name" | "none";
 }
 
-export function coverage(leaves: Leaf[], corpus: string): CoverageRow[] {
+export function coverage(leaves: Leaf[], corpus: string, exactKeys: Set<string> = new Set()): CoverageRow[] {
   const memo = new Map<string, boolean>();
   return leaves.map((l) => {
+    const exact = exactKeys.has(leafKey({ vendor: l.vendor, owner: l.owner, name: l.name, kind: l.kind, field: l.field }));
     const k = l.name;
-    let c = memo.get(k);
-    if (c === undefined) {
-      c = isCovered(corpus, l);
-      memo.set(k, c);
+    let nm = memo.get(k);
+    if (nm === undefined) {
+      nm = isCovered(corpus, l);
+      memo.set(k, nm);
     }
-    return { vendor: l.vendor, owner: l.owner, name: l.name, kind: l.kind, field: l.field, surfaces: l.surfaces, covered: c };
+    const mode = exact ? "exact" : nm ? "name" : "none";
+    return { vendor: l.vendor, owner: l.owner, name: l.name, kind: l.kind, field: l.field, surfaces: l.surfaces, covered: exact || nm, mode };
   });
 }
 
@@ -308,13 +342,15 @@ export interface IgnoreRule {
   owner?: string;
   /** 字段名或枚举值，支持 * 通配 */
   name?: string;
+  /** 枚举叶子所属的字段名，支持 * 通配（用于按字段排除枚举，如 model 的名单） */
+  field?: string;
   reason: string;
 }
 
 const glob = (pat: string | undefined, s: string) => !pat || new RegExp(`^${pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`).test(s);
 
 export function ignored(rules: IgnoreRule[], r: CoverageRow): string | undefined {
-  return rules.find((x) => glob(x.vendor, r.vendor) && glob(x.owner, r.owner) && glob(x.name, r.name))?.reason;
+  return rules.find((x) => glob(x.vendor, r.vendor) && glob(x.owner, r.owner) && glob(x.name, r.name) && (!x.field || glob(x.field, r.field ?? "")))?.reason;
 }
 
 /** 核心请求面：网关/中转最常见的端点。其余（微调、助手、向量库、实时……）归为 extended */
@@ -324,18 +360,31 @@ export const leafKey = (r: Pick<CoverageRow, "vendor" | "owner" | "name" | "kind
 
 export interface SpecDiff {
   generated: string;
-  totals: Record<string, { fields: number; fields_covered: number; enums: number; enums_covered: number }>;
+  totals: Record<string, { fields: number; fields_covered: number; fields_exact: number; enums: number; enums_covered: number; enums_exact: number }>;
   uncovered: (CoverageRow & { tier: "core" | "extended"; key: string })[];
   ignored: number;
 }
+
+/** 结构性噪音：不是行为面的叶子，默认排除（spec_ignore.yaml 之外的内置规则）。
+    model 字段的枚举值是"模型名单"（SDK 便利性字面量），不是行为枚举；响应侧结构（Candidate 等）不是请求面。 */
+export const NOISE_RULES: IgnoreRule[] = [
+  { vendor: "*", owner: "*", field: "model", reason: "model 字段的枚举值是模型名单（SDK 便利性字面量），不是行为枚举" },
+  { vendor: "*", owner: "Candidate*", reason: "响应侧结构，不属于请求面" },
+  { vendor: "gemini", owner: "*", name: "*_UNSPECIFIED", reason: "UNSPECIFIED 是 proto 枚举的零值占位，不是行为取值" },
+  { vendor: "gemini", owner: "*", name: "UNSPECIFIED", reason: "proto 枚举零值占位的另一种写法（裸词）" },
+  { vendor: "gemini", owner: "GenerateContentResponse*", reason: "响应侧结构，不属于请求面" },
+  { vendor: "gemini", owner: "ModelStatus*", reason: "响应侧/模型管理结构，非 generate 请求面" },
+  { vendor: "gemini", owner: "SearchTypes", reason: "searchTypes 的子结构：接受度已被 googleSearch 工具探针覆盖，细分类型属服务端行为非字段接受度" },
+  { vendor: "gemini", owner: "GoogleSearch", name: "searchTypes", reason: "同上：字段接受度由工具探针承担" },
+];
 
 export function specDiff(rows: CoverageRow[], rules: IgnoreRule[]): SpecDiff {
   const totals: SpecDiff["totals"] = {};
   const uncovered: SpecDiff["uncovered"] = [];
   let ign = 0;
   for (const r of rows) {
-    const t = (totals[r.vendor] ??= { fields: 0, fields_covered: 0, enums: 0, enums_covered: 0 });
-    const reason = ignored(rules, r);
+    const t = (totals[r.vendor] ??= { fields: 0, fields_covered: 0, fields_exact: 0, enums: 0, enums_covered: 0, enums_exact: 0 });
+    const reason = ignored([...rules, ...NOISE_RULES], r);
     if (reason) {
       ign++;
       continue;
@@ -343,9 +392,11 @@ export function specDiff(rows: CoverageRow[], rules: IgnoreRule[]): SpecDiff {
     if (r.kind === "field") {
       t.fields++;
       if (r.covered) t.fields_covered++;
+      if (r.mode === "exact") t.fields_exact++;
     } else {
       t.enums++;
       if (r.covered) t.enums_covered++;
+      if (r.mode === "exact") t.enums_exact++;
     }
     if (!r.covered) uncovered.push({ ...r, tier: r.surfaces.some((s) => CORE_SURFACE.test(s)) ? "core" : "extended", key: leafKey(r) });
   }
@@ -353,9 +404,9 @@ export function specDiff(rows: CoverageRow[], rules: IgnoreRule[]): SpecDiff {
 }
 
 export function renderSpecDiff(d: SpecDiff, opts: { tier?: "core" | "all"; maxPerOwner?: number } = {}): string {
-  const L: string[] = ["# 请求面覆盖审计（官方 spec → 现有探针）", "", `生成时间 ${d.generated}。覆盖 = 该字段名 / 枚举值在任何探针、包、协议适配器里出现过。`, "", "| 厂商 | 字段 | 已覆盖 | 枚举值 | 已覆盖 |", "|---|---|---|---|---|"];
-  for (const [v, t] of Object.entries(d.totals)) L.push(`| ${v} | ${t.fields} | ${t.fields_covered} (${((100 * t.fields_covered) / Math.max(1, t.fields)).toFixed(0)}%) | ${t.enums} | ${t.enums_covered} (${((100 * t.enums_covered) / Math.max(1, t.enums)).toFixed(0)}%) |`);
-  L.push("", `已按 spec_ignore.yaml 排除 ${d.ignored} 个叶子。“覆盖”只说明名字出现过，不证明测得充分；未覆盖才是确定的缺口。`);
+  const L: string[] = ["# 请求面覆盖审计（官方 spec → 现有探针）", "", `生成时间 ${d.generated}。exact = 探针显式 covers 该叶子键（确定覆盖）；name = 只有名字出现过（弱证据，不证明测得充分）；未覆盖才是确定的缺口。`, "", "| 厂商 | 字段 | 已覆盖(exact) | 枚举值 | 已覆盖(exact) |", "|---|---|---|---|---|"];
+  for (const [v, t] of Object.entries(d.totals)) L.push(`| ${v} | ${t.fields} | ${t.fields_covered} (${((100 * t.fields_covered) / Math.max(1, t.fields)).toFixed(0)}%)，其中 exact ${t.fields_exact} | ${t.enums} | ${t.enums_covered} (${((100 * t.enums_covered) / Math.max(1, t.enums)).toFixed(0)}%)，其中 exact ${t.enums_exact} |`);
+  L.push("", `已按 spec_ignore.yaml 与内置噪音规则（model 名单枚举、响应侧结构）排除 ${d.ignored} 个叶子。`);
   const max = opts.maxPerOwner ?? 16;
   for (const vendor of Object.keys(d.totals)) {
     for (const tier of opts.tier === "all" ? (["core", "extended"] as const) : (["core"] as const)) {

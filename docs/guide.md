@@ -302,12 +302,12 @@ limit: { signal: schema.enum_size, min: 2, max: 5000, start: 50, verify: schema_
 ./specs/fetch.sh                                   # 刷新官方 spec（OpenAI / Anthropic 的官方 SDK 类型、Gemini discovery）
 gwprobe spec-diff --openai-sdk specs/openai-sdk-types --gemini specs/gemini.json --anthropic-sdk specs/anthropic-sdk-types
 gwprobe spec-diff … --check                        # CI：相对 spec_baseline.json 出现"新的未覆盖请求面"就失败
-gwprobe spec-gen  --openai-sdk … --gemini … --anthropic-sdk …   # 为每个顶层字段 / 枚举值 / 工具类型 / beta 头生成接受度探针（packs/auto）
+gwprobe spec-gen  --openai-sdk … --gemini … --anthropic-sdk …   # 沿类型树递归生成接受度探针（packs/auto）：嵌套字段、枚举每个取值、联合成员、beta 头
 gwprobe coverage                                   # 能力清单 × 探针：区分"有语义探针"/"只有接受度探针"/"没有探针"
 gwprobe lint                                       # 悬空的能力 / 探针引用、没有任何探针能产出的档案规则
 ```
 
-`spec-diff` 的"覆盖"只表示字段名或枚举值在探针里出现过，不证明测得充分；未覆盖才是确定的缺口。`spec-gen` 生成的探针只回答"目标是否接受 / 转发这个字段"，不证明字段生效，所以 `coverage` 把它们单独标为"只有接受度探针"。
+`spec-gen` 生成的探针沿类型树递归：嵌套字段（`thinking.budget_tokens`、内容块内部）会被钉进"叶子所在精确成员类的最小合法形状"（联合类型的成员歧义按成员类消解），枚举的每个取值各一个变体探针；判别字段（`type`）的枚举取值由"使用该结构"这一事实覆盖。每个生成探针带 `covers:` 叶子键，`spec-diff` 据此把覆盖分成两档：**exact**（探针显式声明碰了这个叶子，确定）与 **name**（只有字段名/枚举值文本在语料里出现过，弱证据，会高估——比如 `type` 这种通用词）；未覆盖才是确定的缺口。结构性噪音（model 的模型名单枚举、响应侧结构、proto 零值 `*_UNSPECIFIED`、批处理/嵌入/微调等非 generate 面）由 `src/spec.ts` 的 NOISE_RULES 与 `spec_ignore.yaml` 排除并写明原因。`spec-gen` 的探针只回答"目标是否接受 / 转发这个字段"，不证明字段生效，所以 `coverage` 把它们单独标为"只有接受度探针"。
 
 **mock 人格**（`<mock>/p/<名字>/…`）：`anthropic-1p`、`bedrock-claude`、`azure-foundry-claude`、`openai`、`azure-openai`。它们是**测试夹具**，数值来自厂商文档的假设；用来验证检测机制本身（边界搜索能否收敛到设定值、归属能否把夹具排第一、能否分开最容易混淆的一对），不能当作真实服务的描述。
 

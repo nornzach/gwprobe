@@ -341,6 +341,8 @@ export interface Probe {
   reference?: Partial<Record<Protocol, string>>;
   /** 静态检查中容忍的标签 */
   tolerate?: Label[];
+  /** 这个探针触碰的 spec 叶子键（`vendor|Owner.field` / `vendor|Owner.field=value`），主要由 spec-gen 生成；spec-diff 用它做精确覆盖判定 */
+  covers?: string[];
   file?: string;
 }
 
