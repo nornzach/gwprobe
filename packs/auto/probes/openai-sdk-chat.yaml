@@ -1,5 +1,5 @@
 # 自动生成（gwprobe spec-gen）。不要手改：重新运行会覆盖。字段来自 specs/openai-sdk-types CompletionCreateParamsBase。
-id: AUTO-oai-chat-${key}
+id: AUTO-oai-sdk-chat-${key}
 group: AUTO
 title: auto
 description: 由 gwprobe spec-gen 从 specs/openai-sdk-types CompletionCreateParamsBase 自动生成：只检查目标是否接受/转发这个字段（与直连基线对照即可看出被拒、被丢、被改写）。不证明字段生效。
@@ -14,225 +14,1745 @@ request:
       content: Reply with the single word OK.
   max_tokens: 16
 expand:
-  - key: audio
+  - key: ChatCompletionContentPartTextParam-text
     override:
-      title: openai_chat 接受 audio
+      title: openai_chat 接受 ChatCompletionContentPartTextParam.text
+      covers:
+        - openai|ChatCompletionContentPartTextParam.text
+      extra:
+        openai_chat:
+          messages:
+            - role: developer
+              content:
+                - type: text
+                  text: gwprobe
+  - key: ChatCompletionContentPartTextParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartTextParam.type
+      covers:
+        - openai|ChatCompletionContentPartTextParam.type
+      extra:
+        openai_chat:
+          messages:
+            - role: developer
+              content:
+                - text: gwprobe
+                  type: text
+  - key: PromptCacheBreakpoint-mode
+    override:
+      title: openai_chat 接受 PromptCacheBreakpoint.mode
+      covers:
+        - openai|PromptCacheBreakpoint.mode
+      extra:
+        openai_chat:
+          messages:
+            - role: developer
+              content:
+                - text: gwprobe
+                  type: text
+                  prompt_cache_breakpoint:
+                    mode: explicit
+  - key: PromptCacheBreakpoint-mode-explicit
+    override:
+      title: openai_chat 接受 PromptCacheBreakpoint.mode=explicit
+      covers:
+        - openai|PromptCacheBreakpoint.mode=explicit
+      extra:
+        openai_chat:
+          messages:
+            - role: developer
+              content:
+                - text: gwprobe
+                  type: text
+                  prompt_cache_breakpoint:
+                    mode: explicit
+  - key: PromptCacheBreakpoint-ttl
+    override:
+      title: openai_chat 接受 PromptCacheBreakpoint.ttl
+      covers:
+        - openai|PromptCacheBreakpoint.ttl
+      extra:
+        openai_chat:
+          messages:
+            - role: developer
+              content:
+                - text: gwprobe
+                  type: text
+                  prompt_cache_breakpoint:
+                    mode: explicit
+                    ttl: 30m
+  - key: PromptCacheBreakpoint-ttl-30m
+    override:
+      title: openai_chat 接受 PromptCacheBreakpoint.ttl=30m
+      covers:
+        - openai|PromptCacheBreakpoint.ttl=30m
+      extra:
+        openai_chat:
+          messages:
+            - role: developer
+              content:
+                - text: gwprobe
+                  type: text
+                  prompt_cache_breakpoint:
+                    mode: explicit
+                    ttl: 30m
+  - key: PromptCacheBreakpoint-ttl-12h
+    override:
+      title: openai_chat 接受 PromptCacheBreakpoint.ttl=12h
+      covers:
+        - openai|PromptCacheBreakpoint.ttl=12h
+      extra:
+        openai_chat:
+          messages:
+            - role: developer
+              content:
+                - text: gwprobe
+                  type: text
+                  prompt_cache_breakpoint:
+                    mode: explicit
+                    ttl: 12h
+  - key: ChatCompletionContentPartTextParam-type-text
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartTextParam.type=text
+      covers:
+        - openai|ChatCompletionContentPartTextParam.type=text
+      extra:
+        openai_chat:
+          messages:
+            - role: developer
+              content:
+                - text: gwprobe
+                  type: text
+  - key: ChatCompletionDeveloperMessageParam-role
+    override:
+      title: openai_chat 接受 ChatCompletionDeveloperMessageParam.role
+      covers:
+        - openai|ChatCompletionDeveloperMessageParam.role
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: developer
+  - key: ChatCompletionDeveloperMessageParam-role-developer
+    override:
+      title: openai_chat 接受 ChatCompletionDeveloperMessageParam.role=developer
+      covers:
+        - openai|ChatCompletionDeveloperMessageParam.role=developer
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: developer
+  - key: ChatCompletionDeveloperMessageParam-name
+    override:
+      title: openai_chat 接受 ChatCompletionDeveloperMessageParam.name
+      covers:
+        - openai|ChatCompletionDeveloperMessageParam.name
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: developer
+              name: gwprobe
+  - key: ChatCompletionSystemMessageParam-role
+    override:
+      title: openai_chat 接受 ChatCompletionSystemMessageParam.role
+      covers:
+        - openai|ChatCompletionSystemMessageParam.role
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: system
+  - key: ChatCompletionSystemMessageParam-role-system
+    override:
+      title: openai_chat 接受 ChatCompletionSystemMessageParam.role=system
+      covers:
+        - openai|ChatCompletionSystemMessageParam.role=system
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: system
+  - key: ChatCompletionSystemMessageParam-name
+    override:
+      title: openai_chat 接受 ChatCompletionSystemMessageParam.name
+      covers:
+        - openai|ChatCompletionSystemMessageParam.name
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: system
+              name: gwprobe
+  - key: ImageURL-url
+    override:
+      title: openai_chat 接受 ImageURL.url
+      covers:
+        - openai|ImageURL.url
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: image_url
+                  image_url:
+                    url: gwprobe
+  - key: ImageURL-detail
+    override:
+      title: openai_chat 接受 ImageURL.detail
+      covers:
+        - openai|ImageURL.detail
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: image_url
+                  image_url:
+                    url: gwprobe
+                    detail: auto
+  - key: ImageURL-detail-auto
+    override:
+      title: openai_chat 接受 ImageURL.detail=auto
+      covers:
+        - openai|ImageURL.detail=auto
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: image_url
+                  image_url:
+                    url: gwprobe
+                    detail: auto
+  - key: ImageURL-detail-low
+    override:
+      title: openai_chat 接受 ImageURL.detail=low
+      covers:
+        - openai|ImageURL.detail=low
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: image_url
+                  image_url:
+                    url: gwprobe
+                    detail: low
+  - key: ImageURL-detail-high
+    override:
+      title: openai_chat 接受 ImageURL.detail=high
+      covers:
+        - openai|ImageURL.detail=high
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: image_url
+                  image_url:
+                    url: gwprobe
+                    detail: high
+  - key: ImageURL-detail-original
+    override:
+      title: openai_chat 接受 ImageURL.detail=original
+      covers:
+        - openai|ImageURL.detail=original
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: image_url
+                  image_url:
+                    url: gwprobe
+                    detail: original
+  - key: ChatCompletionContentPartImageParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartImageParam.type
+      covers:
+        - openai|ChatCompletionContentPartImageParam.type
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - image_url:
+                    url: gwprobe
+                  type: image_url
+  - key: ChatCompletionContentPartImageParam-type-image-url
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartImageParam.type=image_url
+      covers:
+        - openai|ChatCompletionContentPartImageParam.type=image_url
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - image_url:
+                    url: gwprobe
+                  type: image_url
+  - key: InputAudio-data
+    override:
+      title: openai_chat 接受 InputAudio.data
+      covers:
+        - openai|InputAudio.data
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: input_audio
+                  input_audio:
+                    format: wav
+                    data: gwprobe
+  - key: InputAudio-format
+    override:
+      title: openai_chat 接受 InputAudio.format
+      covers:
+        - openai|InputAudio.format
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: input_audio
+                  input_audio:
+                    data: gwprobe
+                    format: wav
+  - key: InputAudio-format-wav
+    override:
+      title: openai_chat 接受 InputAudio.format=wav
+      covers:
+        - openai|InputAudio.format=wav
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: input_audio
+                  input_audio:
+                    data: gwprobe
+                    format: wav
+  - key: InputAudio-format-mp3
+    override:
+      title: openai_chat 接受 InputAudio.format=mp3
+      covers:
+        - openai|InputAudio.format=mp3
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: input_audio
+                  input_audio:
+                    data: gwprobe
+                    format: mp3
+  - key: ChatCompletionContentPartInputAudioParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartInputAudioParam.type
+      covers:
+        - openai|ChatCompletionContentPartInputAudioParam.type
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - input_audio:
+                    data: gwprobe
+                    format: wav
+                  type: input_audio
+  - key: ChatCompletionContentPartInputAudioParam-type-input-audio
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartInputAudioParam.type=input_audio
+      covers:
+        - openai|ChatCompletionContentPartInputAudioParam.type=input_audio
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - input_audio:
+                    data: gwprobe
+                    format: wav
+                  type: input_audio
+  - key: FileFile-file-data
+    override:
+      title: openai_chat 接受 FileFile.file_data
+      covers:
+        - openai|FileFile.file_data
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: file
+                  file:
+                    file_data: gwprobe
+  - key: FileFile-file-id
+    override:
+      title: openai_chat 接受 FileFile.file_id
+      covers:
+        - openai|FileFile.file_id
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: file
+                  file:
+                    file_id: gwprobe
+  - key: FileFile-filename
+    override:
+      title: openai_chat 接受 FileFile.filename
+      covers:
+        - openai|FileFile.filename
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - type: file
+                  file:
+                    filename: gwprobe
+  - key: File-type
+    override:
+      title: openai_chat 接受 File.type
+      covers:
+        - openai|File.type
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - file: {}
+                  type: file
+  - key: FilePromptCacheBreakpoint-mode
+    override:
+      title: openai_chat 接受 FilePromptCacheBreakpoint.mode
+      covers:
+        - openai|FilePromptCacheBreakpoint.mode
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - file: {}
+                  type: file
+                  prompt_cache_breakpoint:
+                    mode: explicit
+  - key: FilePromptCacheBreakpoint-mode-explicit
+    override:
+      title: openai_chat 接受 FilePromptCacheBreakpoint.mode=explicit
+      covers:
+        - openai|FilePromptCacheBreakpoint.mode=explicit
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - file: {}
+                  type: file
+                  prompt_cache_breakpoint:
+                    mode: explicit
+  - key: FilePromptCacheBreakpoint-ttl
+    override:
+      title: openai_chat 接受 FilePromptCacheBreakpoint.ttl
+      covers:
+        - openai|FilePromptCacheBreakpoint.ttl
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - file: {}
+                  type: file
+                  prompt_cache_breakpoint:
+                    mode: explicit
+                    ttl: 30m
+  - key: FilePromptCacheBreakpoint-ttl-30m
+    override:
+      title: openai_chat 接受 FilePromptCacheBreakpoint.ttl=30m
+      covers:
+        - openai|FilePromptCacheBreakpoint.ttl=30m
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - file: {}
+                  type: file
+                  prompt_cache_breakpoint:
+                    mode: explicit
+                    ttl: 30m
+  - key: FilePromptCacheBreakpoint-ttl-12h
+    override:
+      title: openai_chat 接受 FilePromptCacheBreakpoint.ttl=12h
+      covers:
+        - openai|FilePromptCacheBreakpoint.ttl=12h
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - file: {}
+                  type: file
+                  prompt_cache_breakpoint:
+                    mode: explicit
+                    ttl: 12h
+  - key: File-type-file
+    override:
+      title: openai_chat 接受 File.type=file
+      covers:
+        - openai|File.type=file
+      extra:
+        openai_chat:
+          messages:
+            - role: user
+              content:
+                - file: {}
+                  type: file
+  - key: ChatCompletionUserMessageParam-role
+    override:
+      title: openai_chat 接受 ChatCompletionUserMessageParam.role
+      covers:
+        - openai|ChatCompletionUserMessageParam.role
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: user
+  - key: ChatCompletionUserMessageParam-role-user
+    override:
+      title: openai_chat 接受 ChatCompletionUserMessageParam.role=user
+      covers:
+        - openai|ChatCompletionUserMessageParam.role=user
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: user
+  - key: ChatCompletionUserMessageParam-name
+    override:
+      title: openai_chat 接受 ChatCompletionUserMessageParam.name
+      covers:
+        - openai|ChatCompletionUserMessageParam.name
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: user
+              name: gwprobe
+  - key: ChatCompletionAssistantMessageParam-role
+    override:
+      title: openai_chat 接受 ChatCompletionAssistantMessageParam.role
+      covers:
+        - openai|ChatCompletionAssistantMessageParam.role
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+  - key: ChatCompletionAssistantMessageParam-role-assistant
+    override:
+      title: openai_chat 接受 ChatCompletionAssistantMessageParam.role=assistant
+      covers:
+        - openai|ChatCompletionAssistantMessageParam.role=assistant
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+  - key: Audio-id
+    override:
+      title: openai_chat 接受 Audio.id
+      covers:
+        - openai|Audio.id
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              audio:
+                id: gwprobe
+  - key: ChatCompletionContentPartRefusalParam-refusal
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartRefusalParam.refusal
+      covers:
+        - openai|ChatCompletionContentPartRefusalParam.refusal
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              content:
+                - type: refusal
+                  refusal: gwprobe
+  - key: ChatCompletionContentPartRefusalParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartRefusalParam.type
+      covers:
+        - openai|ChatCompletionContentPartRefusalParam.type
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              content:
+                - refusal: gwprobe
+                  type: refusal
+  - key: ChatCompletionContentPartRefusalParam-type-refusal
+    override:
+      title: openai_chat 接受 ChatCompletionContentPartRefusalParam.type=refusal
+      covers:
+        - openai|ChatCompletionContentPartRefusalParam.type=refusal
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              content:
+                - refusal: gwprobe
+                  type: refusal
+  - key: FunctionCall-arguments
+    override:
+      title: openai_chat 接受 FunctionCall.arguments
+      covers:
+        - openai|FunctionCall.arguments
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              function_call:
+                arguments: gwprobe
+  - key: FunctionCall-name
+    override:
+      title: openai_chat 接受 FunctionCall.name
+      covers:
+        - openai|FunctionCall.name
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              function_call:
+                name: gwprobe
+  - key: ChatCompletionAssistantMessageParam-name
+    override:
+      title: openai_chat 接受 ChatCompletionAssistantMessageParam.name
+      covers:
+        - openai|ChatCompletionAssistantMessageParam.name
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              name: gwprobe
+  - key: ChatCompletionAssistantMessageParam-refusal
+    override:
+      title: openai_chat 接受 ChatCompletionAssistantMessageParam.refusal
+      covers:
+        - openai|ChatCompletionAssistantMessageParam.refusal
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              refusal: gwprobe
+  - key: ChatCompletionMessageFunctionToolCallParam-id
+    override:
+      title: openai_chat 接受 ChatCompletionMessageFunctionToolCallParam.id
+      covers:
+        - openai|ChatCompletionMessageFunctionToolCallParam.id
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - function:
+                    name: gwprobe
+                  type: function
+                  id: gwprobe
+  - key: Function-name
+    override:
+      title: openai_chat 接受 Function.name
+      covers:
+        - openai|Function.name
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - id: gwprobe
+                  type: function
+                  function:
+                    name: gwprobe
+  - key: Function-description
+    override:
+      title: openai_chat 接受 Function.description
+      covers:
+        - openai|Function.description
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - id: gwprobe
+                  type: function
+                  function:
+                    name: gwprobe
+                    description: gwprobe
+  - key: Function-parameters
+    override:
+      title: openai_chat 接受 Function.parameters
+      covers:
+        - openai|Function.parameters
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - id: gwprobe
+                  type: function
+                  function:
+                    name: gwprobe
+                    parameters: {}
+  - key: ChatCompletionMessageFunctionToolCallParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionMessageFunctionToolCallParam.type
+      covers:
+        - openai|ChatCompletionMessageFunctionToolCallParam.type
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - id: gwprobe
+                  function:
+                    name: gwprobe
+                  type: function
+  - key: ChatCompletionMessageFunctionToolCallParam-type-function
+    override:
+      title: openai_chat 接受 ChatCompletionMessageFunctionToolCallParam.type=function
+      covers:
+        - openai|ChatCompletionMessageFunctionToolCallParam.type=function
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - id: gwprobe
+                  function:
+                    name: gwprobe
+                  type: function
+  - key: ChatCompletionMessageCustomToolCallParam-id
+    override:
+      title: openai_chat 接受 ChatCompletionMessageCustomToolCallParam.id
+      covers:
+        - openai|ChatCompletionMessageCustomToolCallParam.id
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - custom:
+                    name: gwprobe
+                  type: custom
+                  id: gwprobe
+  - key: Custom-name
+    override:
+      title: openai_chat 接受 Custom.name
+      covers:
+        - openai|Custom.name
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - id: gwprobe
+                  type: custom
+                  custom:
+                    name: gwprobe
+  - key: ChatCompletionMessageCustomToolCallParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionMessageCustomToolCallParam.type
+      covers:
+        - openai|ChatCompletionMessageCustomToolCallParam.type
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - id: gwprobe
+                  custom:
+                    name: gwprobe
+                  type: custom
+  - key: ChatCompletionMessageCustomToolCallParam-type-custom
+    override:
+      title: openai_chat 接受 ChatCompletionMessageCustomToolCallParam.type=custom
+      covers:
+        - openai|ChatCompletionMessageCustomToolCallParam.type=custom
+      extra:
+        openai_chat:
+          messages:
+            - role: assistant
+              tool_calls:
+                - id: gwprobe
+                  custom:
+                    name: gwprobe
+                  type: custom
+  - key: ChatCompletionToolMessageParam-role
+    override:
+      title: openai_chat 接受 ChatCompletionToolMessageParam.role
+      covers:
+        - openai|ChatCompletionToolMessageParam.role
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              tool_call_id: gwprobe
+              role: tool
+  - key: ChatCompletionToolMessageParam-role-tool
+    override:
+      title: openai_chat 接受 ChatCompletionToolMessageParam.role=tool
+      covers:
+        - openai|ChatCompletionToolMessageParam.role=tool
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              tool_call_id: gwprobe
+              role: tool
+  - key: ChatCompletionToolMessageParam-tool-call-id
+    override:
+      title: openai_chat 接受 ChatCompletionToolMessageParam.tool_call_id
+      covers:
+        - openai|ChatCompletionToolMessageParam.tool_call_id
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: tool
+              tool_call_id: gwprobe
+  - key: ChatCompletionFunctionMessageParam-content
+    override:
+      title: openai_chat 接受 ChatCompletionFunctionMessageParam.content
+      covers:
+        - openai|ChatCompletionFunctionMessageParam.content
+      extra:
+        openai_chat:
+          messages:
+            - name: gwprobe
+              role: function
+              content: gwprobe
+  - key: ChatCompletionFunctionMessageParam-name
+    override:
+      title: openai_chat 接受 ChatCompletionFunctionMessageParam.name
+      covers:
+        - openai|ChatCompletionFunctionMessageParam.name
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              role: function
+              name: gwprobe
+  - key: ChatCompletionFunctionMessageParam-role
+    override:
+      title: openai_chat 接受 ChatCompletionFunctionMessageParam.role
+      covers:
+        - openai|ChatCompletionFunctionMessageParam.role
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              name: gwprobe
+              role: function
+  - key: ChatCompletionFunctionMessageParam-role-function
+    override:
+      title: openai_chat 接受 ChatCompletionFunctionMessageParam.role=function
+      covers:
+        - openai|ChatCompletionFunctionMessageParam.role=function
+      extra:
+        openai_chat:
+          messages:
+            - content: gwprobe
+              name: gwprobe
+              role: function
+  - key: ChatCompletionAudioParam-format
+    override:
+      title: openai_chat 接受 ChatCompletionAudioParam.format
+      covers:
+        - openai|ChatCompletionAudioParam.format
+      extra:
+        openai_chat:
+          audio:
+            voice: gwprobe
+            format: wav
+  - key: ChatCompletionAudioParam-format-wav
+    override:
+      title: openai_chat 接受 ChatCompletionAudioParam.format=wav
+      covers:
+        - openai|ChatCompletionAudioParam.format=wav
+      extra:
+        openai_chat:
+          audio:
+            voice: gwprobe
+            format: wav
+  - key: ChatCompletionAudioParam-format-aac
+    override:
+      title: openai_chat 接受 ChatCompletionAudioParam.format=aac
+      covers:
+        - openai|ChatCompletionAudioParam.format=aac
+      extra:
+        openai_chat:
+          audio:
+            voice: gwprobe
+            format: aac
+  - key: ChatCompletionAudioParam-format-mp3
+    override:
+      title: openai_chat 接受 ChatCompletionAudioParam.format=mp3
+      covers:
+        - openai|ChatCompletionAudioParam.format=mp3
+      extra:
+        openai_chat:
+          audio:
+            voice: gwprobe
+            format: mp3
+  - key: ChatCompletionAudioParam-format-flac
+    override:
+      title: openai_chat 接受 ChatCompletionAudioParam.format=flac
+      covers:
+        - openai|ChatCompletionAudioParam.format=flac
+      extra:
+        openai_chat:
+          audio:
+            voice: gwprobe
+            format: flac
+  - key: ChatCompletionAudioParam-format-opus
+    override:
+      title: openai_chat 接受 ChatCompletionAudioParam.format=opus
+      covers:
+        - openai|ChatCompletionAudioParam.format=opus
+      extra:
+        openai_chat:
+          audio:
+            voice: gwprobe
+            format: opus
+  - key: ChatCompletionAudioParam-format-pcm16
+    override:
+      title: openai_chat 接受 ChatCompletionAudioParam.format=pcm16
+      covers:
+        - openai|ChatCompletionAudioParam.format=pcm16
+      extra:
+        openai_chat:
+          audio:
+            voice: gwprobe
+            format: pcm16
+  - key: VoiceID-id
+    override:
+      title: openai_chat 接受 VoiceID.id
+      covers:
+        - openai|VoiceID.id
       extra:
         openai_chat:
           audio:
             format: wav
-            voice: gwprobe
-  - key: frequency-penalty
+            voice:
+              id: gwprobe
+  - key: CompletionCreateParamsBase-frequency-penalty
     override:
-      title: openai_chat 接受 frequency_penalty
+      title: openai_chat 接受 CompletionCreateParamsBase.frequency_penalty
+      covers:
+        - openai|CompletionCreateParamsBase.frequency_penalty
       extra:
         openai_chat:
           frequency_penalty: 0.5
-  - key: logit-bias
+  - key: CompletionCreateParamsBase-logit-bias
     override:
-      title: openai_chat 接受 logit_bias
+      title: openai_chat 接受 CompletionCreateParamsBase.logit_bias
+      covers:
+        - openai|CompletionCreateParamsBase.logit_bias
       extra:
         openai_chat:
           logit_bias: {}
-  - key: logprobs
+  - key: CompletionCreateParamsBase-logprobs
     override:
-      title: openai_chat 接受 logprobs
+      title: openai_chat 接受 CompletionCreateParamsBase.logprobs
+      covers:
+        - openai|CompletionCreateParamsBase.logprobs
       extra:
         openai_chat:
           logprobs: true
-  - key: max-completion-tokens
+  - key: CompletionCreateParamsBase-max-completion-tokens
     override:
-      title: openai_chat 接受 max_completion_tokens
+      title: openai_chat 接受 CompletionCreateParamsBase.max_completion_tokens
+      covers:
+        - openai|CompletionCreateParamsBase.max_completion_tokens
       extra:
         openai_chat:
           max_completion_tokens: 1
-  - key: modalities
+  - key: CompletionCreateParamsBase-metadata
     override:
-      title: openai_chat 接受 modalities
+      title: openai_chat 接受 CompletionCreateParamsBase.metadata
+      covers:
+        - openai|CompletionCreateParamsBase.metadata
+      extra:
+        openai_chat:
+          metadata: {}
+  - key: CompletionCreateParamsBase-modalities
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.modalities
+      covers:
+        - openai|CompletionCreateParamsBase.modalities
       extra:
         openai_chat:
           modalities:
             - text
-  - key: modalities-text
+  - key: CompletionCreateParamsBase-modalities-text
     override:
-      title: openai_chat 接受 modalities=text
+      title: openai_chat 接受 CompletionCreateParamsBase.modalities=text
+      covers:
+        - openai|CompletionCreateParamsBase.modalities=text
       extra:
         openai_chat:
-          modalities: text
-  - key: modalities-audio
+          modalities:
+            - text
+  - key: CompletionCreateParamsBase-modalities-audio
     override:
-      title: openai_chat 接受 modalities=audio
+      title: openai_chat 接受 CompletionCreateParamsBase.modalities=audio
+      covers:
+        - openai|CompletionCreateParamsBase.modalities=audio
       extra:
         openai_chat:
-          modalities: audio
-  - key: moderation
+          modalities:
+            - audio
+  - key: Moderation-model
     override:
-      title: openai_chat 接受 moderation
+      title: openai_chat 接受 Moderation.model
+      covers:
+        - openai|Moderation.model
       extra:
         openai_chat:
           moderation:
             model: gwprobe
-  - key: n
+  - key: ModerationPolicyInput-mode
     override:
-      title: openai_chat 接受 n
+      title: openai_chat 接受 ModerationPolicyInput.mode
+      covers:
+        - openai|ModerationPolicyInput.mode
+      extra:
+        openai_chat:
+          moderation:
+            model: gwprobe
+            policy:
+              input:
+                mode: score
+  - key: ModerationPolicyInput-mode-score
+    override:
+      title: openai_chat 接受 ModerationPolicyInput.mode=score
+      covers:
+        - openai|ModerationPolicyInput.mode=score
+      extra:
+        openai_chat:
+          moderation:
+            model: gwprobe
+            policy:
+              input:
+                mode: score
+  - key: ModerationPolicyInput-mode-block
+    override:
+      title: openai_chat 接受 ModerationPolicyInput.mode=block
+      covers:
+        - openai|ModerationPolicyInput.mode=block
+      extra:
+        openai_chat:
+          moderation:
+            model: gwprobe
+            policy:
+              input:
+                mode: block
+  - key: ModerationPolicyOutput-mode
+    override:
+      title: openai_chat 接受 ModerationPolicyOutput.mode
+      covers:
+        - openai|ModerationPolicyOutput.mode
+      extra:
+        openai_chat:
+          moderation:
+            model: gwprobe
+            policy:
+              output:
+                mode: score
+  - key: ModerationPolicyOutput-mode-score
+    override:
+      title: openai_chat 接受 ModerationPolicyOutput.mode=score
+      covers:
+        - openai|ModerationPolicyOutput.mode=score
+      extra:
+        openai_chat:
+          moderation:
+            model: gwprobe
+            policy:
+              output:
+                mode: score
+  - key: ModerationPolicyOutput-mode-block
+    override:
+      title: openai_chat 接受 ModerationPolicyOutput.mode=block
+      covers:
+        - openai|ModerationPolicyOutput.mode=block
+      extra:
+        openai_chat:
+          moderation:
+            model: gwprobe
+            policy:
+              output:
+                mode: block
+  - key: CompletionCreateParamsBase-n
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.n
+      covers:
+        - openai|CompletionCreateParamsBase.n
       extra:
         openai_chat:
           n: 1
-  - key: parallel-tool-calls
+  - key: CompletionCreateParamsBase-parallel-tool-calls
     override:
-      title: openai_chat 接受 parallel_tool_calls
+      title: openai_chat 接受 CompletionCreateParamsBase.parallel_tool_calls
+      covers:
+        - openai|CompletionCreateParamsBase.parallel_tool_calls
       extra:
         openai_chat:
           parallel_tool_calls: true
-  - key: prediction
+  - key: ChatCompletionPredictionContentParam-type
     override:
-      title: openai_chat 接受 prediction
+      title: openai_chat 接受 ChatCompletionPredictionContentParam.type
+      covers:
+        - openai|ChatCompletionPredictionContentParam.type
       extra:
         openai_chat:
           prediction:
             content: gwprobe
             type: content
-  - key: presence-penalty
+  - key: ChatCompletionPredictionContentParam-type-content
     override:
-      title: openai_chat 接受 presence_penalty
+      title: openai_chat 接受 ChatCompletionPredictionContentParam.type=content
+      covers:
+        - openai|ChatCompletionPredictionContentParam.type=content
+      extra:
+        openai_chat:
+          prediction:
+            content: gwprobe
+            type: content
+  - key: CompletionCreateParamsBase-presence-penalty
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.presence_penalty
+      covers:
+        - openai|CompletionCreateParamsBase.presence_penalty
       extra:
         openai_chat:
           presence_penalty: 0.5
-  - key: prompt-cache-key
+  - key: CompletionCreateParamsBase-prompt-cache-key
     override:
-      title: openai_chat 接受 prompt_cache_key
+      title: openai_chat 接受 CompletionCreateParamsBase.prompt_cache_key
+      covers:
+        - openai|CompletionCreateParamsBase.prompt_cache_key
       extra:
         openai_chat:
           prompt_cache_key: gwprobe
-  - key: prompt-cache-options
+  - key: PromptCacheOptions-mode
     override:
-      title: openai_chat 接受 prompt_cache_options
+      title: openai_chat 接受 PromptCacheOptions.mode
+      covers:
+        - openai|PromptCacheOptions.mode
       extra:
         openai_chat:
-          prompt_cache_options: {}
-  - key: prompt-cache-retention
+          prompt_cache_options:
+            mode: implicit
+  - key: PromptCacheOptions-mode-implicit
     override:
-      title: openai_chat 接受 prompt_cache_retention
+      title: openai_chat 接受 PromptCacheOptions.mode=implicit
+      covers:
+        - openai|PromptCacheOptions.mode=implicit
+      extra:
+        openai_chat:
+          prompt_cache_options:
+            mode: implicit
+  - key: PromptCacheOptions-mode-explicit
+    override:
+      title: openai_chat 接受 PromptCacheOptions.mode=explicit
+      covers:
+        - openai|PromptCacheOptions.mode=explicit
+      extra:
+        openai_chat:
+          prompt_cache_options:
+            mode: explicit
+  - key: PromptCacheOptions-ttl
+    override:
+      title: openai_chat 接受 PromptCacheOptions.ttl
+      covers:
+        - openai|PromptCacheOptions.ttl
+      extra:
+        openai_chat:
+          prompt_cache_options:
+            ttl: 30m
+  - key: PromptCacheOptions-ttl-30m
+    override:
+      title: openai_chat 接受 PromptCacheOptions.ttl=30m
+      covers:
+        - openai|PromptCacheOptions.ttl=30m
+      extra:
+        openai_chat:
+          prompt_cache_options:
+            ttl: 30m
+  - key: CompletionCreateParamsBase-prompt-cache-retention
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.prompt_cache_retention
+      covers:
+        - openai|CompletionCreateParamsBase.prompt_cache_retention
       extra:
         openai_chat:
           prompt_cache_retention: in_memory
-  - key: prompt-cache-retention-24h
+  - key: CompletionCreateParamsBase-prompt-cache-retention-in-memory
     override:
-      title: openai_chat 接受 prompt_cache_retention=24h
+      title: openai_chat 接受 CompletionCreateParamsBase.prompt_cache_retention=in_memory
+      covers:
+        - openai|CompletionCreateParamsBase.prompt_cache_retention=in_memory
+      extra:
+        openai_chat:
+          prompt_cache_retention: in_memory
+  - key: CompletionCreateParamsBase-prompt-cache-retention-24h
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.prompt_cache_retention=24h
+      covers:
+        - openai|CompletionCreateParamsBase.prompt_cache_retention=24h
       extra:
         openai_chat:
           prompt_cache_retention: 24h
-  - key: reasoning-effort
+  - key: CompletionCreateParamsBase-reasoning-effort
     override:
-      title: openai_chat 接受 reasoning_effort
+      title: openai_chat 接受 CompletionCreateParamsBase.reasoning_effort
+      covers:
+        - openai|CompletionCreateParamsBase.reasoning_effort
       extra:
         openai_chat:
           reasoning_effort: none
-  - key: safety-identifier
+  - key: CompletionCreateParamsBase-reasoning-effort-none
     override:
-      title: openai_chat 接受 safety_identifier
+      title: openai_chat 接受 CompletionCreateParamsBase.reasoning_effort=none
+      covers:
+        - openai|CompletionCreateParamsBase.reasoning_effort=none
+      extra:
+        openai_chat:
+          reasoning_effort: none
+  - key: CompletionCreateParamsBase-reasoning-effort-minimal
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.reasoning_effort=minimal
+      covers:
+        - openai|CompletionCreateParamsBase.reasoning_effort=minimal
+      extra:
+        openai_chat:
+          reasoning_effort: minimal
+  - key: CompletionCreateParamsBase-reasoning-effort-low
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.reasoning_effort=low
+      covers:
+        - openai|CompletionCreateParamsBase.reasoning_effort=low
+      extra:
+        openai_chat:
+          reasoning_effort: low
+  - key: CompletionCreateParamsBase-reasoning-effort-medium
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.reasoning_effort=medium
+      covers:
+        - openai|CompletionCreateParamsBase.reasoning_effort=medium
+      extra:
+        openai_chat:
+          reasoning_effort: medium
+  - key: CompletionCreateParamsBase-reasoning-effort-high
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.reasoning_effort=high
+      covers:
+        - openai|CompletionCreateParamsBase.reasoning_effort=high
+      extra:
+        openai_chat:
+          reasoning_effort: high
+  - key: CompletionCreateParamsBase-reasoning-effort-xhigh
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.reasoning_effort=xhigh
+      covers:
+        - openai|CompletionCreateParamsBase.reasoning_effort=xhigh
+      extra:
+        openai_chat:
+          reasoning_effort: xhigh
+  - key: CompletionCreateParamsBase-reasoning-effort-max
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.reasoning_effort=max
+      covers:
+        - openai|CompletionCreateParamsBase.reasoning_effort=max
+      extra:
+        openai_chat:
+          reasoning_effort: max
+  - key: CompletionCreateParamsBase-safety-identifier
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.safety_identifier
+      covers:
+        - openai|CompletionCreateParamsBase.safety_identifier
       extra:
         openai_chat:
           safety_identifier: gwprobe
-  - key: seed
+  - key: CompletionCreateParamsBase-seed
     override:
-      title: openai_chat 接受 seed
+      title: openai_chat 接受 CompletionCreateParamsBase.seed
+      covers:
+        - openai|CompletionCreateParamsBase.seed
       extra:
         openai_chat:
           seed: 1
-  - key: service-tier
+  - key: CompletionCreateParamsBase-service-tier
     override:
-      title: openai_chat 接受 service_tier
+      title: openai_chat 接受 CompletionCreateParamsBase.service_tier
+      covers:
+        - openai|CompletionCreateParamsBase.service_tier
       extra:
         openai_chat:
           service_tier: auto
-  - key: service-tier-default
+  - key: CompletionCreateParamsBase-service-tier-auto
     override:
-      title: openai_chat 接受 service_tier=default
+      title: openai_chat 接受 CompletionCreateParamsBase.service_tier=auto
+      covers:
+        - openai|CompletionCreateParamsBase.service_tier=auto
+      extra:
+        openai_chat:
+          service_tier: auto
+  - key: CompletionCreateParamsBase-service-tier-default
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.service_tier=default
+      covers:
+        - openai|CompletionCreateParamsBase.service_tier=default
       extra:
         openai_chat:
           service_tier: default
-  - key: service-tier-flex
+  - key: CompletionCreateParamsBase-service-tier-flex
     override:
-      title: openai_chat 接受 service_tier=flex
+      title: openai_chat 接受 CompletionCreateParamsBase.service_tier=flex
+      covers:
+        - openai|CompletionCreateParamsBase.service_tier=flex
       extra:
         openai_chat:
           service_tier: flex
-  - key: service-tier-scale
+  - key: CompletionCreateParamsBase-service-tier-scale
     override:
-      title: openai_chat 接受 service_tier=scale
+      title: openai_chat 接受 CompletionCreateParamsBase.service_tier=scale
+      covers:
+        - openai|CompletionCreateParamsBase.service_tier=scale
       extra:
         openai_chat:
           service_tier: scale
-  - key: service-tier-priority
+  - key: CompletionCreateParamsBase-service-tier-priority
     override:
-      title: openai_chat 接受 service_tier=priority
+      title: openai_chat 接受 CompletionCreateParamsBase.service_tier=priority
+      covers:
+        - openai|CompletionCreateParamsBase.service_tier=priority
       extra:
         openai_chat:
           service_tier: priority
-  - key: service-tier-fast
+  - key: CompletionCreateParamsBase-service-tier-fast
     override:
-      title: openai_chat 接受 service_tier=fast
+      title: openai_chat 接受 CompletionCreateParamsBase.service_tier=fast
+      covers:
+        - openai|CompletionCreateParamsBase.service_tier=fast
       extra:
         openai_chat:
           service_tier: fast
-  - key: stop
+  - key: CompletionCreateParamsBase-stop
     override:
-      title: openai_chat 接受 stop
+      title: openai_chat 接受 CompletionCreateParamsBase.stop
+      covers:
+        - openai|CompletionCreateParamsBase.stop
       extra:
         openai_chat:
           stop: gwprobe
-  - key: store
+  - key: CompletionCreateParamsBase-store
     override:
-      title: openai_chat 接受 store
+      title: openai_chat 接受 CompletionCreateParamsBase.store
+      covers:
+        - openai|CompletionCreateParamsBase.store
       extra:
         openai_chat:
           store: true
-  - key: temperature
+  - key: CompletionCreateParamsBase-temperature
     override:
-      title: openai_chat 接受 temperature
+      title: openai_chat 接受 CompletionCreateParamsBase.temperature
+      covers:
+        - openai|CompletionCreateParamsBase.temperature
       extra:
         openai_chat:
           temperature: 0.5
-  - key: top-logprobs
+  - key: ChatCompletionAllowedToolsParam-mode
     override:
-      title: openai_chat 接受 top_logprobs
+      title: openai_chat 接受 ChatCompletionAllowedToolsParam.mode
+      covers:
+        - openai|ChatCompletionAllowedToolsParam.mode
+      extra:
+        openai_chat:
+          tool_choice:
+            type: allowed_tools
+            allowed_tools:
+              tools:
+                - {}
+              mode: auto
+  - key: ChatCompletionAllowedToolsParam-mode-auto
+    override:
+      title: openai_chat 接受 ChatCompletionAllowedToolsParam.mode=auto
+      covers:
+        - openai|ChatCompletionAllowedToolsParam.mode=auto
+      extra:
+        openai_chat:
+          tool_choice:
+            type: allowed_tools
+            allowed_tools:
+              tools:
+                - {}
+              mode: auto
+  - key: ChatCompletionAllowedToolsParam-mode-required
+    override:
+      title: openai_chat 接受 ChatCompletionAllowedToolsParam.mode=required
+      covers:
+        - openai|ChatCompletionAllowedToolsParam.mode=required
+      extra:
+        openai_chat:
+          tool_choice:
+            type: allowed_tools
+            allowed_tools:
+              tools:
+                - {}
+              mode: required
+  - key: ChatCompletionAllowedToolsParam-tools
+    override:
+      title: openai_chat 接受 ChatCompletionAllowedToolsParam.tools
+      covers:
+        - openai|ChatCompletionAllowedToolsParam.tools
+      extra:
+        openai_chat:
+          tool_choice:
+            type: allowed_tools
+            allowed_tools:
+              mode: auto
+              tools:
+                - {}
+  - key: ChatCompletionAllowedToolChoiceParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionAllowedToolChoiceParam.type
+      covers:
+        - openai|ChatCompletionAllowedToolChoiceParam.type
+      extra:
+        openai_chat:
+          tool_choice:
+            allowed_tools:
+              mode: auto
+              tools:
+                - {}
+            type: allowed_tools
+  - key: ChatCompletionAllowedToolChoiceParam-type-allowed-tools
+    override:
+      title: openai_chat 接受 ChatCompletionAllowedToolChoiceParam.type=allowed_tools
+      covers:
+        - openai|ChatCompletionAllowedToolChoiceParam.type=allowed_tools
+      extra:
+        openai_chat:
+          tool_choice:
+            allowed_tools:
+              mode: auto
+              tools:
+                - {}
+            type: allowed_tools
+  - key: ChatCompletionNamedToolChoiceParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionNamedToolChoiceParam.type
+      covers:
+        - openai|ChatCompletionNamedToolChoiceParam.type
+      extra:
+        openai_chat:
+          tool_choice:
+            function:
+              name: gwprobe
+            type: function
+  - key: ChatCompletionNamedToolChoiceParam-type-function
+    override:
+      title: openai_chat 接受 ChatCompletionNamedToolChoiceParam.type=function
+      covers:
+        - openai|ChatCompletionNamedToolChoiceParam.type=function
+      extra:
+        openai_chat:
+          tool_choice:
+            function:
+              name: gwprobe
+            type: function
+  - key: ChatCompletionNamedToolChoiceCustomParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionNamedToolChoiceCustomParam.type
+      covers:
+        - openai|ChatCompletionNamedToolChoiceCustomParam.type
+      extra:
+        openai_chat:
+          tool_choice:
+            custom:
+              name: gwprobe
+            type: custom
+  - key: ChatCompletionNamedToolChoiceCustomParam-type-custom
+    override:
+      title: openai_chat 接受 ChatCompletionNamedToolChoiceCustomParam.type=custom
+      covers:
+        - openai|ChatCompletionNamedToolChoiceCustomParam.type=custom
+      extra:
+        openai_chat:
+          tool_choice:
+            custom:
+              name: gwprobe
+            type: custom
+  - key: FunctionDefinition-name
+    override:
+      title: openai_chat 接受 FunctionDefinition.name
+      covers:
+        - openai|FunctionDefinition.name
+      extra:
+        openai_chat:
+          tools:
+            - type: function
+              function:
+                name: gwprobe
+  - key: FunctionDefinition-description
+    override:
+      title: openai_chat 接受 FunctionDefinition.description
+      covers:
+        - openai|FunctionDefinition.description
+      extra:
+        openai_chat:
+          tools:
+            - type: function
+              function:
+                name: gwprobe
+                description: gwprobe
+  - key: FunctionDefinition-parameters
+    override:
+      title: openai_chat 接受 FunctionDefinition.parameters
+      covers:
+        - openai|FunctionDefinition.parameters
+      extra:
+        openai_chat:
+          tools:
+            - type: function
+              function:
+                name: gwprobe
+                parameters: {}
+  - key: FunctionDefinition-strict
+    override:
+      title: openai_chat 接受 FunctionDefinition.strict
+      covers:
+        - openai|FunctionDefinition.strict
+      extra:
+        openai_chat:
+          tools:
+            - type: function
+              function:
+                name: gwprobe
+                strict: true
+  - key: ChatCompletionFunctionToolParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionFunctionToolParam.type
+      covers:
+        - openai|ChatCompletionFunctionToolParam.type
+      extra:
+        openai_chat:
+          tools:
+            - function:
+                name: gwprobe
+              type: function
+  - key: ChatCompletionFunctionToolParam-type-function
+    override:
+      title: openai_chat 接受 ChatCompletionFunctionToolParam.type=function
+      covers:
+        - openai|ChatCompletionFunctionToolParam.type=function
+      extra:
+        openai_chat:
+          tools:
+            - function:
+                name: gwprobe
+              type: function
+  - key: ChatCompletionCustomToolParam-type
+    override:
+      title: openai_chat 接受 ChatCompletionCustomToolParam.type
+      covers:
+        - openai|ChatCompletionCustomToolParam.type
+      extra:
+        openai_chat:
+          tools:
+            - custom:
+                name: gwprobe
+              type: custom
+  - key: ChatCompletionCustomToolParam-type-custom
+    override:
+      title: openai_chat 接受 ChatCompletionCustomToolParam.type=custom
+      covers:
+        - openai|ChatCompletionCustomToolParam.type=custom
+      extra:
+        openai_chat:
+          tools:
+            - custom:
+                name: gwprobe
+              type: custom
+  - key: CompletionCreateParamsBase-top-logprobs
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.top_logprobs
+      covers:
+        - openai|CompletionCreateParamsBase.top_logprobs
       extra:
         openai_chat:
           top_logprobs: 1
-  - key: top-p
+  - key: CompletionCreateParamsBase-top-p
     override:
-      title: openai_chat 接受 top_p
+      title: openai_chat 接受 CompletionCreateParamsBase.top_p
+      covers:
+        - openai|CompletionCreateParamsBase.top_p
       extra:
         openai_chat:
           top_p: 0.5
-  - key: user
+  - key: CompletionCreateParamsBase-user
     override:
-      title: openai_chat 接受 user
+      title: openai_chat 接受 CompletionCreateParamsBase.user
+      covers:
+        - openai|CompletionCreateParamsBase.user
       extra:
         openai_chat:
           user: gwprobe
-  - key: verbosity
+  - key: CompletionCreateParamsBase-verbosity
     override:
-      title: openai_chat 接受 verbosity
+      title: openai_chat 接受 CompletionCreateParamsBase.verbosity
+      covers:
+        - openai|CompletionCreateParamsBase.verbosity
       extra:
         openai_chat:
           verbosity: low
-  - key: verbosity-medium
+  - key: CompletionCreateParamsBase-verbosity-low
     override:
-      title: openai_chat 接受 verbosity=medium
+      title: openai_chat 接受 CompletionCreateParamsBase.verbosity=low
+      covers:
+        - openai|CompletionCreateParamsBase.verbosity=low
+      extra:
+        openai_chat:
+          verbosity: low
+  - key: CompletionCreateParamsBase-verbosity-medium
+    override:
+      title: openai_chat 接受 CompletionCreateParamsBase.verbosity=medium
+      covers:
+        - openai|CompletionCreateParamsBase.verbosity=medium
       extra:
         openai_chat:
           verbosity: medium
-  - key: verbosity-high
+  - key: CompletionCreateParamsBase-verbosity-high
     override:
-      title: openai_chat 接受 verbosity=high
+      title: openai_chat 接受 CompletionCreateParamsBase.verbosity=high
+      covers:
+        - openai|CompletionCreateParamsBase.verbosity=high
       extra:
         openai_chat:
           verbosity: high
-  - key: web-search-options
+  - key: WebSearchOptions-search-context-size
     override:
-      title: openai_chat 接受 web_search_options
+      title: openai_chat 接受 WebSearchOptions.search_context_size
+      covers:
+        - openai|WebSearchOptions.search_context_size
       extra:
         openai_chat:
-          web_search_options: {}
+          web_search_options:
+            search_context_size: low
+  - key: WebSearchOptions-search-context-size-low
+    override:
+      title: openai_chat 接受 WebSearchOptions.search_context_size=low
+      covers:
+        - openai|WebSearchOptions.search_context_size=low
+      extra:
+        openai_chat:
+          web_search_options:
+            search_context_size: low
+  - key: WebSearchOptions-search-context-size-medium
+    override:
+      title: openai_chat 接受 WebSearchOptions.search_context_size=medium
+      covers:
+        - openai|WebSearchOptions.search_context_size=medium
+      extra:
+        openai_chat:
+          web_search_options:
+            search_context_size: medium
+  - key: WebSearchOptions-search-context-size-high
+    override:
+      title: openai_chat 接受 WebSearchOptions.search_context_size=high
+      covers:
+        - openai|WebSearchOptions.search_context_size=high
+      extra:
+        openai_chat:
+          web_search_options:
+            search_context_size: high
+  - key: WebSearchOptionsUserLocationApproximate-city
+    override:
+      title: openai_chat 接受 WebSearchOptionsUserLocationApproximate.city
+      covers:
+        - openai|WebSearchOptionsUserLocationApproximate.city
+      extra:
+        openai_chat:
+          web_search_options:
+            user_location:
+              type: approximate
+              approximate:
+                city: gwprobe
+  - key: WebSearchOptionsUserLocationApproximate-country
+    override:
+      title: openai_chat 接受 WebSearchOptionsUserLocationApproximate.country
+      covers:
+        - openai|WebSearchOptionsUserLocationApproximate.country
+      extra:
+        openai_chat:
+          web_search_options:
+            user_location:
+              type: approximate
+              approximate:
+                country: gwprobe
+  - key: WebSearchOptionsUserLocationApproximate-region
+    override:
+      title: openai_chat 接受 WebSearchOptionsUserLocationApproximate.region
+      covers:
+        - openai|WebSearchOptionsUserLocationApproximate.region
+      extra:
+        openai_chat:
+          web_search_options:
+            user_location:
+              type: approximate
+              approximate:
+                region: gwprobe
+  - key: WebSearchOptionsUserLocationApproximate-timezone
+    override:
+      title: openai_chat 接受 WebSearchOptionsUserLocationApproximate.timezone
+      covers:
+        - openai|WebSearchOptionsUserLocationApproximate.timezone
+      extra:
+        openai_chat:
+          web_search_options:
+            user_location:
+              type: approximate
+              approximate:
+                timezone: gwprobe
+  - key: WebSearchOptionsUserLocation-type
+    override:
+      title: openai_chat 接受 WebSearchOptionsUserLocation.type
+      covers:
+        - openai|WebSearchOptionsUserLocation.type
+      extra:
+        openai_chat:
+          web_search_options:
+            user_location:
+              approximate: {}
+              type: approximate
+  - key: WebSearchOptionsUserLocation-type-approximate
+    override:
+      title: openai_chat 接受 WebSearchOptionsUserLocation.type=approximate
+      covers:
+        - openai|WebSearchOptionsUserLocation.type=approximate
+      extra:
+        openai_chat:
+          web_search_options:
+            user_location:
+              approximate: {}
+              type: approximate

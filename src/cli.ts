@@ -14,7 +14,7 @@ import { findPreset, matchPreset } from "./presets.ts";
 import { attribute, loadProfiles, type Profile, profileFromFeatures, summarizeAttribution } from "./profiles.ts";
 import { collectFeatures, enrichFeatures, type FeatureVector } from "./signals.ts";
 import { anthropicFields, geminiFields, geminiToolNames, openaiFields, renderProbeFile, renderToolProbeFile, unionVariants } from "./specgen.ts";
-import { coverage, extractAnthropic, extractGemini, extractOpenAI, loadCorpus, renderSpecDiff, specDiff, type IgnoreRule } from "./spec.ts";
+import { coverage, extractAnthropic, extractCovers, extractGemini, extractOpenAI, loadCorpus, renderSpecDiff, specDiff, type IgnoreRule } from "./spec.ts";
 import { startUi } from "./ui/server.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
@@ -247,19 +247,21 @@ function cmdLint() {
 
 function cmdSpecDiff() {
   const rows = [];
-  const corpus = loadCorpus([values.probes!, "src/protocols", ...PACKS.map((p) => p.probesDir).filter((x): x is string => !!x)]);
-  if (values.openai) rows.push(...coverage(extractOpenAI(values.openai), corpus));
+  const probeDirs = [values.probes!, ...PACKS.map((p) => p.probesDir).filter((x): x is string => !!x)];
+  const corpus = loadCorpus([...probeDirs, "src/protocols"]);
+  const exactKeys = extractCovers(probeDirs);
+  if (values.openai) rows.push(...coverage(extractOpenAI(values.openai), corpus, exactKeys));
   if (values["openai-sdk"]) {
     const T = values["openai-sdk"];
-    rows.push(...coverage(extractAnthropic([T, join(T, "shared_params"), join(T, "chat")], ["CompletionCreateParamsBase"], "openai"), corpus));
-    rows.push(...coverage(extractAnthropic([T, join(T, "shared_params"), join(T, "responses")], ["ResponseCreateParamsBase"], "openai"), corpus));
+    rows.push(...coverage(extractAnthropic([T, join(T, "shared_params"), join(T, "chat")], ["CompletionCreateParamsBase"], "openai"), corpus, exactKeys));
+    rows.push(...coverage(extractAnthropic([T, join(T, "shared_params"), join(T, "responses")], ["ResponseCreateParamsBase"], "openai"), corpus, exactKeys));
   }
-  if (values.gemini) rows.push(...coverage(extractGemini(values.gemini), corpus));
+  if (values.gemini) rows.push(...coverage(extractGemini(values.gemini), corpus, exactKeys));
   if (values["anthropic-sdk"]) {
     const T = values["anthropic-sdk"];
     // GA 与 beta 两套类型；beta 目录里的同名结构覆盖 GA 的
-    const ga = coverage(extractAnthropic([T], ["MessageCreateParamsBase"]), corpus);
-    const beta = coverage(extractAnthropic([T, join(T, "beta")], ["MessageCreateParamsBase"]), corpus);
+    const ga = coverage(extractAnthropic([T], ["MessageCreateParamsBase"]), corpus, exactKeys);
+    const beta = coverage(extractAnthropic([T, join(T, "beta")], ["MessageCreateParamsBase"]), corpus, exactKeys);
     const seen = new Set(beta.map((r) => `${r.owner}.${r.name}.${r.field}`));
     rows.push(...beta, ...ga.filter((r) => !seen.has(`${r.owner}.${r.name}.${r.field}`)));
   }

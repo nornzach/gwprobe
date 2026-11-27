@@ -14,41 +14,6 @@ request:
       content: Reply with the single word OK.
   max_tokens: 16
 expand:
-  - key: googleMaps
-    override:
-      title: gemini_generate 接受工具类型 googleMaps
-      request:
-        raw_tools:
-          gemini_generate:
-            - googleMaps: {}
-  - key: fileSearch
-    override:
-      title: gemini_generate 接受工具类型 fileSearch
-      request:
-        raw_tools:
-          gemini_generate:
-            - fileSearch: {}
-  - key: computerUse
-    override:
-      title: gemini_generate 接受工具类型 computerUse
-      request:
-        raw_tools:
-          gemini_generate:
-            - computerUse: {}
-  - key: mcpServers
-    override:
-      title: gemini_generate 接受工具类型 mcpServers
-      request:
-        raw_tools:
-          gemini_generate:
-            - mcpServers: {}
-  - key: googleSearchRetrieval
-    override:
-      title: gemini_generate 接受工具类型 googleSearchRetrieval
-      request:
-        raw_tools:
-          gemini_generate:
-            - googleSearchRetrieval: {}
   - key: codeExecution
     override:
       title: gemini_generate 接受工具类型 codeExecution
@@ -56,13 +21,6 @@ expand:
         raw_tools:
           gemini_generate:
             - codeExecution: {}
-  - key: urlContext
-    override:
-      title: gemini_generate 接受工具类型 urlContext
-      request:
-        raw_tools:
-          gemini_generate:
-            - urlContext: {}
   - key: googleSearch
     override:
       title: gemini_generate 接受工具类型 googleSearch
@@ -70,3 +28,45 @@ expand:
         raw_tools:
           gemini_generate:
             - googleSearch: {}
+  - key: fileSearch
+    override:
+      title: gemini_generate 接受工具类型 fileSearch
+      request:
+        raw_tools:
+          gemini_generate:
+            - fileSearch: {}
+  - key: googleMaps
+    override:
+      title: gemini_generate 接受工具类型 googleMaps
+      request:
+        raw_tools:
+          gemini_generate:
+            - googleMaps: {}
+  - key: mcpServers
+    override:
+      title: gemini_generate 接受工具类型 mcpServers
+      request:
+        raw_tools:
+          gemini_generate:
+            - mcpServers: {}
+  - key: computerUse
+    override:
+      title: gemini_generate 接受工具类型 computerUse
+      request:
+        raw_tools:
+          gemini_generate:
+            - computerUse: {}
+  - key: urlContext
+    override:
+      title: gemini_generate 接受工具类型 urlContext
+      request:
+        raw_tools:
+          gemini_generate:
+            - urlContext: {}
+  - key: googleSearchRetrieval
+    override:
+      title: gemini_generate 接受工具类型 googleSearchRetrieval
+      request:
+        raw_tools:
+          gemini_generate:
+            - googleSearchRetrieval: {}
