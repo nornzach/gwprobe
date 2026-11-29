@@ -28,14 +28,17 @@ npm run ui               # http://127.0.0.1:7788 ，只监听本机
 控制台有四个页面：
 
 - **运行**：
-  - 勾选被测目标、基线（不用 / 实时直连某目标 / 历史快照）、协议和探针，可以按成本筛选，页面会预估请求数。
-  - 点「开始检测」后实时显示进度、迷你矩阵和事件流，可以中途取消。
-  - 「mock 自检」会起一个临时 mock 自比，用来确认检测器本身没有误报。
+  - 依次选择测试、配置目标、确认范围。可选择网关兼容性、真实 CLI 测试或本机 mock 自检。
+  - **通用兼容性（推荐）** 检查工具调用、多轮、Schema、流式、搜索、用量和错误等常见行为。**字段与枚举接受度** 运行自动生成的输入探针，字段实际生效需要对应的行为断言。**全部已收录探针** 可纳入高成本的规模边界等测试。所选目标和协议决定实际执行项。
+  - 使用已保存目标时，可勾选的协议由所选目标中已启用且填了 Model ID 的协议决定。多个目标配置不同，确认页会列出各目标的跳过项。
+  - 确认页按目标和协议列出执行项、基线执行、跳过项和探针判定。固定探测请求和会随响应变化的执行项分别统计。CLI 测试显示任务与产物通过条件。
+  - 「确认并开始」提交页面已确认的范围。运行页显示进度并提供取消。
 - **结果**：
-  - 按严重级汇总，点击可以筛选，也能搜索。
-  - 差异矩阵的行是探针，列是目标×协议。
-  - 点任一格打开详情抽屉，内容包括：发现与证据；每一轮的解析结果（工具调用、参数类型、usage）；脱敏后的请求和一键复制的 curl；响应或 SSE 事件时间线；流式校验（事件语法串、违规、警告）；mock 上游日志（网关发给上游的请求体、签名校验结果）。
-  - 矩阵下方有「运行观测」表（HTTP、工具调用次数、结束信号、推理字段、耗时、错误）和指纹线索。可以下载 report.md。
+  - 按目标和协议显示生成接入、用例判定和 HTTP 状态。符合预期的比例及 95% Wilson 区间以通过、按预期拒绝和证实差异为分母。样例问题、可选能力、接入问题、待核实和跳过分别列出。
+  - 正文保留 HTTP 状态分布、成功生成的总耗时和首字节耗时、核心场景矩阵与 S1–S4 证据分布。点图形、数值或结构规则可进入对应筛选的用例列表。结构表分别显示官方路径和实测地址。
+  - 用例列表支持按探针 ID、名称或功能搜索，按目标、协议、HTTP 状态和判定筛选。开启「隐藏纯 HTTP 200」可集中查看其他状态，保留没有 HTTP 状态的用例。分页时保持筛选。关闭证据可继续原来的列表。
+  - 每个用例给出测试目的、适用条件、预期与实测、原因、影响和排查步骤。桌面可从对应主样例或孪生轮次展开本机保存的往返。额外采样和边界试验按各自留存的摘要展示。
+  - `customer.html` 可离线打开并展开用例。把 `customer.md` 与同名 `customer.html` 一起保存，Markdown 中的链接会在网页中打开相应证据。技术报告保留审计账本和边界记录。原始报文保存在本机 `results.json`，历史报告可用当前规则离线复核。
 - **历史**：列出 `out/` 下的历史结果；任一结果可以「存为基线」，之后在运行页选它做逐字段差分，不必再花一次请求。
 - **目标**：新增或编辑目标，内置 DeepSeek、OpenRouter、OpenAI、Anthropic、Gemini 兼容层、new-api、CLIProxyAPI、LiteLLM 的预设。在这里粘贴的 key 只写入本机 `.env`，`targets.yaml` 里只记变量名，页面不会回显 key。
 
@@ -71,7 +74,7 @@ mock 会把网关发来的每一个上游请求记进日志，检测器事后按
 ### CI 门禁
 
 ```bash
-node src/cli.ts run --target newapi --baseline-dir baselines/x --fail-on S2   # 出现 S1/S2 时退出码为 1
+node src/cli.ts run --target newapi --baseline-dir baselines/x --fail-on S2   # 接入失败或出现 S1/S2 时退出码为 1
 ```
 
 ## 目录
@@ -99,7 +102,7 @@ test/                   单元测试；端到端测试；坏网关模拟器（he
 
 ## 探针格式
 
-一个探针就是一个 YAML 文件。`request` 写的是协议无关的语义请求，由适配层分别渲染成 Chat、Messages 和 Responses 三种请求。
+一个探针就是一个 YAML 文件。`request` 写协议无关的语义请求，适配器渲染为 Chat Completions、Responses、Messages 或 Gemini generateContent。
 
 ```yaml
 id: B2-parallel-false
@@ -114,8 +117,9 @@ request:
   messages: [{ role: user, content: "..." }]
   tools: [{ name: get_weather, parameters: { ... } }]
   parallel_tool_calls: false     # Anthropic 渲染为 tool_choice.disable_parallel_tool_use
-extra:                           # 按协议深合并进 wire body，值为 null 表示删除该字段
+extra:                           # 按协议合并到请求体，显式 null 会发送为 JSON null
   anthropic_messages: { thinking: { type: adaptive } }
+omit: { openai_chat: [store] }    # 省略渲染结果里的指定顶层字段
 followup:                        # 可选：第二轮回传工具结果
   tool_results: { get_weather: { condition: sunny } }
   mutate: tamper_signature       # 可选：tamper_signature | drop_signature
@@ -132,8 +136,12 @@ tolerate: [SEMANTIC_DEGRADED]    # 可选，静态检查中容忍的标签
 | `ok` | `true` 表示必须成功；`false` 表示必须被拒绝（应失败探针） |
 | `status` | 允许的 HTTP 状态码列表 |
 | `tool_calls_min` / `tool_calls_max` | 工具调用次数的下限 / 上限 |
+| `allowed_tool_names` | 每个返回的客户端调用都须在白名单内。用 `tool_calls_min` 要求至少一次调用 |
+| `candidates` | 原生响应应返回的候选数。多候选独立保留 `index`、工具调用与终态 |
 | `finish` | 允许的结束信号，取值见下 |
 | `json_text` | 文本必须能解析为 JSON |
+| `schema_valid` / `schema_key_order` | 检查实际发送的 schema 及可选的键顺序。截断、拒答与内容屏蔽单独呈现 |
+| `web_citations` | 检查引用区间、来源关联和服务端搜索错误。mock 日志记录可确定的正文与来源对应关系 |
 | `stream_valid` | 必须是合法的流式响应 |
 | `usage_chunk` | 流式末尾必须带 usage 块 |
 
@@ -179,10 +187,10 @@ tolerate: [SEMANTIC_DEGRADED]    # 可选，静态检查中容忍的标签
 
 | 级别 | 含义 |
 |---|---|
-| S1 | 中断 agent 循环 |
-| S2 | 静默降级 |
-| S3 | 主流 SDK 能容忍的形状偏差 |
-| S4 | 外观差异 |
+| S1 | 这一用例的预期操作中断，如请求被拒或工具回合无法继续 |
+| S2 | 业务行为或结果有实质差异，如流式用量计数重复 |
+| S3 | 字段或类型有差异，影响依赖它的客户端 |
+| S4 | 外观或弱参考差异，是否影响业务需另行验证 |
 
 ## 探针目录（共 207 个，按成本分档）
 
@@ -194,12 +202,12 @@ tolerate: [SEMANTIC_DEGRADED]    # 可选，静态检查中容忍的标签
 | T 内置工具与搜索 | 8 | 各家服务端 web search（含流式）、`pause_turn`、自定义语法工具（custom）、Anthropic 内置 bash、`previous_response_id` 链式续写与伪造 id、Gemini 内置+自定义混用 |
 | P 特殊逻辑 | 24 | stop 序列、max_tokens 生效、`n`、developer 角色、连续同角色消息、10 种工具名边界、边界参数往返、被截断的工具调用、429/529/HTML 502/流中错误的透传、版本头、`count_tokens` |
 | K Agent 接入 | 104 | 四个编码 Agent 的接入回放（见下）|
-| SM Schema 矩阵 | 28 | 28 个 schema 关键字，每个归类为 `rejected(状态码)` / `enforced` / `violated`，并和调研得出的官方参考行为对照 |
+| SM Schema 矩阵 | 31 | 校验 schema 关键字及跨字段约束。区分 `rejected(状态码)`、`enforced`、`violated` 和拒答、截断等终态 |
 
 协议覆盖：OpenAI Chat、Anthropic Messages、OpenAI Responses、Gemini generateContent（原生，含流式与 `thoughtSignature`）。
 
 
-### Agent 接入测试（K 组）
+### Agent 请求回放（K 组）
 
 依据 `reports/Agent 接入与网关兼容策略调研.md` 与 `research_notes/Agent 接入与网关兼容策略调研/`：对每个 Agent 复刻它真实发给网关的请求（头、body 字段、工具集、流式）、它的 thinking 控制逻辑，以及它依赖的兼容开关。
 
@@ -211,6 +219,14 @@ tolerate: [SEMANTIC_DEGRADED]    # 可选，静态检查中容忍的标签
 | pi | Chat + Anthropic | K-PI1…5（28 个） | 完整回放（read/write/edit(edits[])/bash/grep/find/ls）；9 种 `thinkingFormat`；developer / 多 system / 对话中 system 三种消息形状；tool 消息带 name；10 个非标准字段；Anthropic 路径（adaptive+display、enabled+budget、空签名回放、legacy fine-grained 头） |
 
 引擎为此新增：typed Responses input、`max_tokens_field`、`reasoning_replay`（real/empty/omit/as_text）、`tool_result_name`、`tool_output: array`、`empty_signature` 变异、请求头改写检测（`anthropic-beta` 逐值比较）、更多网关指纹规则（OpenRouter `reasoning_details`、LiteLLM `thinking_blocks`、llama.cpp `timings` / `system_fingerprint`、DeepSeek serde 422、Claude Code 身份块 / billing header 被注入）。
+
+### 真实 CLI 测试
+
+在桌面客户端的「运行」页打开「真实 CLI 测试」，选择客户端和任务，再填写网关地址和模型，或选用已保存的目标。Claude Code 使用 Anthropic Messages，Codex CLI 使用 OpenAI Responses，opencode 和 pi 使用 OpenAI Chat Completions。
+
+Apple Silicon 安装包自带 Linux 评测环境，通过 macOS 的 Virtualization.framework 启动临时虚拟机。应用通过虚拟机套接字将请求转发给所选网关。评测结束后释放工作区，密钥保存在宿主机。源码版的 Docker 评测入口按 [eval 指南](../eval/README.md) 使用。
+
+两种运行方式共用 `eval/run_eval.mjs` 和任务定义。报告记录 CLI 版本、退出码、产物检查和 HTTP 请求。只有 CLI 成功退出、产物检查通过并收到成功的生成响应时，任务才计为通过。
 
 ### 探针新增字段（第 1 期引擎升级）
 
@@ -307,7 +323,7 @@ gwprobe coverage                                   # 能力清单 × 探针：�
 gwprobe lint                                       # 悬空的能力 / 探针引用、没有任何探针能产出的档案规则
 ```
 
-`spec-gen` 生成的探针沿类型树递归：嵌套字段（`thinking.budget_tokens`、内容块内部）会被钉进"叶子所在精确成员类的最小合法形状"（联合类型的成员歧义按成员类消解），枚举的每个取值各一个变体探针；判别字段（`type`）的枚举取值由"使用该结构"这一事实覆盖。每个生成探针带 `covers:` 叶子键，`spec-diff` 据此把覆盖分成两档：**exact**（探针显式声明碰了这个叶子，确定）与 **name**（只有字段名/枚举值文本在语料里出现过，弱证据，会高估——比如 `type` 这种通用词）；未覆盖才是确定的缺口。结构性噪音（model 的模型名单枚举、响应侧结构、proto 零值 `*_UNSPECIFIED`、批处理/嵌入/微调等非 generate 面）由 `src/spec.ts` 的 NOISE_RULES 与 `spec_ignore.yaml` 排除并写明原因。`spec-gen` 的探针只回答"目标是否接受 / 转发这个字段"，不证明字段生效，所以 `coverage` 把它们单独标为"只有接受度探针"。
+`spec-gen` 沿官方类型树生成请求夹具和 `covers:` 声明。`spec-diff` 只把显式键计入声明覆盖，保留仅有文本匹配的缺口。JSON 报告的 `excluded` 逐项列出排除理由。直连与网关都拒绝自动探针时，运行结果以 `INCONCLUSIVE` 标识。`coverage` 另按实际判定条件统计带行为断言和仅有接受度请求的能力。
 
 **mock 人格**（`<mock>/p/<名字>/…`）：`anthropic-1p`、`bedrock-claude`、`azure-foundry-claude`、`openai`、`azure-openai`。它们是**测试夹具**，数值来自厂商文档的假设；用来验证检测机制本身（边界搜索能否收敛到设定值、归属能否把夹具排第一、能否分开最容易混淆的一对），不能当作真实服务的描述。
 

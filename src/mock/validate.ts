@@ -156,6 +156,7 @@ function responses(b: Obj, E: Fn, W: Fn, pre: Pre) {
 function gemini(b: Obj, E: Fn, W: Fn, pre: Pre) {
   const contents: Obj[] = Array.isArray(b.contents) ? b.contents : [];
   if (!contents.length) E("contents is required");
+  for (const key of ["tools", "safetySettings"]) if (key in b && !Array.isArray(b[key])) E(`${key} must be an array`);
   for (const f of ["messages", "model", "max_tokens", "tool_choice"]) if (f in b) E(`Invalid JSON payload received. Unknown name "${f}": Cannot find field.`);
   contents.forEach((c, i) => {
     if (c.role !== undefined && !["user", "model"].includes(c.role)) E(`contents[${i}].role: must be "user" or "model"`);
@@ -184,6 +185,14 @@ function gemini(b: Obj, E: Fn, W: Fn, pre: Pre) {
     const calls = (Array.isArray(prev?.parts) ? prev.parts : []).filter((p: Obj) => p.functionCall);
     if (prev?.role !== "model" || !calls.length) E(`contents[${i}]: functionResponse must immediately follow a model turn with functionCall`);
     else if (calls.length !== frs.length) E(`Please ensure that the number of function response parts is equal to the number of function call parts of the function call turn (${calls.length} vs ${frs.length}).`);
+    if (calls.length && calls.every((p) => typeof p.functionCall.id === "string")) {
+      const pending = new Map(calls.map((p) => [p.functionCall.id, p.functionCall.name]));
+      for (const p of frs) {
+        const { id, name } = p.functionResponse;
+        if (!pending.has(id) || pending.get(id) !== name) E(`contents[${i}]: functionResponse id/name does not match a pending functionCall`);
+        pending.delete(id);
+      }
+    }
     for (const p of frs) if (!isObj(p.functionResponse.response)) E(`contents[${i}]: functionResponse.response must be an object`);
   });
   void pre;

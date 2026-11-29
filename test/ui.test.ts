@@ -1,12 +1,16 @@
 // Web 控制台后端：写操作保护、目标保存（key 不回显）、自检任务全流程。
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { startMock } from "../src/mock/server.ts";
+import type { TargetColumnStats } from "../src/insights.ts";
+import { ADAPTERS } from "../src/protocols/index.ts";
+import type { ReportData } from "../src/report.ts";
+import type { Probe, ProbeRun, Protocol } from "../src/types.ts";
 import { normalizeBaseUrl, startUi } from "../src/ui/server.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "gwprobe-ui-"));
@@ -22,6 +26,7 @@ before(async () => {
     outDir: join(dir, "out"),
     baselinesDir: join(dir, "baselines"),
     envFile: join(dir, ".env"),
+    evalDir: fileURLToPath(new URL("../eval", import.meta.url)),
   });
 });
 after(async () => {
@@ -31,6 +36,18 @@ after(async () => {
 test("writes without the x-gwprobe header are rejected", async () => {
   const r = await fetch(`${ui.url}/api/jobs`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   assert.equal(r.status, 403);
+});
+
+test("Docker jobs reject unknown agents and missing protocol-specific targets before launching", async () => {
+  for (const [body, message] of [
+    [{ kind: "agent_eval", agent: "toString" }, /请选择支持的 CLI/],
+    [{ kind: "agent_eval", agent: "codex", protocols: ["anthropic_messages"], inline_target: { base_url: "http://127.0.0.1:1", model: "fixture" } }, /openai_responses/],
+    [{ kind: "agent_eval", agent: "pi", protocols: ["openai_responses"], inline_target: { base_url: "http://127.0.0.1:1", model: "fixture" } }, /openai_chat/],
+  ] as const) {
+    const res = await fetch(`${ui.url}/api/jobs`, { method: "POST", headers: H, body: JSON.stringify(body) });
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), message);
+  }
 });
 
 test("saving a target stores the key in .env only and never echoes it", async () => {
@@ -65,6 +82,12 @@ test("self-check job streams progress and produces a clean report", async () => 
   assert.deepEqual(done.counts, { S1: 0, S2: 0, S3: 0, S4: 0, inconclusive: 0 });
   const cfg = await (await fetch(`${ui.url}/api/config`)).json() as any;
   assert.ok(Array.isArray(cfg.presets) && cfg.presets.some((p: any) => p.id === "quick"));
+  assert.deepEqual(cfg.agent_eval_agents, {
+    claude: { title: "Claude Code", protocol: "anthropic_messages" },
+    codex: { title: "Codex CLI", protocol: "openai_responses" },
+    opencode: { title: "opencode", protocol: "openai_chat" },
+    pi: { title: "pi", protocol: "openai_chat" },
+  });
 
   const report = (await (await fetch(`${ui.url}/api/reports/${done.report}`)).json()) as any;
   assert.ok(report.runs.length > 0);
@@ -138,6 +161,133 @@ test("probe-models discovers models and inline_target runs cleanly without touch
     assert.ok(!readFileSync(join(dir, "targets.yaml"), "utf8").includes(secret), "inline secret leaked into targets.yaml");
   } finally {
     await m.close();
+  }
+});
+
+test("confirmed scope matches actual executions, including baseline and skipped routes", async () => {
+  const m = await startMock({ port: 0 });
+  try {
+    const save = await fetch(`${ui.url}/api/targets/preview-baseline`, {
+      method: "PUT", headers: H,
+      body: JSON.stringify({ base_url: m.url, protocols: ["openai_chat"], models: { openai_chat: "mock-model" }, upstream_mock_url: m.url }),
+    });
+    assert.equal(save.status, 200);
+    const secret = "preview-must-not-echo-key";
+    const request = {
+      kind: "run", probes: ["F1-invalid-key", "E6-structured-refusal"], protocols: ["openai_chat", "gemini_generate"],
+      inline_target: { base_url: m.url, model: "mock-model", api_key: secret }, baseline: "preview-baseline",
+    };
+    const submit = (path: string, body: object) => fetch(`${ui.url}/api/jobs${path}`, { method: "POST", headers: H, body: JSON.stringify(body) });
+    const preview = await submit("/preview", request);
+    assert.equal(preview.status, 200);
+    const text = await preview.text();
+    assert.ok(!text.includes(secret));
+    const scope = JSON.parse(text);
+    assert.deepEqual(scope.counts, { target: 2, baseline: 2, skipped: 2, fixed_requests: 4, adaptive_runs: 0 });
+    assert.deepEqual(scope.entries.find((p: any) => p.id === "F1-invalid-key").expect, { ok: false, status: [401] });
+    const stale = await submit("", { ...request, probes: ["F1-invalid-key"], revision: scope.revision });
+    assert.equal(stale.status, 409);
+    assert.equal((await submit("/preview", { ...request, probes: [] })).status, 400);
+    const run = await submit("", { ...request, revision: scope.revision });
+    assert.equal(run.status, 200);
+    const { id } = (await run.json()) as { id: string };
+    const sse = await (await fetch(`${ui.url}/api/jobs/${id}/events`)).text();
+    const events = sse.split("\n").filter((line) => line.startsWith("data: ")).map((line) => JSON.parse(line.slice(6)));
+    assert.equal(events.find((event) => event.type === "plan").total, 6);
+    const rows = events.filter((event) => event.type === "run");
+    assert.equal(rows.filter((event) => event.phase === "target" && !event.skipped).length, scope.counts.target);
+    assert.equal(rows.filter((event) => event.phase === "baseline" && !event.skipped).length, scope.counts.baseline);
+    assert.equal(rows.filter((event) => event.skipped).length, scope.counts.skipped);
+  } finally {
+    await m.close();
+  }
+});
+
+test("CLI preview exposes the task and its pass condition without creating a job", async () => {
+  const before = await (await fetch(`${ui.url}/api/jobs/current`)).json();
+  const response = await fetch(`${ui.url}/api/jobs/preview`, {
+    method: "POST", headers: H,
+    body: JSON.stringify({ kind: "agent_eval", agent: "pi", scenario: "config-port", protocols: ["openai_chat"], inline_target: { base_url: "http://127.0.0.1:1", model: "test-model" } }),
+  });
+  assert.equal(response.status, 200);
+  const preview = await response.json() as any;
+  assert.equal(preview.protocol, "openai_chat");
+  assert.equal(preview.task.artifact, "port.txt");
+  assert.match(preview.task.check, /8080/);
+  assert.deepEqual(await (await fetch(`${ui.url}/api/jobs/current`)).json(), before);
+});
+
+test("stored reports gate compatibility on generation and keep expected rejections separate", async () => {
+  const failed = "gemini-404";
+  const negative = "negative-only";
+  const empty = "http-200-empty";
+  const probe: Probe = {
+    id: "normal", title: "Generate text", group: "test", cost: "low", oracle: ["shape"],
+    protocols: ["openai_chat", "gemini_generate"], request: { messages: [{ role: "user", content: "Say OK" }] },
+  };
+  const auth: Probe = { ...probe, id: "invalid-key", oracle: ["should_fail"], auth: "invalid", expect: { ok: false, status: [401] } };
+  const models: Probe = { ...probe, id: "models", http: { path: "/v1beta/models" } };
+  const invalidEnum: Probe = { ...probe, id: "invalid-enum", capability: "identity.error_wording" };
+  function observed(target: string, protocol: Protocol, definition: Probe, status: number, body?: object): ProbeRun {
+    const url = `http://gateway.invalid${definition.http?.path ?? ADAPTERS[protocol].pathFor("test-model", false)}`;
+    const ir = ADAPTERS[protocol].parse(status, body ?? "Not Found");
+    return {
+      run_id: `${target}-${protocol}-${definition.id}`, probe_id: definition.id, protocol, target, model: "test-model", notes: [], sent_bodies: [{}],
+      turns: [{ ir, exchange: { url, status, json: body, raw: body ? JSON.stringify(body) : "Not Found", headers: {}, request_headers: {}, request_body: {}, latency_ms: 1, ttfb_ms: 1 } }],
+    };
+  }
+  const time = new Date().toISOString();
+  const previous: ReportData = {
+    started: time, finished: time, targets: [failed, negative, empty], probes: [probe, auth, models, invalidEnum], fingerprints: {},
+    runs: [
+      observed(failed, "gemini_generate", probe, 404),
+      observed(failed, "gemini_generate", models, 404),
+      observed(failed, "openai_chat", probe, 200, { choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }] }),
+      observed(negative, "openai_chat", auth, 401, { error: { type: "invalid_request_error", message: "Bad key" } }),
+      observed(negative, "openai_chat", invalidEnum, 404),
+      observed(empty, "gemini_generate", probe, 200, {}),
+    ],
+    findings: [{ label: "TYPE_CHANGED", severity: "S3", message: "Unexpected error envelope", target: failed, protocol: "gemini_generate", probe_id: probe.id }],
+  };
+  const folder = join(dir, "out", "access-regression");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "results.json"), JSON.stringify(previous));
+  for (const ext of ["md", "html"]) writeFileSync(join(folder, `report.${ext}`), "旧结论：基本兼容");
+  const url = `${ui.url}/api/reports/access-regression`;
+  const report = await (await fetch(url)).json() as { insights: { stats: TargetColumnStats[] } };
+  const overview = await (await fetch(`${url}/overview`)).json() as { runs?: unknown; insights: { customer_html: string; ledger: { http_requests: number }; credibility: { executed_runs: number } } };
+  assert.equal(overview.runs, undefined);
+  assert.equal(overview.insights.credibility.executed_runs, previous.runs.length);
+  assert.equal(overview.insights.ledger.http_requests, previous.runs.length);
+  assert.match(overview.insights.customer_html, /Gemini GenerateContent.*?接入失败/s);
+  assert.match(overview.insights.customer_html, /OpenAI Responses.*?未执行/s);
+  const sample = await (await fetch(`${url}/evidence?target=negative-only&protocol=openai_chat&probe=invalid-key`)).json() as { run: ProbeRun; review: { verdict: string }; walkthrough: { turns: { actualResponse: string }[] } };
+  assert.equal(sample.run.turns[0].exchange.status, 401);
+  assert.equal(sample.review.verdict, "expected");
+  assert.match(sample.walkthrough.turns[0].actualResponse, /HTTP 401/);
+  assert.equal((await fetch(`${url}/evidence?target=unknown&protocol=openai_chat&probe=invalid-key`)).status, 404);
+  const stats = new Map(report.insights.stats.map((s) => [s.key, s]));
+  const gemini = stats.get(`${failed}/gemini_generate`)!;
+  assert.equal(gemini.access, "failed");
+  assert.deepEqual(gemini.http_statuses, { 404: 2 });
+  assert.equal(gemini.rejected_unverified, 2);
+  assert.equal(gemini.passed + gemini.rejected_ok, 0);
+  assert.equal(stats.get(`${failed}/openai_chat`)?.access, "verified");
+  const onlyNegative = stats.get(`${negative}/openai_chat`)!;
+  assert.equal(onlyNegative.rejected_ok, 1);
+  assert.equal(onlyNegative.rejected_unverified, 1);
+  assert.equal(onlyNegative.access, "unverified");
+  assert.equal(stats.get(`${empty}/gemini_generate`)?.access, "unverified");
+  assert.equal(stats.get(`${empty}/gemini_generate`)?.passed, 0);
+  for (const extension of ["html", "md"]) {
+    const html = await (await fetch(`${url}/report.${extension}`)).text();
+    assert.match(html, /接入失败/);
+    assert.match(html, /HTTP 404 ×2/);
+    assert.doesNotMatch(html, /基本兼容/);
+    const customer = await (await fetch(`${url}/customer.${extension}`)).text();
+    assert.match(customer, /HTTP 404 ×2/);
+    assert.match(customer, /http:\/\/gateway\.invalid\/v1beta\/models\/test-model:generateContent/);
+    assert.doesNotMatch(customer, /内部技术记录|Not Found|gemini-404\/gemini_generate/);
   }
 });
 

@@ -9,8 +9,12 @@ import {
   buildEvidenceBreakdown,
   wilsonCI,
 } from "../src/insights.ts";
+import { customerHtml, customerMarkdown } from "../src/customer_render.ts";
+import { buildCustomerReport } from "../src/customer_report.ts";
 import { startMock } from "../src/mock/server.ts";
 import { findPreset, matchPreset } from "../src/presets.ts";
+import { reviewProbe } from "../src/probe_assessment.ts";
+import { evaluate } from "../src/oracle.ts";
 import { openaiChat } from "../src/protocols/openai_chat.ts";
 import { renderHtml, renderMarkdown } from "../src/report.ts";
 import { parseSse } from "../src/sse.ts";
@@ -94,7 +98,11 @@ test("fault injection: catches non-contiguous Anthropic index, bloated __thought
     assert.ok(has(idx.findings, "STREAM_GRAMMAR", "not sequential"), describeFindings(idx.findings));
 
     const bloat = await probeOnce(mockTarget("bloat-gw", idGw.url, m.url), "A1-single-tool-roundtrip", "openai_chat");
-    assert.ok(has(bloat.findings, "ID_SHAPE", "exceeds 64-char limit"), describeFindings(bloat.findings));
+    const returnedId = bloat.run.turns[0].ir.tool_calls[0]?.id;
+    assert.ok(returnedId?.includes("__thought__") && returnedId.length > 64, "the fault actually changed the ID");
+    assert.equal(bloat.run.turns[1].exchange.request_body.messages.at(-1).tool_call_id, returnedId, "the client returned the exact opaque ID");
+    assert.equal(has(bloat.findings, "ID_SHAPE", "length"), false, "ChatCompletionMessageFunctionToolCall.id is a string without a universal 64-character limit");
+    assert.equal(reviewProbe(PROBES.find(p => p.id === bloat.run.probe_id), bloat.run, bloat.findings).verdict, "pass");
 
     const so = await probeOnce(mockTarget("so-gw", soGw.url, m.url), "A1-single-tool-roundtrip", "openai_chat");
     assert.ok(has(so.findings, "REQUEST_REWRITE", "stream_options"), describeFindings(so.findings));
@@ -226,32 +234,32 @@ test("scientific insights: Wilson CI, 3-tier evidence grading, audit ledger, val
   const ci95 = wilsonCI(95, 100);
   assert.ok(ci95[0] > 0.88 && ci95[1] < 0.99, JSON.stringify(ci95));
 
+  const request = { model: "test", messages: [{ role: "user", content: "test" }] };
+  const probe = { ...PROBES.find(p => p.id === "V3-twin-text")!, oracle: ["shape", "baseline_diff"] as ("shape" | "baseline_diff")[] };
+  const body = { object: "chat.completion", id: 42, created: 1, model: "test", choices: [{ index: 0, message: { role: "assistant", content: "PONG-7731" }, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 121, prompt_tokens_details: { cached_tokens: 50 } } };
   const fakeData: Parameters<typeof buildEvidenceBreakdown>[0] = {
     started: "2026-11-27T00:00:00.000Z",
     finished: "2026-11-27T00:00:10.000Z",
     targets: ["gw"],
-    probes: [],
+    probes: [probe],
     runs: [
       {
         run_id: "r1",
-        probe_id: "P1",
+        probe_id: probe.id,
+        model: "test",
         target: "gw",
         protocol: "openai_chat",
-        sent_bodies: [{}],
+        sent_bodies: [request],
         notes: [],
         turns: [
           {
-            exchange: { url: "http://x", request_headers: {}, request_body: { a: 1 }, status: 200, headers: {}, raw: "{}", latency_ms: 50, ttfb_ms: 10 },
-            ir: { protocol: "openai_chat", status: 200, ok: true, text: "ok", reasoning_present: false, reasoning_chars: 0, tool_calls: [], server_tools: [], citations: 0, metrics: { input: 100, output: 20, cached: 50 } },
+            exchange: { url: "http://localhost/v1/chat/completions", request_headers: {}, request_body: request, status: 200, headers: {}, json: body, raw: "", latency_ms: 50, ttfb_ms: 10 },
+            ir: openaiChat.parse(200, body),
           },
         ],
       },
     ],
-    findings: [
-      { probe_id: "P1", target: "gw", protocol: "openai_chat", label: "STREAM_GRAMMAR", severity: "S2", message: "leak", evidence_tier: "deterministic" },
-      { probe_id: "P1", target: "gw", protocol: "openai_chat", label: "EXTRA", severity: "S4", message: "extra", evidence_tier: "baseline_diff" },
-      { probe_id: "P1", target: "gw", protocol: "openai_chat", label: "PARAM_IGNORED", severity: "S3", message: "ignored", evidence_tier: "behavioral" },
-    ],
+    findings: [],
     fingerprints: {},
     meta: {
       gwprobe_version: "0.1.0",
@@ -264,10 +272,16 @@ test("scientific insights: Wilson CI, 3-tier evidence grading, audit ledger, val
     },
   };
 
+  const run = fakeData.runs[0]!, base = structuredClone(run), good = { ...body, id: "a-string", usage: { ...body.usage, total_tokens: 120 } };
+  base.turns[0].exchange.json = good; base.turns[0].ir = openaiChat.parse(200, good);
+  const err = { error: { type: "invalid_request_error", message: "no stream", param: "stream", code: null } };
+  run.twin = { exchange: { ...run.turns[0].exchange, request_body: { ...request, stream: true }, status: 400, json: err }, ir: openaiChat.parse(400, err) };
+  fakeData.findings = evaluate(probe, run, base);
   const ev = buildEvidenceBreakdown(fakeData);
   assert.equal(ev.deterministic.total, 1);
   assert.equal(ev.baseline_diff.total, 1);
   assert.equal(ev.behavioral.total, 1);
+  assert.equal(buildAuditLedger(fakeData).http_requests, 2, "the saved twin is a separate HTTP exchange");
 
   const ledger = buildAuditLedger(fakeData);
   assert.equal(ledger.probes_digest, "deadbeef12345678");
@@ -282,14 +296,22 @@ test("scientific insights: Wilson CI, 3-tier evidence grading, audit ledger, val
   assert.ok(cred.validity.some((v) => v.category === "internal"));
 
   const md = renderMarkdown(fakeData);
-  assert.ok(md.includes("sha256:deadbeef12345678"));
-  assert.ok(md.includes("Tier 1 确定性实锤"));
-  assert.ok(md.includes("效度声明与局限性"));
-  assert.ok(md.includes("Wilson CI"));
+  assert.match(md, /技术附录/);
+  assert.ok(md.includes("deadbeef12345678"), "the appendix retains the digest of the measured probes");
 
   const html = renderHtml(fakeData);
-  assert.ok(html.includes("证据可信度分级"));
-  assert.ok(html.includes("Threats to Validity"));
-  assert.ok(html.includes("95% Wilson 置信区间"));
-  assert.ok(html.includes("确定性实锤"));
+  assert.match(html, /技术附录/);
+  assert.match(html, /<svg\b[^>]*role="group"/);
+  assert.match(html, /href="#review\?/);
+  assert.equal((html.match(/id="review"/g) ?? []).length, 1, "one case explorer handles the entire report");
+
+  const untested = buildCustomerReport({
+    ...fakeData,
+    runs: [{ ...fakeData.runs[0]!, skipped: "test precondition not met", turns: [] }],
+    findings: [],
+  });
+  for (const output of [customerHtml(untested), customerHtml(untested, true), customerMarkdown(untested)]) {
+    assert.match(output, /未执行/);
+    assert.doesNotMatch(output, /查看请求样例/);
+  }
 });

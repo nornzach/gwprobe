@@ -233,11 +233,15 @@ export interface Expect {
   status?: number[];
   tool_calls_min?: number;
   tool_calls_max?: number;
+  /** Every emitted client call must name one of these tools. Combine with tool_calls_min to require a call. */
+  allowed_tool_names?: string[];
+  candidates?: number;
   finish?: Finish[];
   /** 文本必须能解析为 JSON */
   json_text?: boolean;
   /** 文本必须解析为 JSON 且满足请求里的 response_format.schema */
   schema_valid?: boolean;
+  schema_key_order?: boolean;
   stream_valid?: boolean;
   usage_chunk?: boolean;
   error_envelope?: boolean;
@@ -259,11 +263,14 @@ export interface Expect {
   /** 最终一轮必须有服务端工具执行（web_search 等） */
   server_tool?: boolean;
   citations_min?: number;
+  /** Validate web citations against their text, sources and provider-specific result blocks. */
+  web_citations?: boolean;
   /** 响应体里必须出现的路径（点号分隔） */
   body_has?: string[];
   /** 响应体路径 → 正则：该路径的值（转成字符串）必须匹配。数组下标直接写数字，如 candidates.0.finishReason */
   body_matches?: Record<string, string>;
   headers_has?: string[];
+  headers_equal?: Record<string, string>;
   /** agent 必须在 max_turns 内自行结束 */
   agent_done?: boolean;
   turns_min?: number;
@@ -301,8 +308,10 @@ export interface Probe {
   real_only?: boolean;
   auth?: "default" | "invalid";
   request: SemanticRequest;
-  /** 按协议深合并进 wire body；值为 null 表示删除该字段 */
+  /** 按协议合并到请求体，保留显式 JSON null。 */
   extra?: Partial<Record<Protocol, Obj>>;
+  /** 从渲染后的请求中省略指定顶层字段。 */
+  omit?: Partial<Record<Protocol, string[]>>;
   headers?: Partial<Record<Protocol, Record<string, string>>>;
   /** 覆盖端点路径，例如 /v1/messages/count_tokens */
   path?: Partial<Record<Protocol, string>>;
@@ -375,6 +384,7 @@ export interface SseEvent {
 }
 
 export interface Exchange {
+  method?: string;
   url: string;
   request_headers: Record<string, string>;
   request_body: Obj;
@@ -409,6 +419,8 @@ export interface ErrorIR {
   envelope: "openai" | "anthropic" | "google" | "unknown";
   type?: string;
   code?: unknown;
+  request_id?: string;
+  details?: unknown;
   message?: string;
 }
 
@@ -464,6 +476,9 @@ export interface Metrics {
   cached?: number;
   cache_write?: number;
   reasoning?: number;
+  cache_write_5m?: number;
+  cache_write_1h?: number;
+  tool_input?: number;
 }
 
 export interface ResponseIR {
@@ -482,6 +497,8 @@ export interface ResponseIR {
   citations: number;
   finish?: Finish;
   finish_raw?: string;
+  /** 独立的候选；多候选响应中顶层便捷字段仍描述 index 0。 */
+  candidates?: CandidateIR[];
   usage?: Obj;
   metrics: Metrics;
   /** 非流式为原始 JSON；流式为重建出的等价最终 body */
@@ -507,6 +524,8 @@ export interface MockJournalEntry {
   issued: string[];
   /** mock 实际吐出的工具调用，用于和客户端收到的逐一比对 */
   emitted: { name: string; args: string }[];
+  /** Known quote/source pairs from the controlled upstream, independent of transient call IDs. */
+  web_links?: { text: string; url: string }[];
   status: number;
   t: number;
 }
@@ -562,3 +581,5 @@ export interface Finding {
   evidence?: unknown;
   evidence_tier?: EvidenceTier;
 }
+
+export type CandidateIR = Pick<ResponseIR, "text" | "tool_calls" | "server_tools" | "citations" | "finish" | "finish_raw" | "reasoning_present" | "reasoning_field" | "reasoning_chars"> & { index: number };

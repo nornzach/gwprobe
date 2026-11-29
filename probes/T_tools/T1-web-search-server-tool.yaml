@@ -26,6 +26,7 @@ expect:
   ok: true
   server_tool: true
   citations_min: 1
+  web_citations: true
 expand:
   - { key: sync, vars: { stream: false } }
   - { key: stream, vars: { stream: true } }

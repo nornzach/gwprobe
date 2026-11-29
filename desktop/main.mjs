@@ -122,6 +122,10 @@ async function createWindow() {
       outDir: p.outDir,
       baselinesDir: p.baselinesDir,
       envFile: p.envFile,
+      evalDir: join(p.resourcesRoot, "eval"),
+      ...(process.platform === "darwin" && process.arch === "arm64" && (app.isPackaged || existsSync(join(repoRoot, "dist", "eval-vm", "gwprobe-eval-vm")))
+        ? { evalVmDir: app.isPackaged ? join(p.resourcesRoot, "eval-vm") : join(repoRoot, "dist", "eval-vm") }
+        : {}),
     });
   }
 

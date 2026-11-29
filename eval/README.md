@@ -43,6 +43,10 @@ docker build -f eval/Dockerfile      -t gwprobe-eval        eval   # 快
 
 ## 使用
 
+Apple Silicon 安装包在「真实 CLI 测试（内置 Linux）」中运行 Claude Code、Codex CLI、opencode 和 pi。版本与 Docker 评测镜像一致。构建安装包时使用 `npm run dist:dmg`，构建机需要 Xcode 和 Docker。两种运行方式的报告都可在「历史」查看。
+
+下面是命令行批量评测示例。
+
 ```bash
 # 直连 DeepSeek（key 只给抓包代理，Agent 进程拿到的是占位 key）
 eval/run.sh eval/results/direct --agents claude,codex,opencode,pi --scenarios config-port,bugfix,count-lines --label direct

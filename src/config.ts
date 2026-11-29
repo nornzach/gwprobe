@@ -50,7 +50,14 @@ function loadProbeDir(dir: string, toolsets: Record<string, SemanticTool[]>, see
           const { expand: _e, ...tpl } = raw;
           const vars = { ...(item.vars ?? {}), key: item.key };
           const merged = subst(tpl, vars);
-          return item.override ? deepMerge(merged, subst(item.override, vars)) : merged;
+          if (!item.override) return merged;
+          const { extra, raw: rawOverride, ...settings } = subst(item.override, vars);
+          const variant = deepMerge(merged, settings);
+          if (extra === null) delete variant.extra;
+          else if (extra !== undefined) variant.extra = deepMerge(merged.extra ?? {}, extra, true);
+          if (rawOverride === null) delete variant.raw;
+          else if (rawOverride !== undefined) variant.raw = deepMerge(merged.raw ?? {}, rawOverride, true);
+          return variant;
         })
       : [raw];
     for (let p of variants) {

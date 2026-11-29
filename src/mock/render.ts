@@ -17,6 +17,7 @@ export interface Resolved {
   /** Responses 的 response id（供 previous_response_id 续写） */
   response_id?: string;
   text?: string;
+  refusal?: string;
   thinking?: string;
   signature?: string;
   calls: ResolvedCall[];
@@ -26,9 +27,10 @@ export interface Resolved {
   cached_tokens: number;
   reasoning_tokens: number;
   /** 请求里带的、需要在响应里体现的可选特性 */
-  feat?: { logprobs?: number; prediction?: boolean; background?: boolean; thoughts?: boolean; safety?: boolean };
+  feat?: { logprobs?: number; prediction?: boolean; background?: boolean; thoughts?: boolean; safety?: boolean; candidates?: number; web_sources?: boolean; server_invocations?: boolean; service_tier?: string; url_context?: boolean; web_fetch?: boolean };
   /** 服务端执行了 web search */
   search?: { queries: string[]; sources: { title: string; url: string; text: string }[] };
+  search_error?: string;
 }
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -65,21 +67,19 @@ function chatJson(r: Resolved, model: string): Obj {
     object: "chat.completion",
     created: now(),
     model,
-    choices: [
-      {
-        index: 0,
-        message: {
-          role: "assistant",
-          content: r.text ?? null,
-          refusal: null,
-          ...(r.thinking ? { reasoning_content: r.thinking } : {}),
-          ...(r.calls.length ? { tool_calls: chatToolCalls(r) } : {}),
-          ...(r.search ? { annotations: r.search.sources.map((s, i) => ({ type: "url_citation", url_citation: { url: s.url, title: s.title, start_index: i, end_index: i + 1 } })) } : {}),
-        },
-        finish_reason: chatFinish(r),
-        logprobs: r.feat?.logprobs === undefined ? null : { content: [{ token: "OK", logprob: -0.01, bytes: [79, 75], top_logprobs: Array.from({ length: r.feat.logprobs }, (_, i) => ({ token: i ? `alt${i}` : "OK", logprob: -0.01 - i, bytes: null })) }], refusal: null },
+    choices: Array.from({ length: r.feat?.candidates ?? 1 }, (_, index) => ({
+      index,
+      message: {
+        role: "assistant",
+        content: r.text == null ? null : index ? `${r.text} (${index + 1})` : r.text,
+        refusal: r.refusal ?? null,
+        ...(r.thinking ? { reasoning_content: r.thinking } : {}),
+        ...(r.calls.length ? { tool_calls: chatToolCalls(r) } : {}),
+        ...(r.search ? { annotations: r.search.sources.map((s, i) => ({ type: "url_citation", url_citation: { url: s.url, title: s.title, start_index: i, end_index: i + 1 } })) } : {}),
       },
-    ],
+      finish_reason: chatFinish(r),
+      logprobs: r.feat?.logprobs === undefined ? null : { content: [{ token: "OK", logprob: -0.01, bytes: [79, 75], top_logprobs: Array.from({ length: r.feat.logprobs }, (_, i) => ({ token: i ? `alt${i}` : "OK", logprob: -0.01 - i, bytes: null })) }], refusal: null },
+    })),
     usage: chatUsage(r),
   };
 }
@@ -88,10 +88,12 @@ function chatSse(r: Resolved, model: string, includeUsage: boolean): string {
   const base = { id: `chatcmpl-${randHex(12)}`, object: "chat.completion.chunk", created: now(), model };
   const u = includeUsage ? { usage: null } : {};
   const chunks: Obj[] = [];
-  const delta = (d: Obj, finish: string | null = null) => chunks.push({ ...base, choices: [{ index: 0, delta: d, finish_reason: finish }], ...u });
+  let index = 0;
+  const delta = (d: Obj, finish: string | null = null) => chunks.push({ ...base, choices: [{ index, delta: d, finish_reason: finish }], ...u });
   delta({ role: "assistant", content: "", refusal: null });
   for (const part of r.thinking ? splitParts(r.thinking, 2) : []) delta({ reasoning_content: part });
   for (const part of r.text ? splitParts(r.text, r.text.length > 120 ? 6 : 2) : []) delta({ content: part });
+  if (r.refusal) for (const part of splitParts(r.refusal, 2)) delta({ refusal: part });
   const tcs = chatToolCalls(r);
   tcs.forEach((tc: Obj, i) => {
     const args: string = tc.type === "custom" ? tc.custom.input : tc.function.arguments;
@@ -101,6 +103,10 @@ function chatSse(r: Resolved, model: string, includeUsage: boolean): string {
   });
   if (r.search) delta({ annotations: r.search.sources.map((s, i) => ({ type: "url_citation", url_citation: { url: s.url, title: s.title, start_index: i, end_index: i + 1 } })) });
   delta({}, chatFinish(r));
+  for (index = 1; index < (r.feat?.candidates ?? 1); index++) {
+    delta({ role: "assistant", content: r.text ? `${r.text} (${index + 1})` : "" });
+    delta({}, chatFinish(r));
+  }
   if (includeUsage) chunks.push({ ...base, choices: [], usage: chatUsage(r) });
   return chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
 }
@@ -111,11 +117,15 @@ function anthropicSearchBlocks(r: Resolved): Obj[] {
   if (!r.search) return [];
   const id = `srvtoolu_${randHex(10)}`;
   return [
-    { type: "server_tool_use", id, name: "web_search", input: { query: r.search.queries[0] ?? "" } },
+    { type: "server_tool_use", id, name: r.feat?.web_fetch ? "web_fetch" : "web_search", input: r.feat?.web_fetch ? { url: r.search.sources[0]?.url } : { query: r.search.queries[0] ?? "" } },
     {
-      type: "web_search_tool_result",
+      type: r.feat?.web_fetch ? "web_fetch_tool_result" : "web_search_tool_result",
       tool_use_id: id,
-      content: r.search.sources.map((s) => ({ type: "web_search_result", url: s.url, title: s.title, encrypted_content: `enc_${randHex(8)}`, page_age: null })),
+      content: r.search_error
+        ? { type: r.feat?.web_fetch ? "web_fetch_tool_result_error" : "web_search_tool_result_error", error_code: r.search_error }
+        : r.feat?.web_fetch
+          ? { type: "web_fetch_result", url: r.search.sources[0]?.url, content: { type: "document", source: { type: "text", media_type: "text/plain", data: r.search.sources[0]?.text } } }
+          : r.search.sources.map((s) => ({ type: "web_search_result", url: s.url, title: s.title, encrypted_content: `enc_${randHex(8)}`, page_age: null })),
     },
   ];
 }
@@ -128,7 +138,7 @@ function anthropicContent(r: Resolved): Obj[] {
     content.push({
       type: "text",
       text: r.text,
-      ...(r.search ? { citations: r.search.sources.map((s) => ({ type: "web_search_result_location", url: s.url, title: s.title, cited_text: s.text.slice(0, 80), encrypted_index: `idx_${randHex(6)}` })) } : {}),
+      ...(r.search && !r.search_error && !r.feat?.web_fetch ? { citations: r.search.sources.map((s) => ({ type: "web_search_result_location", url: s.url, title: s.title, cited_text: s.text.slice(0, 80), encrypted_index: `idx_${randHex(6)}` })) } : {}),
     });
   }
   // 官方非流式 input 永远是对象；非法参数在这里退化为 {}（流式才会把原始片段吐出去）
@@ -136,7 +146,7 @@ function anthropicContent(r: Resolved): Obj[] {
   return content;
 }
 
-const anthropicStop = (r: Resolved) => (r.finish === "tool" ? "tool_use" : r.finish === "length" ? "max_tokens" : r.finish === "pause" ? "pause_turn" : "end_turn");
+const anthropicStop = (r: Resolved) => (r.refusal ? "refusal" : r.finish === "tool" ? "tool_use" : r.finish === "length" ? "max_tokens" : r.finish === "pause" ? "pause_turn" : "end_turn");
 const anthropicUsage = (r: Resolved) => ({
   input_tokens: Math.max(r.input_tokens - r.cached_tokens, 0),
   output_tokens: r.output_tokens,
@@ -199,20 +209,17 @@ function anthropicSse(r: Resolved, model: string): string {
 function responsesOutput(r: Resolved): Obj[] {
   const out: Obj[] = [];
   if (r.thinking) out.push({ type: "reasoning", id: `rs_${randHex(12)}`, summary: [{ type: "summary_text", text: r.thinking }], encrypted_content: r.signature });
-  if (r.search) out.push({ type: "web_search_call", id: `ws_${randHex(12)}`, status: "completed", action: { type: "search", query: r.search.queries[0] ?? "" } });
-  if (r.text) {
+  if (r.search) out.push({ type: "web_search_call", id: `ws_${randHex(12)}`, status: "completed", action: { type: "search", query: r.search.queries[0] ?? "", ...(r.feat?.web_sources ? { sources: r.search.sources.map((s) => ({ type: "url", url: s.url })) } : {}) } });
+  if (r.text || r.refusal) {
     out.push({
       type: "message",
       id: `msg_${randHex(12)}`,
       status: "completed",
       role: "assistant",
-      content: [
-        {
-          type: "output_text",
-          text: r.text,
-          annotations: (r.search?.sources ?? []).map((s, i) => ({ type: "url_citation", url: s.url, title: s.title, start_index: i, end_index: i + 1 })),
-        },
-      ],
+      content: r.refusal ? [{ type: "refusal", refusal: r.refusal }] : [{
+        type: "output_text", text: r.text,
+        annotations: (r.search?.sources ?? []).map((s, i) => ({ type: "url_citation", url: s.url, title: s.title, start_index: i, end_index: i + 1 })),
+      }],
     });
   }
   for (const c of r.calls) {
@@ -261,9 +268,13 @@ function responsesSse(r: Resolved, model: string): string {
     if (item.type === "message") {
       const part = item.content[0];
       e("response.output_item.added", { output_index, item: { ...item, status: "in_progress", content: [] } });
-      e("response.content_part.added", { item_id: item.id, output_index, content_index: 0, part: { ...part, text: "", annotations: [] } });
-      for (const delta of splitParts(part.text, part.text.length > 120 ? 6 : 2)) e("response.output_text.delta", { item_id: item.id, output_index, content_index: 0, delta });
-      e("response.output_text.done", { item_id: item.id, output_index, content_index: 0, text: part.text });
+      const field = part.type === "refusal" ? "refusal" : "text";
+      const prefix = part.type === "refusal" ? "response.refusal" : "response.output_text";
+      const at = { item_id: item.id, output_index, content_index: 0 };
+      e("response.content_part.added", { ...at, part: { type: part.type, [field]: "", ...(part.type === "output_text" && { annotations: [] }) } });
+      for (const delta of splitParts(part[field], part[field].length > 120 ? 6 : 2)) e(`${prefix}.delta`, { ...at, delta });
+      for (const [annotation_index, annotation] of (part.annotations ?? []).entries()) e("response.output_text.annotation.added", { ...at, annotation_index, annotation });
+      e(`${prefix}.done`, { ...at, [field]: part[field] });
       e("response.content_part.done", { item_id: item.id, output_index, content_index: 0, part });
     } else if (item.type === "function_call") {
       e("response.output_item.added", { output_index, item: { ...item, arguments: "", status: "in_progress" } });
@@ -287,11 +298,16 @@ function responsesSse(r: Resolved, model: string): string {
 function geminiParts(r: Resolved): Obj[] {
   const parts: Obj[] = [];
   // 思考摘要只在请求 includeThoughts 时才返回（与官方一致）
+  if (r.search && r.feat?.server_invocations) {
+    const id = `search_${randHex(8)}`;
+    parts.push({ toolCall: { toolType: "GOOGLE_SEARCH_WEB", id, args: { queries: r.search.queries } } });
+    parts.push({ toolResponse: { toolType: "GOOGLE_SEARCH_WEB", id, response: { sources: r.search.sources } } });
+  }
   if (r.thinking && r.feat?.thoughts) parts.push({ text: r.thinking, thought: true });
   if (r.text) parts.push({ text: r.text });
   r.calls.forEach((c, i) => {
     // 文档：签名只挂在每步的第一个 functionCall 上；没有工具调用时挂在最后一个文本 part 上
-    parts.push({ functionCall: { name: c.name, args: c.args_obj ?? (c.custom ? { input: c.args_str } : {}) }, ...(r.signature && i === 0 ? { thoughtSignature: r.signature } : {}) });
+    parts.push({ functionCall: { id: c.id, name: c.name, args: c.args_obj ?? (c.custom ? { input: c.args_str } : {}) }, ...(r.signature && i === 0 ? { thoughtSignature: r.signature } : {}) });
   });
   if (r.signature && !r.calls.length && parts.length) parts[parts.length - 1].thoughtSignature = r.signature;
   return parts;
@@ -303,23 +319,26 @@ const geminiUsage = (r: Resolved) => ({
   totalTokenCount: r.input_tokens + r.output_tokens,
   ...(r.thinking ? { thoughtsTokenCount: r.reasoning_tokens } : {}),
   ...(r.cached_tokens ? { cachedContentTokenCount: r.cached_tokens } : {}),
+  ...(r.feat?.service_tier && { serviceTier: r.feat.service_tier }),
 });
 
-const geminiFinish = (r: Resolved) => (r.finish === "length" ? "MAX_TOKENS" : "STOP");
+const geminiFinish = (r: Resolved) => (r.refusal ? "SAFETY" : r.finish === "length" ? "MAX_TOKENS" : "STOP");
 
 function geminiGrounding(r: Resolved): Obj | undefined {
-  if (!r.search) return undefined;
+  if (!r.search || r.feat?.url_context) return undefined;
+  const chars = Array.from(r.text ?? "");
+  const partIndex = (r.thinking && r.feat?.thoughts ? 1 : 0) + (r.feat?.server_invocations ? 2 : 0);
   return {
     webSearchQueries: r.search.queries,
     groundingChunks: r.search.sources.map((s) => ({ web: { uri: s.url, title: s.title } })),
-    groundingSupports: r.search.sources.map((_, i) => ({ segment: { startIndex: 0, endIndex: 1, text: r.text?.slice(0, 1) ?? "" }, groundingChunkIndices: [i] })),
+    groundingSupports: r.search.sources.slice(0, chars.length).map((_, i) => ({ segment: { partIndex, startIndex: Buffer.byteLength(chars.slice(0, i).join("")), endIndex: Buffer.byteLength(chars.slice(0, i + 1).join("")), text: chars[i] }, groundingChunkIndices: [i] })),
   };
 }
 
 function geminiJson(r: Resolved, model: string): Obj {
   const g = geminiGrounding(r);
   return {
-    candidates: [{ content: { role: "model", parts: geminiParts(r) }, finishReason: geminiFinish(r), index: 0, ...(g ? { groundingMetadata: g } : {}), ...(r.feat?.safety ? { safetyRatings: ["HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"].map((category) => ({ category, probability: "NEGLIGIBLE" })) } : {}) }],
+    candidates: Array.from({ length: r.feat?.candidates ?? 1 }, (_, index) => ({ content: { role: "model", parts: index && r.text ? [{ text: `${r.text} (${index + 1})` }] : geminiParts(r) }, finishReason: geminiFinish(r), index, ...(g ? { groundingMetadata: g } : {}), ...(r.feat?.url_context && { urlContextMetadata: { urlMetadata: [{ retrievedUrl: "https://example.com/", urlRetrievalStatus: "URL_RETRIEVAL_STATUS_SUCCESS" }] } }), ...(r.feat?.safety ? { safetyRatings: ["HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"].map((category) => ({ category, probability: "NEGLIGIBLE" })) } : {}) })),
     usageMetadata: geminiUsage(r),
     modelVersion: model,
     responseId: randHex(11),
@@ -347,6 +366,7 @@ function geminiSse(r: Resolved, model: string): string {
     });
   });
   if (!flat.length) frames.push({ candidates: [{ content: { role: "model", parts: [] }, finishReason: geminiFinish(r), index: 0 }], usageMetadata: geminiUsage(r), ...meta });
+  if ((r.feat?.candidates ?? 1) > 1) frames[0].candidates.push(...geminiJson(r, model).candidates.slice(1));
   return sse(frames, false);
 }
 

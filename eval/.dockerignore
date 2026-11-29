@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!Dockerfile.base
+!run_eval.mjs
+!scenarios.mjs
+!tap.ts
+!Dockerfile.vm
+!vm_init.sh
+!vm_init.py

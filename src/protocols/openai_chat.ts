@@ -2,9 +2,9 @@
 // 基线要点：arguments 是 JSON 字符串；流式 tool_calls 只有 index 必有，id/name 只出现在首片；
 // include_usage 时 [DONE] 前有一个 choices:[] 的 usage chunk。
 import { resultText, type Resolver } from "../sim.ts";
-import type { Finish, Obj, ResponseIR, SemanticRequest, SemanticTool, SseEvent } from "../types.ts";
+import type { CandidateIR, Finish, Obj, ResponseIR, SemanticRequest, SemanticTool, SseEvent } from "../types.ts";
 import { clone, compressTokens, flipLastChar, isObj, truncate, tryJson } from "../util.ts";
-import { type Adapter, charLen, errorIR, lastUserText, makeToolCall, normalizeChoice, textOf, usageMetrics } from "./common.ts";
+import { allowedNames, type Adapter, charLen, errorIR, lastUserText, makeToolCall, normalizeChoice, textOf, usageMetrics } from "./common.ts";
 
 const FINISH: Record<string, Finish> = {
   stop: "stop",
@@ -28,6 +28,25 @@ function renderTools(tools: SemanticTool[]): any[] {
   }));
 }
 
+function parseChoice(ch: Obj, fallbackIndex: number): CandidateIR {
+  const msg = ch.message ?? {};
+  const reasoning_field = REASONING_FIELDS.find((f) => msg[f] != null);
+  const reasoning_chars = reasoning_field ? charLen(msg[reasoning_field]) : 0;
+  const tool_calls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : []).map((tc: Obj) =>
+    tc.type === "custom" || (tc.custom && !tc.function)
+      ? makeToolCall(tc.id, tc.custom?.name, tc.custom?.input, { custom: true })
+      : makeToolCall(tc.id, tc.function?.name, tc.function?.arguments, { signature: tc.extra_content?.google?.thought_signature }),
+  );
+  const citations = Array.isArray(msg.annotations) ? msg.annotations.filter((a: Obj) => a?.type === "url_citation").length : 0;
+  return {
+    index: ch.index ?? fallbackIndex, text: textOf(msg.content) ?? "", tool_calls,
+    reasoning_present: reasoning_chars > 0, reasoning_field, reasoning_chars,
+    server_tools: citations ? ["web_search"] : [], citations,
+    finish: msg.refusal ? "refusal" : ch.finish_reason ? FINISH[ch.finish_reason] ?? "other" : undefined,
+    finish_raw: ch.finish_reason ?? undefined,
+  };
+}
+
 export const openaiChat: Adapter = {
   protocol: "openai_chat",
   pathFor: () => "/v1/chat/completions",
@@ -42,7 +61,7 @@ export const openaiChat: Adapter = {
     for (const m of req.messages) messages.push({ role: m.role, content: m.content });
     const body: Obj = { model, messages };
     // 官方当前字段；部分网关只认 max_tokens，这本身就是一个可观测差异
-    if (req.max_tokens) body[req.max_tokens_field ?? "max_completion_tokens"] = req.max_tokens;
+    if (req.max_tokens !== undefined) body[req.max_tokens_field ?? "max_completion_tokens"] = req.max_tokens;
     const tools = [...(req.tools?.length ? renderTools(req.tools) : []), ...(req.raw_tools?.openai_chat ?? [])];
     if (tools.length) body.tools = tools;
     if (req.tool_choice) {
@@ -73,31 +92,10 @@ export const openaiChat: Adapter = {
   parse(status, body): ResponseIR {
     if (status < 200 || status >= 300 || !isObj(body)) return errorIR("openai_chat", status, body);
     if (isObj(body.error)) return errorIR("openai_chat", status, body);
-    const ch = body.choices?.[0] ?? {};
-    const msg = ch.message ?? {};
-    // 字段存在即记录（是指纹）；有内容才算 reasoning_present
-    const reasoning_field = REASONING_FIELDS.find((f) => msg[f] !== undefined && msg[f] !== null);
-    const reasoningVal = reasoning_field ? msg[reasoning_field] : undefined;
-    const reasoning_chars = charLen(reasoningVal);
-    const tool_calls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : []).map((tc: Obj) =>
-      tc.type === "custom" || (tc.custom && !tc.function)
-        ? makeToolCall(tc.id, tc.custom?.name, tc.custom?.input, { custom: true })
-        : makeToolCall(tc.id, tc.function?.name, tc.function?.arguments, { signature: tc.extra_content?.google?.thought_signature }),
-    );
-    const annotations: Obj[] = Array.isArray(msg.annotations) ? msg.annotations : [];
+    const candidates: CandidateIR[] = Array.isArray(body.choices) ? body.choices.map(parseChoice) : [];
+    const primary = candidates.find((c) => c.index === 0) ?? candidates[0] ?? parseChoice({}, 0);
     return {
-      protocol: "openai_chat",
-      status,
-      ok: true,
-      text: textOf(msg.content) ?? "",
-      reasoning_present: reasoning_chars > 0,
-      reasoning_field,
-      reasoning_chars,
-      tool_calls,
-      server_tools: annotations.some((a) => a.type === "url_citation") ? ["web_search"] : [],
-      citations: annotations.filter((a) => a.type === "url_citation").length,
-      finish: ch.finish_reason ? (FINISH[ch.finish_reason] ?? "other") : undefined,
-      finish_raw: ch.finish_reason ?? undefined,
+      protocol: "openai_chat", status, ok: true, ...primary, candidates,
       usage: body.usage ?? undefined,
       metrics: usageMetrics("openai_chat", body.usage),
       body,
@@ -108,19 +106,13 @@ export const openaiChat: Adapter = {
     const v: string[] = [];
     const w: string[] = [];
     const toks: string[] = [];
-    const calls = new Map<number, { id?: string; name?: string; args: string; sig?: string; deltas: number }>();
-    let text = "";
+    type Call = { id?: string; name?: string; args: string; custom: boolean; sig?: string };
+    const choicesByIndex = new Map<number, { message: Obj; calls: Map<number, Call>; finish?: string; logprobs?: Obj }>();
     let done = false;
     let usage: Obj | undefined;
     let usageChunks = 0;
-    let finishRaw: string | undefined;
-    let finishCount = 0;
-    let reasoningField: string | undefined;
-    let sawReasoningKey: string | undefined;
-    let reasoningText = "";
-    const reasoningDetails: Obj[] = [];
-    const annotations: Obj[] = [];
     let head: Obj = {};
+    let streamError: Obj | undefined;
     let idWarned = false;
 
     for (const ev of events) {
@@ -134,7 +126,7 @@ export const openaiChat: Adapter = {
         v.push(`unexpected SSE event line "${ev.event}" in Chat Completions stream`);
       }
       const p = tryJson(ev.data);
-      if (!p.ok) {
+      if (!p.ok || !isObj(p.value)) {
         v.push(`non-JSON data line: ${truncate(ev.data, 60)}`);
         continue;
       }
@@ -146,7 +138,8 @@ export const openaiChat: Adapter = {
       if (isObj(c.error)) {
         toks.push("E");
         v.push(`error object inside stream: ${truncate(JSON.stringify(c.error), 120)}`);
-        continue;
+        streamError = c.error;
+        break;
       }
       if (!head.id) head = { id: c.id, created: c.created, model: c.model, system_fingerprint: c.system_fingerprint };
       else if (typeof c.id === "string" && c.id !== head.id && !idWarned) {
@@ -162,17 +155,41 @@ export const openaiChat: Adapter = {
         if (choices.length) w.push("usage arrived on a chunk with non-empty choices");
       }
       for (const chc of choices) {
+        const index = chc.index ?? (choices.length === 1 ? 0 : undefined);
+        if (!Number.isSafeInteger(index) || index < 0) { v.push("invalid choice.index"); continue; }
+        let state = choicesByIndex.get(index);
+        if (!state) {
+          state = { message: { role: "assistant", content: null }, calls: new Map() };
+          choicesByIndex.set(index, state);
+        }
+        const { message, calls } = state;
+        if (state.finish) v.push(`choice[${index}] delta after finish_reason`);
+        if (isObj(chc.logprobs)) {
+          const logprobs = state.logprobs ??= {};
+          for (const [key, value] of Object.entries(chc.logprobs)) {
+            if (Array.isArray(value)) (logprobs[key] ??= []).push(...value);
+            else if (!(key in logprobs)) logprobs[key] = value;
+          }
+        }
         const d = chc.delta ?? {};
         if (d.role) toks.push("R");
-        if (Array.isArray(d.annotations)) annotations.push(...d.annotations);
+        if (Array.isArray(d.annotations)) (message.annotations ??= []).push(...d.annotations);
+        if (typeof d.refusal === "string") message.refusal = (message.refusal ?? "") + d.refusal;
+        if (isObj(d.audio)) {
+          const audio = message.audio ??= {};
+          for (const [key, value] of Object.entries(d.audio)) {
+            if ((key === "data" || key === "transcript") && typeof value === "string") audio[key] = (audio[key] ?? "") + value;
+            else audio[key] = value;
+          }
+        }
         if (typeof d.content === "string" && d.content.length) {
-          text += d.content;
+          message.content = (message.content ?? "") + d.content;
           toks.push("T");
         }
         for (const f of REASONING_FIELDS) {
-          if (d[f] !== undefined && d[f] !== null) sawReasoningKey ??= f;
+          if (typeof d[f] === "string") message[f] = (message[f] ?? "") + d[f];
           if (f === "reasoning_details" && Array.isArray(d[f]) && d[f].length) {
-            reasoningField = f;
+            const reasoningDetails: Obj[] = message.reasoning_details ??= [];
             for (const item of d[f]) {
               if (!isObj(item)) continue;
               const prev = reasoningDetails.at(-1);
@@ -192,15 +209,11 @@ export const openaiChat: Adapter = {
               } else {
                 reasoningDetails.push(clone(item));
               }
-              if (typeof item.text === "string") reasoningText += item.text;
-              else if (typeof item.summary === "string") reasoningText += item.summary;
             }
-            if (text.length) w.push("reasoning delta arrived after answer text");
+            if (message.content) w.push("reasoning delta arrived after answer text");
             toks.push("Th");
           } else if (typeof d[f] === "string" && d[f].length) {
-            reasoningField = f;
-            reasoningText += d[f];
-            if (text.length) w.push("reasoning delta arrived after answer text");
+            if (message.content) w.push("reasoning delta arrived after answer text");
             toks.push("Th");
           }
         }
@@ -211,23 +224,21 @@ export const openaiChat: Adapter = {
           }
           let cur = calls.get(tc.index);
           if (!cur) {
-            cur = { args: "", deltas: 0 };
+            cur = { args: "", custom: tc.type === "custom" || !!tc.custom };
             calls.set(tc.index, cur);
             toks.push(`S${tc.index}`);
             if (!tc.id) v.push(`tool_call[${tc.index}] first delta has no id`);
-            if (!tc.function?.name) v.push(`tool_call[${tc.index}] first delta has no function.name`);
+            if (!(tc.function?.name ?? tc.custom?.name)) v.push(`tool_call[${tc.index}] first delta has no name`);
           } else {
             if (tc.id && cur.id && tc.id !== cur.id) v.push(`tool_call[${tc.index}] id changed mid-stream`);
             else if (tc.id) w.push(`tool_call[${tc.index}] id repeated on a later delta`);
-            if (tc.function?.name && cur.name && tc.function.name !== cur.name) {
-              v.push(`tool_call[${tc.index}] function.name changed mid-stream`);
-            }
+            const name = tc.function?.name ?? tc.custom?.name;
+            if (name && cur.name && name !== cur.name) v.push(`tool_call[${tc.index}] name changed mid-stream`);
           }
-          cur.deltas++;
           cur.id ??= tc.id;
-          if (tc.function?.name) cur.name ??= tc.function.name;
+          cur.name ??= tc.function?.name ?? tc.custom?.name;
           cur.sig ??= tc.extra_content?.google?.thought_signature;
-          const a = tc.function?.arguments;
+          const a = cur.custom ? tc.custom?.input : tc.function?.arguments;
           if (typeof a === "string") {
             if (a.length) toks.push(`A${tc.index}`);
             cur.args += a;
@@ -236,8 +247,7 @@ export const openaiChat: Adapter = {
           }
         }
         if (chc.finish_reason) {
-          finishCount++;
-          finishRaw = chc.finish_reason;
+          state.finish = chc.finish_reason;
           toks.push("F");
           if (chc.finish_reason === "error") v.push("mid-stream error signalled via finish_reason=error");
         }
@@ -245,32 +255,19 @@ export const openaiChat: Adapter = {
     }
 
     if (!done) v.push("missing [DONE] sentinel");
-    if (finishCount === 0) v.push("no finish_reason in stream");
-    if (finishCount > 1) v.push(`finish_reason emitted ${finishCount} times`);
+    if (!choicesByIndex.size) v.push("no finish_reason in stream");
     if (usageChunks > 1) v.push(`${usageChunks} usage chunks (expected at most 1)`);
-    const idx = [...calls.keys()].sort((a, b) => a - b);
-    if (idx.some((n, i) => n !== i)) v.push(`tool_call indices not contiguous from 0: ${idx.join(",")}`);
-    for (const [i, c] of calls) {
-      if (c.args !== "" && !tryJson(c.args).ok && finishRaw !== "length") v.push(`tool_call[${i}] concatenated arguments are not valid JSON`);
-    }
-
-    const message: Obj = { role: "assistant", content: text || null };
-    if (annotations.length) message.annotations = annotations;
-    if (reasoningDetails.length) message.reasoning_details = reasoningDetails;
-    else if (reasoningField) message[reasoningField] = reasoningText;
-    else if (sawReasoningKey) message[sawReasoningKey] = "";
-    if (calls.size) {
-      message.tool_calls = idx.map((i) => {
-        const c = calls.get(i)!;
-        return {
-          id: c.id,
-          type: "function",
-          function: { name: c.name, arguments: c.args },
-          ...(c.sig ? { extra_content: { google: { thought_signature: c.sig } } } : {}),
-        };
+    const choices = [...choicesByIndex].sort(([a], [b]) => a - b).map(([index, { message, calls, finish, logprobs }]) => {
+      if (!finish) v.push(`no finish_reason for choice[${index}]`);
+      if (calls.size) message.tool_calls = [...calls].sort(([a], [b]) => a - b).map(([i, c], position) => {
+        if (i !== position) v.push(`tool_call indices not contiguous from 0 in choice[${index}]`);
+        if (c.custom) return { id: c.id, type: "custom", custom: { name: c.name, input: c.args } };
+        if (c.args !== "" && !tryJson(c.args).ok && finish !== "length") v.push(`tool_call[${i}] concatenated arguments are not valid JSON`);
+        return { id: c.id, type: "function", function: { name: c.name, arguments: c.args }, ...(c.sig ? { extra_content: { google: { thought_signature: c.sig } } } : {}) };
       });
-    }
-    const body = { ...head, object: "chat.completion", choices: [{ index: 0, message, finish_reason: finishRaw ?? null }], usage };
+      return { index, message, finish_reason: finish ?? null, ...(logprobs && { logprobs }) };
+    });
+    const body = { ...head, object: "chat.completion", choices, usage, ...(streamError && { error: streamError }) };
     const ir = openaiChat.parse(status, body);
     ir.stream = { grammar: compressTokens(toks), violations: v, warnings: w, events: events.length, done_sentinel: done, usage_chunks: usageChunks };
     return ir;
@@ -278,7 +275,8 @@ export const openaiChat: Adapter = {
 
   nextTurn(prev, ir, resolve: Resolver, opts = {}) {
     const body = clone(prev);
-    const msg: Obj = clone(ir.body?.choices?.[0]?.message ?? {});
+    const choices: Obj[] = ir.body?.choices ?? [];
+    const msg: Obj = clone((choices.find((c) => c.index === 0) ?? choices[0])?.message ?? {});
     const m: Obj = { role: "assistant", content: msg.content ?? null };
     const rf = ir.reasoning_field ?? "reasoning_content";
     const rtext = typeof msg[rf] === "string" ? msg[rf] : "";
@@ -334,7 +332,8 @@ export const openaiChat: Adapter = {
 
   appendUser(prev, ir, text) {
     const body = clone(prev);
-    const msg: Obj = ir.body?.choices?.[0]?.message ?? {};
+    const choices: Obj[] = ir.body?.choices ?? [];
+    const msg: Obj = (choices.find((c) => c.index === 0) ?? choices[0])?.message ?? {};
     const m: Obj = { role: "assistant", content: msg.content ?? "" };
     if (msg.reasoning_content) m.reasoning_content = msg.reasoning_content;
     body.messages = [...(body.messages ?? []), m, { role: "user", content: text }];
@@ -372,6 +371,7 @@ export const openaiChat: Adapter = {
       tools: toolsArr.filter((t) => t.type === "function" || t.function).map((t) => ({ name: t.function?.name ?? t.name, strict: t.function?.strict, schema: t.function?.parameters })),
       raw_tool_types: [...toolsArr.filter((t) => t.type && t.type !== "function").map((t) => t.type), ...(body.web_search_options !== undefined ? ["web_search_options"] : [])],
       tool_choice: normalizeChoice(body.tool_choice),
+      tool_allowed_names: allowedNames(body.tool_choice),
       parallel_single: body.parallel_tool_calls === false,
       rf_schema: body.response_format?.json_schema?.schema,
       rf_strict: body.response_format?.json_schema?.strict,

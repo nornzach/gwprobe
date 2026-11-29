@@ -80,7 +80,7 @@ export const anthropicMessages: Adapter = {
   },
 
   parse(status, body): ResponseIR {
-    if (status < 200 || status >= 300 || !isObj(body)) return errorIR("anthropic_messages", status, body);
+    if (status < 200 || status >= 300 || !isObj(body) || isObj(body.error)) return errorIR("anthropic_messages", status, body);
     let text = "";
     let reasoning = false;
     let reasoningChars = 0;
@@ -128,6 +128,7 @@ export const anthropicMessages: Adapter = {
     let sawDelta = false;
     let sawStop = false;
     let done = false;
+    let streamError: Obj | undefined;
     let noEventLine = 0;
     const badJson: number[] = [];
 
@@ -139,7 +140,7 @@ export const anthropicMessages: Adapter = {
         continue;
       }
       const p = tryJson(ev.data);
-      if (!p.ok) {
+      if (!p.ok || !isObj(p.value) || typeof p.value.type !== "string") {
         v.push(`non-JSON data line: ${truncate(ev.data, 60)}`);
         continue;
       }
@@ -209,8 +210,8 @@ export const anthropicMessages: Adapter = {
         case "message_delta":
           sawDelta = true;
           if (msg) {
-            if (d.delta?.stop_reason !== undefined) msg.stop_reason = d.delta.stop_reason;
-            if (d.delta?.stop_sequence !== undefined) msg.stop_sequence = d.delta.stop_sequence;
+            if (isObj(d.delta)) Object.assign(msg, d.delta);
+            if (d.context_management !== undefined) msg.context_management = d.context_management;
             if (isObj(d.usage)) msg.usage = { ...(msg.usage ?? {}), ...d.usage };
           }
           toks.push("md");
@@ -224,6 +225,7 @@ export const anthropicMessages: Adapter = {
           break;
         case "error":
           toks.push("err");
+          streamError = d;
           v.push(`error event in stream: ${d.error?.type}`);
           break;
         default:
@@ -241,7 +243,7 @@ export const anthropicMessages: Adapter = {
     if (events.length && noEventLine === events.length) v.push("SSE frames have no `event:` lines");
 
     const body = { ...(msg ?? {}), content: blocks.filter(Boolean) };
-    const ir = anthropicMessages.parse(status, body);
+    const ir = anthropicMessages.parse(status, streamError ?? body);
     ir.stream = { grammar: compressTokens(toks), violations: v, warnings: w, events: events.length, done_sentinel: done, usage_chunks: 0 };
     return ir;
   },
@@ -264,7 +266,8 @@ export const anthropicMessages: Adapter = {
         return { type: "tool_result", tool_use_id: b.id, content: resultText(r), ...(r.is_error ? { is_error: true } : {}) };
       });
     if (opts.reverse) blocks.reverse();
-    body.messages = [...(body.messages ?? []), { role: "assistant", content }, { role: "user", content: blocks }];
+    body.messages = [...(body.messages ?? []), { role: "assistant", content }];
+    if (blocks.length) body.messages.push({ role: "user", content: blocks });
     return { body, applied };
   },
 

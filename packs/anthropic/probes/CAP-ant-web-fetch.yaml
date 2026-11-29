@@ -14,4 +14,7 @@ request:
     anthropic_messages: [{ type: web_fetch_20250910, name: web_fetch, max_uses: 2 }]
 headers:
   anthropic_messages: { anthropic-beta: web-fetch-2025-09-10 }
-expect: { ok: true, server_tool: true }
+expect:
+  ok: true
+  server_tool: true
+  body_matches: { content.*.type: '^web_fetch_tool_result$', content.*.content.type: '^web_fetch_result$' }

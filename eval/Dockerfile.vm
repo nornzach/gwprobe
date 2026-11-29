@@ -1,0 +1,49 @@
+# Apple Silicon evaluation guest. Docker is a build-time tool for this DMG.
+FROM linuxkit/kernel:6.12.59-5e763422dd80488d8c98f69940063d33260be400@sha256:9b6408a5ca773c4d15b7c872625dedfce7a085480f93ac4b0c3e1f4619c2449f AS kernel
+FROM node:24-bookworm-slim AS guest
+ARG CLAUDE_CODE_VERSION=2.1.332
+ARG CODEX_VERSION=0.172.0
+ARG OPENCODE_VERSION=1.19.6
+ARG PI_VERSION=1.6.1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends kmod util-linux iproute2 python3 git ripgrep ca-certificates busybox squashfs-tools \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+RUN npm install -g \
+      @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
+      @openai/codex@${CODEX_VERSION} \
+      opencode-ai@${OPENCODE_VERSION} \
+      @earendil-works/pi-coding-agent@${PI_VERSION} \
+ && npm cache clean --force
+WORKDIR /eval
+COPY tap.ts scenarios.mjs run_eval.mjs vm_init.py /eval/
+COPY vm_init.sh /gwprobe-init
+COPY --from=kernel /kernel.tar /tmp/linuxkit.tar
+RUN chmod 0755 /gwprobe-init \
+ && mkdir -p /out /run /tmp/linuxkit /usr/lib/modules \
+ && tar -xf /tmp/linuxkit.tar -C /tmp/linuxkit \
+ && cp -a /tmp/linuxkit/lib/modules/. /usr/lib/modules/ \
+ && rm -rf /tmp/linuxkit /tmp/linuxkit.tar
+
+FROM guest AS packed
+COPY --from=kernel /kernel /tmp/kernel.efi
+COPY --from=kernel /kernel-source-info /bundle/kernel-source-info
+# VZLinuxBootLoader takes the ARM64 Image. LinuxKit's EFI zboot header identifies its gzip payload.
+RUN python3 - <<'PY'
+import gzip
+import struct
+from pathlib import Path
+
+boot = Path('/tmp/kernel.efi').read_bytes()
+if boot[4:8] != b'zimg' or boot[24:28] != b'gzip':
+    raise ValueError('Expected a Linux EFI zboot header with a gzip payload')
+offset, length = struct.unpack_from('<II', boot, 8)
+image = gzip.decompress(boot[offset:offset + length])
+if image[56:60] != b'ARM\x64':
+    raise ValueError('Expected an ARM64 Linux Image')
+Path('/bundle/kernel').write_bytes(image)
+PY
+RUN --mount=type=bind,from=guest,source=/,target=/rootfs \
+    mksquashfs /rootfs /bundle/root.squashfs -comp zstd -Xcompression-level 8 -processors 2 -noappend \
+      -p 'dev d 755 0 0' -p 'proc d 555 0 0' -p 'sys d 555 0 0'
+FROM scratch AS bundle
+COPY --from=packed /bundle/ /

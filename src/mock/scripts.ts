@@ -2,7 +2,11 @@
 // 剧本只描述意图；tool_choice / parallel 等约束由 server.ts 按收到的请求统一施加，
 // 所以网关把请求改坏了，结果也会跟着变——这正是要观察的。
 import type { RequestSummary } from "../protocols/index.ts";
+import { validate } from "../jsonschema.ts";
 import { sampleFromSchema } from "../schema_rules.ts";
+import { toolReplies } from "../tool_replies.ts";
+import type { Obj, Protocol } from "../types.ts";
+import { isObj, stableStringify } from "../util.ts";
 
 export interface ScriptCall {
   /** 指向收到的 tools[] 下标；网关改名后依然能调到 */
@@ -23,6 +27,8 @@ export interface ScriptTurn {
   finish?: "stop" | "length" | "pause";
   /** 模拟服务端 web search */
   search?: { queries: string[]; sources: { title: string; url: string; text: string }[] };
+  search_error?: string;
+  refusal?: string;
   error?: { status: number; message: string; headers?: Record<string, string>; html?: boolean };
   /** 流到一半出错 */
   stream_error?: boolean;
@@ -30,6 +36,9 @@ export interface ScriptTurn {
 
 export interface ScriptCtx {
   summary: RequestSummary;
+  protocol: Protocol;
+  body: Obj;
+  previousContent?: Obj[];
   turn: number;
 }
 
@@ -64,6 +73,15 @@ export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
 
   json_ok: () => ({ text: '{"ok":true}' }),
 
+  structured_tool_answer: ({ protocol, body }) => {
+    const output = toolReplies(protocol, body).at(-1)?.output;
+    return output === undefined ? { calls: [weather("Paris")] } : { text: JSON.stringify({ answer: isObj(output) ? output.code ?? "missing code" : "missing code" }) };
+  },
+
+  enum_ok: ({ summary }) => ({ text: String(summary.rf_schema?.enum?.[0] ?? "unknown") }),
+  schema_refusal: () => ({ refusal: "I can’t answer this request." }),
+  schema_truncated: () => ({ text: '{"answer":', finish: "length" }),
+
   single_tool_call: ({ summary }) =>
     summary.has_tool_results ? { text: "It is 21°C and sunny in Paris." } : { calls: [weather("Paris")] },
 
@@ -90,7 +108,11 @@ export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
 
   /** 按收到的 schema 生成合法 JSON；若网关把结构化输出改成了强制工具调用，就调那个工具 */
   json_output: ({ summary }) => {
-    if (summary.rf_schema) return { text: JSON.stringify(sampleFromSchema(summary.rf_schema)) };
+    if (summary.rf_schema) {
+      const value = sampleFromSchema(summary.rf_schema);
+      if (validate(value, summary.rf_schema).length) return { error: { status: 422, message: "Mock cannot generate a matching example for this schema" } };
+      return { text: JSON.stringify(value) };
+    }
     const forced = summary.tool_choice?.startsWith("name:") ? summary.tool_choice.slice(5) : undefined;
     if (forced) {
       const t = summary.tools.find((x) => x.name === forced);
@@ -139,9 +161,11 @@ export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
     return { text: "Ready." };
   },
 
-  /** 并行结果乱序回传后，模型应仍能正确归因 */
-  parallel_then_summary: ({ summary }) =>
-    summary.tool_result_count === 0 ? { calls: [weather("Paris"), weather("Tokyo")] } : { text: "Paris is sunny, Tokyo is rainy." },
+  // The mock reads each result by call ID so swapping only payloads changes the answer.
+  parallel_then_summary: ({ summary, protocol, body }) => {
+    if (summary.tool_result_count === 0) return { calls: [weather("Paris"), weather("Tokyo")] };
+    return { text: toolReplies(protocol, body).map(({ args, output }) => `${args?.city}: ${isObj(output) ? output.temperature_c : "missing"}`).join("; ") };
+  },
 
   /** 通用的"读一个文件再回答"：按各 Agent 的工具名（Read / read / read_file / exec_command / shell / Bash / bash）挑工具，参数按 schema 的属性名生成 */
   read_then_answer: ({ summary }) => {
@@ -190,10 +214,40 @@ export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
     return { search: { queries: ["latest gateway compatibility news"], sources: SOURCES }, text: "A 2026 report found that 38% of gateways drop thought signatures." };
   },
 
-  pause_turn: ({ summary }) => {
+  pause_turn: ({ summary, body, previousContent, turn }) => {
+    if (turn > 1) {
+      const previous = body.messages?.at(-1);
+      if (previous?.role !== "assistant" || stableStringify(previous.content) !== stableStringify(previousContent)) return { error: { status: 400, message: "pause continuation must replay the previous assistant content" } };
+      return { text: "Search continuation completed." };
+    }
     const hasSearch = summary.raw_tool_types.some((t) => /^web_search/.test(t));
     return hasSearch ? { search: { queries: ["long running query"], sources: SOURCES }, finish: "pause" } : { text: "no search tool" };
   },
+
+  mixed_tool_answer: ({ protocol, body, previousContent, summary }) => {
+    if (!summary.has_tool_results) return { calls: [weather("Paris")], search: { queries: ["Paris sources"], sources: SOURCES }, text: "Found the report and the guide." };
+    const history = protocol === "gemini_generate" ? body.contents : body.messages;
+    const model = history?.at(-2);
+    const content = protocol === "gemini_generate" ? model?.parts : model?.content;
+    if (stableStringify(content) !== stableStringify(previousContent)) return { error: { status: 400, message: "mixed tool turn lost original assistant content" } };
+    const output = toolReplies(protocol, body).at(-1)?.output;
+    return { text: isObj(output) ? `Readings: ${output.code}` : "Tool result missing." };
+  },
+
+  search_max_uses: () => ({ search_error: "max_uses_exceeded", text: "Search limit reached." }),
+
+  web_fetch_blocked: ({ body }) => {
+    const policy = body.tools?.find((t: Obj) => t.name === "web_fetch")?.url_sources;
+    const sources = [SOURCES[0]];
+    if (policy?.user_input?.type === "none" && policy?.server_tool_results?.type === "none" && policy?.client_tool_results?.type === "none") {
+      return { search: { queries: [], sources }, search_error: "url_not_in_prior_context", text: "The URL source is not allowed." };
+    }
+    return { search: { queries: [], sources }, text: "The document was fetched." };
+  },
+
+  grammar_call: ({ summary }) => summary.has_tool_results ? { text: "Code validated." } : { calls: [{ name: "validate_code", custom: "CODE:431" }] },
+
+  choose_other_tool: () => ({ calls: [{ tool: 1, args: { city: "Paris" } }] }),
 
   custom_tool_call: ({ summary }) =>
     summary.tool_result_count > 0 ? { text: "Patch applied." } : { calls: [{ name: "apply_patch", custom: "*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch" }] },

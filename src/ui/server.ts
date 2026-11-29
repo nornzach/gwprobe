@@ -1,19 +1,27 @@
 // Web 控制台后端：只监听本机。提供目标/探针配置、任务执行（SSE 进度）、历史报告与基线快照。
 // key 只写入本地 .env，从不回传给浏览器。所有写操作要求自定义头 x-gwprobe，用来挡跨站请求。
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Pack } from "../packs.ts";
-import { buildAgentReadiness, buildAuditLedger, buildCredibility, buildEvidenceBreakdown, buildLimitsComparison, buildTargetStats } from "../insights.ts";
+import { caseWalkthrough } from "../case_walkthrough.ts";
+import { effectiveFindings, reviewProbe } from "../probe_assessment.ts";
+import { isGroupTestableSchemaProbe } from "../group_test.ts";
+import { buildAgentReadiness, buildAuditLedger, buildCredibility, buildEvidenceBreakdown, buildLimitsComparison, buildTargetStats, confirmedFindings } from "../insights.ts";
 import { PRESET_LIST } from "../presets.ts";
 import { loadProfiles } from "../profiles.ts";
 import { loadProbes, loadTargets, readTargetsRaw, setEnvVar, writeTargetsRaw } from "../config.ts";
-import { renderHtml, type ReportData, summarizeRun, worstSeverity, writeReport } from "../report.ts";
-import { runSelfcheck, runSuite, type SuiteEvent } from "../suite.ts";
-import { type Finding, PROTOCOLS, type Protocol, type Target } from "../types.ts";
+import { renderHtml, renderMarkdown, type ReportData, summarizeRun, worstSeverity, writeReport } from "../report.ts";
+import { buildCustomerReport } from "../customer_report.ts";
+import { customerCss, customerHtml, customerMarkdown, customerPage } from "../customer_render.ts";
+import { probeSkipReason } from "../runner.ts";
+import { planFor, runSelfcheck, runSuite, selfcheckTargets, type SuiteEvent, type SuiteOptions } from "../suite.ts";
+import { type Finding, PROTOCOLS, type Probe, type Protocol, type Target } from "../types.ts";
 import { isObj } from "../util.ts";
+import { EVAL_AGENTS, EVAL_SCENARIOS, runAgentEval, type AgentEvalResult } from "./agent_eval.ts";
 
 export interface UiOptions {
   port: number;
@@ -27,11 +35,13 @@ export interface UiOptions {
   outDir?: string;
   baselinesDir?: string;
   envFile?: string;
+  evalDir?: string;
+  evalVmDir?: string;
 }
 
 interface Job {
   id: string;
-  kind: "run" | "selfcheck";
+  kind: "run" | "selfcheck" | "agent_eval";
   status: "running" | "done" | "error" | "cancelled";
   events: object[];
   listeners: Set<http.ServerResponse>;
@@ -40,21 +50,30 @@ interface Job {
   error?: string;
 }
 
+type PreparedJob = { kind: "run" | "selfcheck"; suite: SuiteOptions } | {
+  kind: "agent_eval";
+  agent: keyof typeof EVAL_AGENTS;
+  protocol: Protocol;
+  scenario: keyof typeof EVAL_SCENARIOS;
+  target: Target;
+};
+
 const STATIC_DIR = fileURLToPath(new URL(".", import.meta.url));
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" };
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
 
-function countFindings(fs: Finding[]) {
+function countFindings(fs: Iterable<Finding>) {
   const c: Record<string, number> = { S1: 0, S2: 0, S3: 0, S4: 0, inconclusive: 0 };
   for (const f of fs) c[f.label === "INCONCLUSIVE" ? "inconclusive" : f.severity]++;
   return c;
 }
 
 /** SSE 里只发紧凑摘要，完整数据在任务结束后按报告名拉取 */
-function compactEvent(e: SuiteEvent): object {
+function compactEvent(e: SuiteEvent, probes: ReadonlyMap<string, Probe>): object {
   if (e.type !== "run") return e;
   const r = e.run;
+  const findings = effectiveFindings(probes.get(r.probe_id), r, e.findings);
   return {
     type: "run",
     phase: e.phase,
@@ -65,9 +84,70 @@ function compactEvent(e: SuiteEvent): object {
     protocol: r.protocol,
     skipped: r.skipped,
     summary: r.skipped ? undefined : summarizeRun(r),
-    worst: worstSeverity(e.findings),
-    counts: countFindings(e.findings),
-    findings: e.findings.map((f) => ({ severity: f.severity, label: f.label, message: f.message })),
+    worst: worstSeverity(findings),
+    counts: countFindings(findings),
+    findings: findings.map((f) => ({ severity: f.severity, label: f.label, message: f.message })),
+  };
+}
+
+function scopeTarget(target: Target) {
+  const url = target.base_url ? new URL(target.base_url) : undefined;
+  return { name: target.name, url: url ? url.origin + url.pathname : undefined, models: target.models, mock: !!target.upstream_mock };
+}
+
+function probeScope(job: SuiteOptions, selfcheck: boolean) {
+  const plan = planFor(job.probes, job.protocols);
+  const entries = job.probes.map((probe) => ({
+    id: probe.id, title: probe.title, group: probe.group, description: probe.description, cost: probe.cost, oracle: probe.oracle,
+    pack: probe.pack,
+    expect: probe.expect, expect_first: probe.expect_first, expect_each: probe.expect_each,
+    expect_by_protocol: probe.expect_by_protocol && Object.fromEntries(Object.entries(probe.expect_by_protocol).filter(([protocol]) => job.protocols.includes(protocol as Protocol))),
+    expect_rate: probe.expect_rate, compare: probe.compare, classify: probe.classify,
+    reference: !selfcheck && probe.reference || undefined,
+    limit: probe.limit, expect_limit: probe.expect_limit,
+    turns: probe.agent ? probe.agent.max_turns ?? 8 : probe.followup ? 2 : 1,
+    samples: Math.max(1, probe.samples ?? 1), twin: !!probe.twin,
+    batched: !!job.groupTest && isGroupTestableSchemaProbe(probe),
+    protocols: probe.protocols.filter((protocol) => job.protocols.includes(protocol)),
+    target: 0, baseline: 0, skipped: 0,
+  }));
+  const byId = new Map(entries.map((p) => [p.id, p]));
+  const live = job.baseline && "target" in job.baseline ? job.baseline.target : undefined;
+  const snapshot = job.baseline && "dir" in job.baseline ? job.baseline.dir : undefined;
+  const snapshotFiles = snapshot ? new Set(readdirSync(snapshot)) : undefined;
+  const counts = { target: 0, baseline: 0, skipped: 0, fixed_requests: 0, adaptive_runs: 0 };
+  const routes = [...(live ? [{ phase: "baseline" as const, name: live }] : []), ...job.targetNames.map((name) => ({ phase: "target" as const, name }))]
+    .flatMap(({ phase, name }) => {
+      const target = job.targets[name];
+      const info = scopeTarget(target);
+      const byProtocol = new Map<Protocol, { protocol: Protocol; runs: number; skips: Record<string, number>; skipped: number }>();
+      for (const { probe, protocol } of plan) {
+        let route = byProtocol.get(protocol);
+        if (!route) {
+          route = { protocol, runs: 0, skips: {}, skipped: 0 };
+          byProtocol.set(protocol, route);
+        }
+        const entry = byId.get(probe.id)!;
+        const reason = probeSkipReason(probe, target, protocol);
+        if (reason) {
+          route.skips[reason] = (route.skips[reason] ?? 0) + 1;
+          route.skipped++;
+          entry.skipped++;
+          counts.skipped++;
+        } else {
+          route.runs++;
+          entry[phase]++;
+          counts[phase]++;
+          if (entry.limit || entry.batched || entry.turns > 1) counts.adaptive_runs++;
+          else counts.fixed_requests += probe.http ? 1 : entry.samples + Number(entry.twin);
+        }
+      }
+      return [...byProtocol.values()].map((route) => ({ phase, ...info, ...route, model: info.models[route.protocol] }));
+    });
+  return {
+    counts, entries, routes,
+    snapshot: snapshotFiles && { name: snapshot!.split(/[\\/]/).at(-1), matches: plan.filter(({ probe, protocol }) => snapshotFiles.has(`${probe.id}.${protocol}.json`)).length, pairs: plan.length },
+    concurrency: job.concurrency ?? 4, group_test: !!job.groupTest,
   };
 }
 
@@ -109,6 +189,11 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
   const outDir = resolve(o.outDir ?? "out");
   const baselinesDir = resolve(o.baselinesDir ?? "baselines");
   const envFile = resolve(o.envFile ?? ".env");
+  const evalDir = resolve(o.evalDir ?? "eval");
+  const vmDir = o.evalVmDir && resolve(o.evalVmDir);
+  const canRunAgent = ["127.0.0.1", "::1", "localhost"].includes(o.host) && (vmDir
+    ? ["gwprobe-eval-vm", "kernel", "root.squashfs"].every((file) => existsSync(join(vmDir, file)))
+    : existsSync(join(evalDir, "Dockerfile")));
   loadEnvFile(envFile);
   const jobs = new Map<string, Job>();
   let active: Job | undefined;
@@ -161,18 +246,25 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       title: ps.title,
       description: ps.description,
       protocols: ps.protocols,
-      allowHighCost: !!ps.allowHighCost,
-      probes: allProbes.filter(ps.match).map((p) => p.id),
+      probes: allProbes.filter((p) => (ps.allowHighCost || p.cost !== "high") && ps.match(p)).map((p) => p.id),
     }));
-    return { targets, probes, protocols: PROTOCOLS, presets, data_dir: outDir };
+    return { targets, probes, protocols: PROTOCOLS, presets, data_dir: outDir,
+      agent_eval: canRunAgent ? EVAL_SCENARIOS : undefined,
+      agent_eval_agents: EVAL_AGENTS,
+      agent_eval_runtime: canRunAgent ? vmDir ? "vm" : "docker" : undefined };
   }
 
   function listReports() {
     if (!existsSync(outDir)) return [];
     return readdirSync(outDir)
-      .filter((n) => existsSync(join(outDir, n, "results.json")))
+      .filter((n) => existsSync(join(outDir, n, "results.json")) || existsSync(join(outDir, n, "agent-eval.json")))
       .map((name) => {
         try {
+          const agentFile = join(outDir, name, "agent-eval.json");
+          if (existsSync(agentFile)) {
+            const result = JSON.parse(readFileSync(agentFile, "utf8")) as AgentEvalResult;
+            return { name, started: result.started, finished: result.finished, agent_eval: result };
+          }
           const d = JSON.parse(readFileSync(join(outDir, name, "results.json"), "utf8")) as ReportData;
           return {
             name,
@@ -182,7 +274,6 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
             baseline: d.baseline,
             runs: d.runs.length,
             cancelled: d.cancelled,
-            counts: countFindings(d.findings),
           };
         } catch {
           return undefined;
@@ -205,25 +296,41 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     for (const l of job.listeners) l.write(line);
   }
 
-  function startJob(body: any): Job {
-    if (active?.status === "running") throw Object.assign(new Error("已有任务在运行"), { status: 409 });
-    const kind: Job["kind"] = body.kind === "selfcheck" ? "selfcheck" : "run";
-    const ids: string[] = Array.isArray(body.probes) ? body.probes : [];
-    const probes = loadProbes(o.probesDir, o.packs ?? []).filter((p) => !ids.length || ids.includes(p.id));
-    if (!probes.length) throw Object.assign(new Error("没有选中任何探针"), { status: 400 });
-    const protocols: Protocol[] = (Array.isArray(body.protocols) && body.protocols.length ? body.protocols : [...PROTOCOLS]).filter((p: Protocol) =>
-      PROTOCOLS.includes(p),
-    );
-    const savedTargets = loadTargets(o.targetsFile, false);
-    const allTargets: Record<string, Target> = { ...savedTargets };
-    let targetNames: string[] = Array.isArray(body.targets) ? body.targets : [];
+  function launchJob(kind: Job["kind"], work: (job: Job) => Promise<void>): Job {
+    const job: Job = { id: `${stamp()}-${jobs.size + 1}`, kind, status: "running", events: [], listeners: new Set(), controller: new AbortController() };
+    jobs.set(job.id, job);
+    active = job;
+    void work(job).catch((error) => {
+      if (job.controller.signal.aborted) {
+        job.status = "cancelled";
+        emit(job, { type: "done", status: job.status });
+      } else {
+        job.status = "error";
+        job.error = error instanceof Error ? error.message : String(error);
+        emit(job, { type: "error", message: job.error });
+      }
+    }).finally(() => {
+      for (const listener of job.listeners) listener.end();
+      job.listeners.clear();
+    });
+    return job;
+  }
 
-    if (kind === "run" && isObj(body.inline_target)) {
+  function prepareJob(body: any): PreparedJob {
+    const kind = body.kind === "agent_eval" ? "agent_eval" : body.kind === "selfcheck" ? "selfcheck" : "run";
+    const protocols: Protocol[] = [...new Set<Protocol>((Array.isArray(body.protocols) && body.protocols.length ? body.protocols : PROTOCOLS)
+      .filter((p: Protocol) => PROTOCOLS.includes(p)))];
+    const savedTargets = kind === "selfcheck" ? {} : loadTargets(o.targetsFile, false);
+    const allTargets: Record<string, Target> = { ...savedTargets };
+    let targetNames = Array.isArray(body.targets) ? [...new Set<string>(body.targets)] : [];
+
+    if (kind !== "selfcheck" && isObj(body.inline_target)) {
       const it = body.inline_target;
       if (typeof it.base_url !== "string" || !/^https?:\/\//i.test(it.base_url.trim())) {
         throw Object.assign(new Error("base_url 必须以 http(s):// 开头"), { status: 400 });
       }
       const { base_url } = normalizeBaseUrl(it.base_url);
+      if (!URL.canParse(base_url)) throw Object.assign(new Error("Base URL 格式不合法"), { status: 400 });
       let name = typeof it.name === "string" ? it.name.trim() : "";
       if (!SAFE_NAME.test(name)) {
         try {
@@ -232,6 +339,8 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
           name = "quick-target";
         }
       }
+      const stem = name;
+      for (let n = 2; Object.hasOwn(allTargets, name); n++) name = `${stem}-${n}`;
       const models: Partial<Record<Protocol, string>> = {};
       const defaultModel = typeof it.model === "string" ? it.model.trim() : "";
       for (const p of protocols) {
@@ -252,45 +361,84 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       targetNames = [name];
     }
 
+    if (kind === "agent_eval") {
+      if (!canRunAgent) throw Object.assign(new Error("真实 CLI 评测需要本机控制台和评测运行环境"), { status: 400 });
+      const agent = typeof body.agent === "string" && Object.hasOwn(EVAL_AGENTS, body.agent) ? body.agent as keyof typeof EVAL_AGENTS : undefined;
+      const scenario = body.scenario ?? "config-port";
+      if (!agent) throw Object.assign(new Error("请选择支持的 CLI"), { status: 400 });
+      if (typeof scenario !== "string" || !Object.hasOwn(EVAL_SCENARIOS, scenario)) throw Object.assign(new Error("未知的 CLI 评测场景"), { status: 400 });
+      const { protocol } = EVAL_AGENTS[agent];
+      const target = targetNames.length === 1 && Object.hasOwn(allTargets, targetNames[0]) ? allTargets[targetNames[0]] : undefined;
+      if (!target?.protocols.includes(protocol) || !target.models[protocol]) throw Object.assign(new Error(`请选择一个配置了 ${protocol} 模型的目标`), { status: 400 });
+      return { kind, agent, protocol, scenario: scenario as keyof typeof EVAL_SCENARIOS, target } as const;
+    }
+    if (!protocols.length) throw Object.assign(new Error("请选择协议"), { status: 400 });
     if (kind === "run" && !targetNames.length) throw Object.assign(new Error("至少选择一个目标"), { status: 400 });
+    for (const name of targetNames) if (!Object.hasOwn(allTargets, name)) throw Object.assign(new Error(`目标 ${name} 已不存在`), { status: 400 });
+    const ids = new Set<string>(Array.isArray(body.probes) ? body.probes : []);
+    const probes = loadProbes(o.probesDir, o.packs ?? []).filter((p) => !ids.size || ids.has(p.id));
+    if (!probes.length) throw Object.assign(new Error("没有选中任何探针"), { status: 400 });
+    let baseline: SuiteOptions["baseline"];
+    if (kind === "run" && body.baseline) {
+      if (!Object.hasOwn(savedTargets, body.baseline)) throw Object.assign(new Error("实时基线目标已不存在"), { status: 400 });
+      baseline = { target: String(body.baseline) };
+    } else if (kind === "run" && body.baseline_dir) {
+      const name = String(body.baseline_dir);
+      const dir = join(baselinesDir, name);
+      if (!SAFE_NAME.test(name) || !existsSync(join(dir, "index.json"))) throw Object.assign(new Error("基线快照已不存在"), { status: 400 });
+      baseline = { dir };
+    }
+    const concurrency = Number(body.concurrency);
+    const suite = kind === "selfcheck" ? { ...selfcheckTargets(""), probes, protocols } : {
+      targets: allTargets, targetNames, baseline, probes, protocols,
+      concurrency: Number.isFinite(concurrency) && concurrency >= 1 ? Math.min(Math.floor(concurrency), 16) : undefined,
+      groupTest: !!body.group_test,
+    };
+    return { kind, suite } as const;
+  }
 
-    const job: Job = { id: stamp(), kind, status: "running", events: [], listeners: new Set(), controller: new AbortController() };
-    jobs.set(job.id, job);
-    active = job;
-    const onEvent = (e: SuiteEvent) => emit(job, compactEvent(e));
-    const work =
-      kind === "selfcheck"
-        ? runSelfcheck(probes, protocols, onEvent, job.controller.signal)
-        : runSuite({
-            targets: allTargets,
-            targetNames,
-            baseline: body.baseline ? { target: String(body.baseline) } : body.baseline_dir ? { dir: join(baselinesDir, String(body.baseline_dir)) } : undefined,
-            probes,
-            protocols,
-            profiles: loadProfiles(o.profileDirs ?? []),
-            concurrency: Number.isFinite(Number(body.concurrency)) && Number(body.concurrency) > 0 ? Math.min(Number(body.concurrency), 16) : undefined,
-            groupTest: !!body.group_test,
-            onEvent,
-            signal: job.controller.signal,
-          });
-    work
-      .then((data) => {
-        const name = `${job.id}-${kind === "selfcheck" ? "selfcheck" : targetNames.join("+")}`.replace(/[^A-Za-z0-9._+-]/g, "_");
-        writeReport(join(outDir, name), data);
-        job.report = name;
-        job.status = data.cancelled ? "cancelled" : "done";
-        emit(job, { type: "done", status: job.status, report: name, counts: countFindings(data.findings) });
-      })
-      .catch((e) => {
-        job.status = "error";
-        job.error = e instanceof Error ? e.message : String(e);
-        emit(job, { type: "error", message: job.error });
-      })
-      .finally(() => {
-        for (const l of job.listeners) l.end();
-        job.listeners.clear();
+  function previewJob(job: PreparedJob) {
+    const scope = job.kind === "agent_eval" ? {
+      kind: job.kind, protocol: job.protocol, agent: EVAL_AGENTS[job.agent].title, scenario: job.scenario,
+      task: EVAL_SCENARIOS[job.scenario], target: scopeTarget(job.target), runtime: vmDir ? "vm" : "docker",
+    } : { kind: job.kind, ...probeScope(job.suite, job.kind === "selfcheck") };
+    return { ...scope, revision: createHash("sha256").update(JSON.stringify(scope)).digest("hex") };
+  }
+
+  function startJob(body: any): Job {
+    if (active?.status === "running") throw Object.assign(new Error("已有任务在运行"), { status: 409 });
+    const job = prepareJob(body);
+    const { kind } = job;
+    if (body.revision !== undefined) {
+      const current = previewJob(job);
+      if (current.revision !== body.revision) throw Object.assign(new Error("测试范围已变化，请重新预览"), { status: 409 });
+      if ("counts" in current && current.counts.target === 0) throw Object.assign(new Error("当前选择没有可执行的目标项"), { status: 400 });
+    }
+    if (kind === "agent_eval") {
+      return launchJob(kind, async (task) => {
+        const { target, agent, scenario } = job;
+        const data = await runAgentEval(evalDir, { target, agent, scenario }, task.controller.signal, (message) => emit(task, { type: "stage", message }), vmDir);
+        task.report = `${task.id}-${agent}-${data.runtime}`;
+        const dir = join(outDir, task.report);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "agent-eval.json"), JSON.stringify(data, null, 2), { mode: 0o600 });
+        task.status = "done";
+        emit(task, { type: "done", status: task.status, report: task.report, verdict: data.status });
       });
-    return job;
+    }
+    const { suite } = job;
+    return launchJob(kind, async (job) => {
+      const probes = new Map(suite.probes.map(p => [p.id, p]));
+      const onEvent = (e: SuiteEvent) => emit(job, compactEvent(e, probes));
+      const data = await (kind === "selfcheck"
+        ? runSelfcheck(suite.probes, suite.protocols, onEvent, job.controller.signal)
+        : runSuite({ ...suite, profiles: loadProfiles(o.profileDirs ?? []), onEvent, signal: job.controller.signal }));
+      const name = `${job.id}-${kind === "selfcheck" ? "selfcheck" : suite.targetNames.join("+")}`.replace(/[^A-Za-z0-9._+-]/g, "_");
+      writeReport(join(outDir, name), data);
+      job.report = name;
+      job.status = data.cancelled ? "cancelled" : "done";
+      emit(job, { type: "done", status: job.status, report: name, counts: countFindings(confirmedFindings(data)) });
+    });
   }
 
   function saveTarget(name: string, body: any) {
@@ -331,7 +479,11 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       if (m !== "GET" && req.headers["x-gwprobe"] !== "1") return send(res, 403, { error: "missing x-gwprobe header" });
 
       // 静态页面
-      if (m === "GET" && (p === "/" || /^\/(app\.js|app\.css)$/.test(p))) {
+      if (m === "GET" && p === "/customer.css") {
+        res.writeHead(200, { "content-type": MIME[".css"] });
+        return res.end(customerCss);
+      }
+      if (m === "GET" && (p === "/" || /^\/(app\.js|app\.css|case_explorer\.js)$/.test(p))) {
         const file = join(STATIC_DIR, p === "/" ? "index.html" : p.slice(1));
         res.writeHead(200, { "content-type": MIME[extname(file)] ?? "text/plain", "cache-control": "no-store" });
         return res.end(readFileSync(file));
@@ -406,6 +558,13 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
         return send(res, 200, configPayload());
       }
 
+      if (m === "POST" && p === "/api/jobs/preview") {
+        const body = await readBody(req);
+        if (body.kind !== "agent_eval" && (!Array.isArray(body.probes) || !body.probes.length || !Array.isArray(body.protocols) || !body.protocols.length)) {
+          return send(res, 400, { error: "请选择探针和协议" });
+        }
+        return send(res, 200, previewJob(prepareJob(body)));
+      }
       if (m === "POST" && p === "/api/jobs") {
         const job = startJob(await readBody(req));
         return send(res, 200, { id: job.id });
@@ -430,37 +589,55 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       }
 
       if (m === "GET" && p === "/api/reports") return send(res, 200, listReports());
-      mt = /^\/api\/reports\/([^/]+)(\/report\.md|\/report\.html|\/baseline)?$/.exec(p);
+      mt = /^\/api\/reports\/([^/]+)(\/(?:report|customer)\.(?:md|html)|\/overview|\/evidence|\/baseline)?$/.exec(p);
       if (mt) {
         const name = decodeURIComponent(mt[1]);
         if (!SAFE_NAME.test(name)) return send(res, 400, { error: "bad name" });
+        const agentFile = join(outDir, name, "agent-eval.json");
+        if (existsSync(agentFile)) {
+          if (m !== "GET" || mt[2] && mt[2] !== "/overview") return send(res, 400, { error: "CLI 任务报告使用独立的 JSON 记录" });
+          return send(res, 200, JSON.parse(readFileSync(agentFile, "utf8")));
+        }
         if (mt[2] === "/baseline" && m === "POST") {
           const b = await readBody(req);
           saveBaseline(name, String(b.target), String(b.name));
           return send(res, 200, listBaselines());
         }
-        if (mt[2] === "/report.html") {
-          const htmlFile = join(outDir, name, "report.html");
-          if (existsSync(htmlFile)) {
-            res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-            return res.end(readFileSync(htmlFile));
-          }
-          const jsonFile = join(outDir, name, "results.json");
-          if (!existsSync(jsonFile)) return send(res, 404, { error: "no such report" });
-          const html = renderHtml(JSON.parse(readFileSync(jsonFile, "utf8")) as ReportData);
-          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-          return res.end(html);
-        }
-        const file = join(outDir, name, mt[2] ? "report.md" : "results.json");
+        const file = join(outDir, name, "results.json");
         if (!existsSync(file)) return send(res, 404, { error: "no such report" });
+        if (m !== "GET") return send(res, 405, { error: "method not allowed" });
+        const data = JSON.parse(readFileSync(file, "utf8")) as ReportData;
+        if (mt[2] === "/overview") return send(res, 200, {
+          started: data.started, targets: data.targets, cancelled: data.cancelled,
+          insights: {
+            customer_html: customerHtml(buildCustomerReport(data), true),
+            ledger: buildAuditLedger(data),
+            credibility: buildCredibility(data),
+            limits: buildLimitsComparison(data).map(({ probe_id, title, cells }) => ({
+              probe_id, title,
+              cells: Object.values(cells).map(({ target, protocol, display }) => ({ target, protocol, display })),
+            })),
+          },
+        });
+        if (mt[2] === "/evidence") {
+          const id = url.searchParams.get("probe"), protocol = url.searchParams.get("protocol"), target = url.searchParams.get("target");
+          const matches = (r: { probe_id: string; protocol: Protocol; target: string }) => r.probe_id === id && r.protocol === protocol && r.target === target;
+          const run = data.runs.find(matches);
+          if (!run) return send(res, 404, { error: "未找到该次运行" });
+          const probe = data.probes?.find((p) => p.id === id);
+          const findings = data.findings.filter(matches);
+          const review = reviewProbe(probe, run, findings);
+          return send(res, 200, { run, probe, findings, review, walkthrough: caseWalkthrough(probe, run, review) });
+        }
         if (!mt[2]) {
-          const data = JSON.parse(readFileSync(file, "utf8")) as ReportData;
+          const stats = buildTargetStats(data);
           const payload = {
             ...data,
             insights: {
+              customer_html: customerHtml(buildCustomerReport(data, stats), true),
               credibility: buildCredibility(data),
-              stats: buildTargetStats(data),
-              readiness: buildAgentReadiness(data),
+              stats,
+              readiness: buildAgentReadiness(data, stats),
               limits: buildLimitsComparison(data),
               evidence: buildEvidenceBreakdown(data),
               ledger: buildAuditLedger(data),
@@ -468,8 +645,16 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
           };
           return send(res, 200, payload);
         }
-        res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
-        return res.end(readFileSync(file));
+        const html = mt[2].endsWith(".html");
+        res.writeHead(200, {
+          "content-type": `${html ? "text/html" : "text/markdown"}; charset=utf-8`,
+          "content-disposition": `${html ? "inline" : "attachment"}; filename="${mt[2].slice(1)}"`,
+        });
+        if (mt[2].startsWith("/customer.")) {
+          const brief = buildCustomerReport(data);
+          return res.end(html ? customerPage(brief) : customerMarkdown(brief));
+        }
+        return res.end(html ? renderHtml(data) : renderMarkdown(data));
       }
       if (m === "GET" && p === "/api/baselines") return send(res, 200, listBaselines());
 
@@ -481,6 +666,9 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
 
   await new Promise<void>((ok) => server.listen(o.port, o.host, ok));
   const addr = server.address() as AddressInfo;
-  return { url: `http://${addr.address}:${addr.port}`, close: () => new Promise<void>((ok) => server.close(() => ok())) };
+  return { url: `http://${addr.address}:${addr.port}`, close: () => {
+    if (active?.status === "running") active.controller.abort();
+    return new Promise<void>((ok) => server.close(() => ok()));
+  } };
 }
 

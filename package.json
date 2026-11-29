@@ -20,8 +20,9 @@
     "ui": "node --env-file-if-exists=.env src/cli.ts ui",
     "build:desktop": "node scripts/build-desktop.mjs",
     "desktop": "node scripts/build-desktop.mjs && electron desktop/main.mjs",
-    "dist:mac": "node scripts/build-desktop.mjs && electron-builder --mac --dir",
-    "dist:dmg": "node scripts/build-desktop.mjs && electron-builder --mac dmg",
+    "build:eval-vm": "node scripts/build-eval-vm.mjs",
+    "dist:mac": "node scripts/build-desktop.mjs && node scripts/build-eval-vm.mjs && electron-builder --mac --dir",
+    "dist:dmg": "node scripts/build-desktop.mjs && node scripts/build-eval-vm.mjs && electron-builder --mac dmg",
     "dist:win": "node scripts/build-desktop.mjs && electron-builder --win",
     "recall": "node --test test/recall.slow.ts"
   },

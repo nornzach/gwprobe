@@ -78,12 +78,6 @@ ignore:
     owner: Citation*
     reason: 响应侧结构
   - vendor: gemini
-    owner: ToolCall
-    reason: 响应侧结构（模型发出的调用记录）
-  - vendor: gemini
-    owner: ToolResponse
-    reason: 响应侧结构（服务端工具的执行结果）
-  - vendor: gemini
     owner: GenerationConfig
     name: _responseJsonSchema
     reason: responseJsonSchema 的内部别名，随主字段覆盖
@@ -108,57 +102,10 @@ ignore:
   - vendor: gemini
     owner: patch.query
     reason: 批处理更新的查询参数，非生成面
-  - vendor: gemini
-    owner: ModalityTokenCount*
-    reason: 批处理 usage 结构
-  - vendor: gemini
-    owner: CountTokensRequest
-    reason: countTokens 的请求包装（内容即 generateContent 请求本身，由 P11/ID-count-tokens 手写探针覆盖）
-  # 响应侧/服务端专有字段：由服务端或模型产生，客户端不发
-  - vendor: "*"
-    owner: "*"
-    name: server_tool_results
-    reason: 服务端产生，非客户端请求面
-  - vendor: "*"
-    owner: "*"
-    name: user_input
-    reason: 响应侧标记（服务端回显的来源类型）
-  - vendor: anthropic
-    owner: "*"
-    name: from_
-    reason: 响应侧的 fallback 回显
-  - vendor: openai
-    owner: "*"
-    name: revised_prompt
-    reason: 响应侧字段
-  - vendor: openai
-    owner: "*"
-    name: created_by
-    reason: 响应侧字段
-  - vendor: openai
-    owner: "*"
-    name: working_directory
-    reason: 响应侧的 local shell 执行回显
   - vendor: anthropic
     owner: MessageCreateParamsBase
     name: betas
     reason: beta 头名单由 header 注入的 AUTO 探针覆盖（anthropic-beta 头）
-  - vendor: openai
-    owner: ChatCompletionAudioParam
-    name: marin
-    reason: voice 名单部分取值仅在实时/音频端点可用，chat.completions 侧服务端不保证接受
-  - vendor: openai
-    owner: ChatCompletionAudioParam
-    name: cedar
-    reason: 同上
-  - vendor: openai
-    owner: ActionOpenPage
-    name: open_page
-    reason: 服务端执行工具的动作类型（computer use 回执），不是请求侧声明的类型
-  - vendor: openai
-    owner: ActionFind
-    name: find_in_page
-    reason: 同上
   # 非聊天生成面：普通网关不代理这些端点（Live 实时会话、微调管理、文件上传、答案合成、auth tokens、file search store、environments）。
   # 黑盒探测的范围是经网关转发的 generateContent 聊天流量；这些端点的兼容差异需要另行手写探针。
   - vendor: gemini
@@ -266,6 +213,3 @@ ignore:
   - vendor: gemini
     owner: InputText*
     reason: generateAnswer 端点
-  - vendor: gemini
-    owner: FunctionCallingConfig
-    reason: function calling 配置对象为残留内联结构（实际请求面已由 toolConfig 根覆盖）

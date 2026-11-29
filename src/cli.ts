@@ -6,11 +6,12 @@ import { parseArgs } from "node:util";
 import { capabilityCoverage, loadCapabilities, lint } from "./capabilities.ts";
 import { costAllowed, loadProbes, loadTargets } from "./config.ts";
 import { startMock } from "./mock/server.ts";
-import { type ReportData, renderHtml, renderMarkdown, worstSeverity, writeReport } from "./report.ts";
+import { accessEvidence, buildTargetStats } from "./insights.ts";
+import { type ReportData, worstSeverity, writeReport, writeReportViews } from "./report.ts";
 import { runSelfcheck, runSuite, type SuiteEvent } from "./suite.ts";
 import { type Cost, PROTOCOLS, type Probe, type Protocol } from "./types.ts";
 import { discoverPacks, filterPacks, loadPlugins, packRoots } from "./packs.ts";
-import { findPreset, matchPreset } from "./presets.ts";
+import { findPreset, matchPreset, PRESET_LIST } from "./presets.ts";
 import { attribute, loadProfiles, type Profile, profileFromFeatures, summarizeAttribution } from "./profiles.ts";
 import { collectFeatures, enrichFeatures, type FeatureVector } from "./signals.ts";
 import { anthropicFields, geminiFields, geminiToolNames, openaiFields, renderProbeFile, renderToolProbeFile, unionVariants } from "./specgen.ts";
@@ -36,7 +37,7 @@ const HELP = `gwprobe — LLM 网关黑盒兼容性检测器
                                                              从官方 spec 自动生成"字段接受度探针"（顶层字段 + 枚举值 + anthropic-beta 名）
   gwprobe attribute --from <结果目录> [--target <名>]        用当前档案对已保存的结果重新做来源归属（不联网）
   gwprobe render    --from <结果目录> [--out <目录>] [--reattribute]
-                                                             从已有 results.json 重新渲染 report.md 与 report.html
+                                                             从已有 results.json 生成客户版及带技术附录的 HTML 和 Markdown
   gwprobe profile-from-run --from <结果目录> --target <名> --id <档案id> --family <来源> [--model-family <模型>]
                            [--layer gateway --minus-from <直连结果目录> [--minus-target <名>]]   只学相对直连多出来的特征 = 中间层指纹
                                                              把一次真实运行里稳定的特征固化成实测档案
@@ -45,13 +46,13 @@ const HELP = `gwprobe — LLM 网关黑盒兼容性检测器
   --targets <文件>     目标配置（默认 targets.yaml；key 放在 .env）
   --probes <目录>      探针目录（默认 probes）
   --only <id,...>      只跑这些探针（前缀匹配）
-  --preset <名>        预设套件：quick / compact / agent:claude / agent:codex / agent:opencode / agent:pi / identity / boundaries
+  --preset <名>        预设套件 ${PRESET_LIST.map((p) => p.id).join(" / ")}
   --group-test         对可合并的 SM Schema 探针启用先合后拆分组探测（省流）
   --protocol <p,...>   只跑这些协议：${PROTOCOLS.join(", ")}
-  --max-cost <c>       zero | low | high（默认 low）
+  --max-cost <c>       zero | low | high（默认 low，含高成本的预设默认 high）
   --concurrency <n>    同时在途的运行数（默认 4；被测服务限流敏感时调低）
   --out <目录>         输出目录（默认 out/<时间戳>）
-  --fail-on <S1|S2|S3> 出现该级别或更严重的发现时退出码为 1（CI 门禁）
+  --fail-on <S1|S2|S3> 接入失败或发现达到指定严重级时退出码为 1（CI 门禁）
 `;
 
 const { positionals, values } = parseArgs({
@@ -67,7 +68,7 @@ const { positionals, values } = parseArgs({
     "group-test": { type: "boolean", default: false },
     reattribute: { type: "boolean", default: false },
     protocol: { type: "string" },
-    "max-cost": { type: "string", default: "low" },
+    "max-cost": { type: "string" },
     concurrency: { type: "string" },
     out: { type: "string" },
     "fail-on": { type: "string" },
@@ -112,7 +113,7 @@ function selectProbes(): Probe[] {
   const all = loadProbes(values.probes!, PACKS);
   const preset = values.preset ? findPreset(values.preset) : undefined;
   let probes = preset ? matchPreset(values.preset!, all) : all;
-  const maxCost = (preset?.allowHighCost && values["max-cost"] === "low" ? "high" : values["max-cost"]) as Cost;
+  const maxCost = (values["max-cost"] ?? (preset?.allowHighCost ? "high" : "low")) as Cost;
   probes = probes.filter((p) => costAllowed(p.cost, maxCost));
   if (values.only) {
     const ids = values.only.split(",");
@@ -142,9 +143,11 @@ function finish(data: ReportData, outDir: string) {
   const { md, html, json } = writeReport(outDir, data);
   const worst = worstSeverity(data.findings);
   err(`\n报告: ${md}\n网页: ${html}\n数据: ${json}\n最严重: ${worst ?? "无"}`);
+  const failed = buildTargetStats(data).filter((s) => s.access === "failed");
+  for (const stats of failed) err(`接入失败 ${stats.key} · ${accessEvidence(stats)}`);
   const failOn = values["fail-on"];
   const order = ["S1", "S2", "S3", "S4"];
-  if (failOn && worst && order.indexOf(worst) <= order.indexOf(failOn)) process.exitCode = 1;
+  if (failOn && (failed.length || (worst && order.indexOf(worst) <= order.indexOf(failOn)))) process.exitCode = 1;
 }
 
 async function cmdRun() {
@@ -277,7 +280,7 @@ function cmdSpecDiff() {
   err(`未覆盖叶子：核心 ${core.length}，扩展 ${d.uncovered.length - core.length}；报告 ${join(dir, "spec-diff.md")}`);
   // CI 门禁：与已提交的快照相比出现"新的"核心缺口（= 厂商新增了请求面而我们没跟上）
   const snap = "spec_baseline.json";
-  const keys = core.map((r) => r.key).sort();
+  const keys = [...new Set(core.map((r) => r.key))].sort();
   if (values.update) {
     writeFileSync(snap, JSON.stringify({ generated: d.generated, uncovered_core: keys }, null, 1));
     err(`已更新 ${snap}（${keys.length} 项已知缺口）`);
@@ -426,11 +429,8 @@ function cmdRender() {
     return;
   }
   const dir = existsSync(join(values.from, "results.json")) ? values.from : resolve(values.from, "..");
-  const md = join(dir, "report.md");
-  const html = join(dir, "report.html");
-  writeFileSync(md, renderMarkdown(data));
-  writeFileSync(html, renderHtml(data));
-  err(`\n报告: ${md}\n网页: ${html}`);
+  const { customer, md, html } = writeReportViews(dir, data);
+  err(`\n客户版 ${customer}\n技术报告 ${md}\n技术网页 ${html}`);
 }
 
 const COMMANDS: Record<string, () => unknown> = {

@@ -1,7 +1,8 @@
 id: EP-oai-compact
 group: EP
-title: POST /v1/responses/compact 是否存在
+title: Responses compact POST 只观察路由拒绝
 capability: openai.responses.compaction
+description: 不带鉴权且省略必填的 model 和 input，避免执行计费压缩。拒绝状态不能证明模型支持压缩。
 cost: zero
 oracle: [shape]
 protocols: [openai_chat]
@@ -11,6 +12,7 @@ request:
 http:
   method: POST
   path: /v1/responses/compact
-  body: { model: "{model}", input: "hi" }
+  no_auth: true
+  body: {}
 signals:
   - { id: ep.oai-compact.status, from: status }

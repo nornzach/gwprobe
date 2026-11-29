@@ -16,56 +16,57 @@ request:
 expand:
   - key: codeExecution
     override:
-      title: gemini_generate 接受工具类型 codeExecution
+      title: gemini_generate 工具声明 codeExecution
       request:
         raw_tools:
           gemini_generate:
             - codeExecution: {}
   - key: googleSearch
     override:
-      title: gemini_generate 接受工具类型 googleSearch
+      title: gemini_generate 工具声明 googleSearch
       request:
         raw_tools:
           gemini_generate:
             - googleSearch: {}
   - key: fileSearch
     override:
-      title: gemini_generate 接受工具类型 fileSearch
+      title: gemini_generate 工具声明 fileSearch
       request:
         raw_tools:
           gemini_generate:
             - fileSearch: {}
   - key: googleMaps
     override:
-      title: gemini_generate 接受工具类型 googleMaps
+      title: gemini_generate 工具声明 googleMaps
       request:
         raw_tools:
           gemini_generate:
             - googleMaps: {}
   - key: mcpServers
     override:
-      title: gemini_generate 接受工具类型 mcpServers
+      title: gemini_generate 工具声明 mcpServers
       request:
         raw_tools:
           gemini_generate:
-            - mcpServers: {}
+            - mcpServers:
+                - {}
   - key: computerUse
     override:
-      title: gemini_generate 接受工具类型 computerUse
+      title: gemini_generate 工具声明 computerUse
       request:
         raw_tools:
           gemini_generate:
             - computerUse: {}
   - key: urlContext
     override:
-      title: gemini_generate 接受工具类型 urlContext
+      title: gemini_generate 工具声明 urlContext
       request:
         raw_tools:
           gemini_generate:
             - urlContext: {}
   - key: googleSearchRetrieval
     override:
-      title: gemini_generate 接受工具类型 googleSearchRetrieval
+      title: gemini_generate 工具声明 googleSearchRetrieval
       request:
         raw_tools:
           gemini_generate:

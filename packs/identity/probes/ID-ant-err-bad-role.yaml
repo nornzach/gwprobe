@@ -11,3 +11,4 @@ request:
   max_tokens: 16
 extra:
   anthropic_messages: { messages: [{ role: wizard, content: hi }] }
+expect: { ok: false, status: [400, 422] }

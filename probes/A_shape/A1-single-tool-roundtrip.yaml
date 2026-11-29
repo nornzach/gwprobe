@@ -3,8 +3,8 @@ group: A 形状
 title: 单工具调用往返（非流式）
 description: >
   最基础的 agent 循环：第一轮触发一次工具调用，第二轮回传结果。
-  检查字段集、id 形状、参数 wire 类型（OpenAI 字符串 / Anthropic 对象）、结束信号，以及回传后能否正常收尾。
-protocols: [openai_chat, anthropic_messages, openai_responses]
+  检查调用标识、参数类型和结束信号，并验证回传工具结果后模型能继续回复。Gemini 回传 functionResponse。
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
 oracle: [shape, baseline_diff]
 cost: low
 mock_script: single_tool_call

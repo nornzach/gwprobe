@@ -12,3 +12,4 @@ request:
 extra:
   gemini_generate:
     contents: [{ role: wizard, parts: [{ text: hi }] }]
+expect: { ok: false, status: [400, 422] }

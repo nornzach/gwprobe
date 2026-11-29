@@ -38,12 +38,12 @@ export async function send(target: Target, adapter: Adapter, body: Obj, opts: Se
   // __stream 只是内部标记，不上线
   const wire: Obj = { ...body };
   delete wire.__stream;
-  const base = { url, request_headers: redactHeaders(headers), request_body: wire };
+  const base = { method: opts.method ?? "POST", url, request_headers: redactHeaders(headers), request_body: wire };
   const t0 = performance.now();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), target.timeout_ms ?? 120_000);
   try {
-    const res = await fetch(url, { method: opts.method ?? "POST", headers, body: opts.noBody ? undefined : JSON.stringify(wire), signal: ctrl.signal });
+    const res = await fetch(url, { method: base.method, headers, body: opts.noBody ? undefined : JSON.stringify(wire), signal: ctrl.signal });
     const ttfb = performance.now() - t0;
     const respHeaders = redactHeaders(Object.fromEntries(res.headers.entries()));
     const ct = res.headers.get("content-type") ?? "";

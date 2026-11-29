@@ -40,7 +40,8 @@ describe("tool simulator", () => {
 
 describe("probe loading", () => {
   test("expand templates and tools_ref", () => {
-    assert.equal(PROBES.filter((p) => p.id.startsWith("SM-")).length, 28);
+    const dependency = PROBES.find((p) => p.id === "SM-dependentRequired")!.request.response_format!.schema;
+    assert.deepEqual(dependency.properties.v.dependentRequired.trigger, ["reason"]);
     assert.equal(PROBES.find((p) => p.id === "G1-research-loop")!.request.tools?.length, 3);
     assert.equal(PROBES.find((p) => p.id === "R1-effort-high")!.compare?.against, "R1-effort-low");
     assert.ok(!PROBES.some((p) => p.id.includes("${")), "unsubstituted template variable");
@@ -61,7 +62,7 @@ describe("more gateway rewrites are detected", () => {
     { name: "reasoning control dropped", naughty: { dropReasoning: true }, probe: "R2-thinking-off", protocol: "anthropic_messages", expect: [["REQUEST_REWRITE", "thinking"], ["PARAM_IGNORED"]] },
     { name: "cache_control dropped", naughty: { dropCacheControl: true }, probe: "G6-prompt-cache-multiturn", protocol: "anthropic_messages", expect: [["REQUEST_REWRITE", "cache_control"]] },
     { name: "stop sequences dropped", naughty: { dropStop: true }, probe: "P1-stop-sequence", protocol: "gemini_generate", expect: [["REQUEST_REWRITE", "stop sequences dropped"]] },
-    { name: "built-in web_search tool dropped", naughty: { dropBuiltinTools: true }, probe: "T1-web-search-sync", protocol: "openai_responses", expect: [["REQUEST_REWRITE", "did not reach the upstream"], ["PARAM_IGNORED", "server-side tool"]] },
+    { name: "built-in web_search tool dropped", naughty: { dropBuiltinTools: true }, probe: "T1-web-search-sync", protocol: "openai_responses", expect: [["REQUEST_REWRITE", "did not reach the upstream"], ["INCONCLUSIVE", "no server-side tool execution"]] },
     { name: "Gemini googleSearch dropped", naughty: { dropBuiltinTools: true }, probe: "T1-web-search-sync", protocol: "gemini_generate", expect: [["REQUEST_REWRITE", "did not reach the upstream"]] },
   ];
   for (const c of cases) {

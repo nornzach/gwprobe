@@ -12,4 +12,9 @@ request:
   max_tokens: 512
   raw_tools:
     gemini_generate: [{ urlContext: {} }]
-expect: { ok: true, server_tool: true }
+expect:
+  ok: true
+  server_tool: true
+  body_matches:
+    candidates.*.urlContextMetadata.urlMetadata.*.retrievedUrl: '^https://example\.com/?$'
+    candidates.*.urlContextMetadata.urlMetadata.*.urlRetrievalStatus: '^URL_RETRIEVAL_STATUS_SUCCESS$'

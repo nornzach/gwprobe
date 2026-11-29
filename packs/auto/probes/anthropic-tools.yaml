@@ -14,9 +14,19 @@ request:
       content: Reply with the single word OK.
   max_tokens: 16
 expand:
+  - key: custom
+    override:
+      title: anthropic_messages 工具声明 custom
+      request:
+        raw_tools:
+          anthropic_messages:
+            - input_schema:
+                type: object
+              name: gwprobe
+              type: custom
   - key: bash-20241022
     override:
-      title: anthropic_messages 接受工具类型 bash_20241022
+      title: anthropic_messages 工具声明 bash_20241022
       request:
         raw_tools:
           anthropic_messages:
@@ -24,7 +34,7 @@ expand:
               type: bash_20241022
   - key: bash-20250124
     override:
-      title: anthropic_messages 接受工具类型 bash_20250124
+      title: anthropic_messages 工具声明 bash_20250124
       request:
         raw_tools:
           anthropic_messages:
@@ -32,7 +42,7 @@ expand:
               type: bash_20250124
   - key: code-execution-20250522
     override:
-      title: anthropic_messages 接受工具类型 code_execution_20250522
+      title: anthropic_messages 工具声明 code_execution_20250522
       request:
         raw_tools:
           anthropic_messages:
@@ -40,7 +50,7 @@ expand:
               type: code_execution_20250522
   - key: code-execution-20250825
     override:
-      title: anthropic_messages 接受工具类型 code_execution_20250825
+      title: anthropic_messages 工具声明 code_execution_20250825
       request:
         raw_tools:
           anthropic_messages:
@@ -48,7 +58,7 @@ expand:
               type: code_execution_20250825
   - key: code-execution-20260120
     override:
-      title: anthropic_messages 接受工具类型 code_execution_20260120
+      title: anthropic_messages 工具声明 code_execution_20260120
       request:
         raw_tools:
           anthropic_messages:
@@ -56,7 +66,7 @@ expand:
               type: code_execution_20260120
   - key: code-execution-20260521
     override:
-      title: anthropic_messages 接受工具类型 code_execution_20260521
+      title: anthropic_messages 工具声明 code_execution_20260521
       request:
         raw_tools:
           anthropic_messages:
@@ -64,14 +74,14 @@ expand:
               type: code_execution_20260521
   - key: browser-toolset-20260801
     override:
-      title: anthropic_messages 接受工具类型 browser_toolset_20260801
+      title: anthropic_messages 工具声明 browser_toolset_20260801
       request:
         raw_tools:
           anthropic_messages:
             - type: browser_toolset_20260801
   - key: computer-20241022
     override:
-      title: anthropic_messages 接受工具类型 computer_20241022
+      title: anthropic_messages 工具声明 computer_20241022
       request:
         raw_tools:
           anthropic_messages:
@@ -81,7 +91,7 @@ expand:
               type: computer_20241022
   - key: memory-20250818
     override:
-      title: anthropic_messages 接受工具类型 memory_20250818
+      title: anthropic_messages 工具声明 memory_20250818
       request:
         raw_tools:
           anthropic_messages:
@@ -89,7 +99,7 @@ expand:
               type: memory_20250818
   - key: computer-20250124
     override:
-      title: anthropic_messages 接受工具类型 computer_20250124
+      title: anthropic_messages 工具声明 computer_20250124
       request:
         raw_tools:
           anthropic_messages:
@@ -99,7 +109,7 @@ expand:
               type: computer_20250124
   - key: text-editor-20241022
     override:
-      title: anthropic_messages 接受工具类型 text_editor_20241022
+      title: anthropic_messages 工具声明 text_editor_20241022
       request:
         raw_tools:
           anthropic_messages:
@@ -107,7 +117,7 @@ expand:
               type: text_editor_20241022
   - key: computer-20251124
     override:
-      title: anthropic_messages 接受工具类型 computer_20251124
+      title: anthropic_messages 工具声明 computer_20251124
       request:
         raw_tools:
           anthropic_messages:
@@ -117,14 +127,14 @@ expand:
               type: computer_20251124
   - key: computer-toolset-20260801
     override:
-      title: anthropic_messages 接受工具类型 computer_toolset_20260801
+      title: anthropic_messages 工具声明 computer_toolset_20260801
       request:
         raw_tools:
           anthropic_messages:
             - type: computer_toolset_20260801
   - key: text-editor-20250124
     override:
-      title: anthropic_messages 接受工具类型 text_editor_20250124
+      title: anthropic_messages 工具声明 text_editor_20250124
       request:
         raw_tools:
           anthropic_messages:
@@ -132,7 +142,7 @@ expand:
               type: text_editor_20250124
   - key: text-editor-20250429
     override:
-      title: anthropic_messages 接受工具类型 text_editor_20250429
+      title: anthropic_messages 工具声明 text_editor_20250429
       request:
         raw_tools:
           anthropic_messages:
@@ -140,7 +150,7 @@ expand:
               type: text_editor_20250429
   - key: text-editor-20250728
     override:
-      title: anthropic_messages 接受工具类型 text_editor_20250728
+      title: anthropic_messages 工具声明 text_editor_20250728
       request:
         raw_tools:
           anthropic_messages:
@@ -148,7 +158,7 @@ expand:
               type: text_editor_20250728
   - key: web-search-20250305
     override:
-      title: anthropic_messages 接受工具类型 web_search_20250305
+      title: anthropic_messages 工具声明 web_search_20250305
       request:
         raw_tools:
           anthropic_messages:
@@ -156,7 +166,10 @@ expand:
               type: web_search_20250305
   - key: web-fetch-20250910
     override:
-      title: anthropic_messages 接受工具类型 web_fetch_20250910
+      title: anthropic_messages 工具声明 web_fetch_20250910
+      headers:
+        anthropic_messages:
+          anthropic-beta: web-fetch-2025-09-10
       request:
         raw_tools:
           anthropic_messages:
@@ -164,7 +177,7 @@ expand:
               type: web_fetch_20250910
   - key: web-search-20260209
     override:
-      title: anthropic_messages 接受工具类型 web_search_20260209
+      title: anthropic_messages 工具声明 web_search_20260209
       request:
         raw_tools:
           anthropic_messages:
@@ -172,7 +185,7 @@ expand:
               type: web_search_20260209
   - key: web-fetch-20260209
     override:
-      title: anthropic_messages 接受工具类型 web_fetch_20260209
+      title: anthropic_messages 工具声明 web_fetch_20260209
       request:
         raw_tools:
           anthropic_messages:
@@ -180,7 +193,7 @@ expand:
               type: web_fetch_20260209
   - key: web-fetch-20260309
     override:
-      title: anthropic_messages 接受工具类型 web_fetch_20260309
+      title: anthropic_messages 工具声明 web_fetch_20260309
       request:
         raw_tools:
           anthropic_messages:
@@ -188,7 +201,7 @@ expand:
               type: web_fetch_20260309
   - key: web-search-20260318
     override:
-      title: anthropic_messages 接受工具类型 web_search_20260318
+      title: anthropic_messages 工具声明 web_search_20260318
       request:
         raw_tools:
           anthropic_messages:
@@ -196,7 +209,7 @@ expand:
               type: web_search_20260318
   - key: web-fetch-20260318
     override:
-      title: anthropic_messages 接受工具类型 web_fetch_20260318
+      title: anthropic_messages 工具声明 web_fetch_20260318
       request:
         raw_tools:
           anthropic_messages:
@@ -204,7 +217,7 @@ expand:
               type: web_fetch_20260318
   - key: advisor-20260301
     override:
-      title: anthropic_messages 接受工具类型 advisor_20260301
+      title: anthropic_messages 工具声明 advisor_20260301
       request:
         raw_tools:
           anthropic_messages:
@@ -213,7 +226,7 @@ expand:
               type: advisor_20260301
   - key: tool-search-tool-bm25-20251119
     override:
-      title: anthropic_messages 接受工具类型 tool_search_tool_bm25_20251119
+      title: anthropic_messages 工具声明 tool_search_tool_bm25_20251119
       request:
         raw_tools:
           anthropic_messages:
@@ -221,7 +234,7 @@ expand:
               type: tool_search_tool_bm25_20251119
   - key: tool-search-tool-regex-20251119
     override:
-      title: anthropic_messages 接受工具类型 tool_search_tool_regex_20251119
+      title: anthropic_messages 工具声明 tool_search_tool_regex_20251119
       request:
         raw_tools:
           anthropic_messages:
@@ -229,7 +242,7 @@ expand:
               type: tool_search_tool_regex_20251119
   - key: mcp-toolset
     override:
-      title: anthropic_messages 接受工具类型 mcp_toolset
+      title: anthropic_messages 工具声明 mcp_toolset
       request:
         raw_tools:
           anthropic_messages:

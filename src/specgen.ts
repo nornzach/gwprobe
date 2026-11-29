@@ -1,13 +1,19 @@
-// 从官方 spec 自动生成"字段接受度探针"：每个顶层请求字段一个，每个标量枚举值一个。
-//
-// 它回答的问题很窄：这个目标是否接受（或原样转发）这个字段/取值——与直连基线对照，就能看出网关是否把它拒掉、丢掉或改写。
-// 它不证明字段"生效"（那需要语义探针），但它保证 vendor 新增的任何顶层字段都至少有一个探针碰到它：
-// 官方 spec 更新后重新运行 `gwprobe spec-gen`，新字段自动出现在 packs/auto/ 里，不需要改任何核心代码。
-import { readFileSync } from "node:fs";
+// 从官方类型生成字段/枚举请求。声明只记录本次构造的类型成员；能否接受由运行时直连基线决定。
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml, stringify } from "yaml";
 import type { Obj } from "./types.ts";
-import { readdirSync } from "node:fs";
+import { makePdf, makePng } from "./gen.ts";
+import { isObj } from "./util.ts";
+
+// Tiny decodable fixtures, selected by the MIME type actually sent on the wire.
+const MEDIA_DATA: Record<string, string> = {
+  "image/jpeg": "/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABLAAEBAAAAAAAAAAAAAAAAAAAABwEBAAAAAAAAAAAAAAAAAAAAARABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAIAAgMBIgACEQADEQD/2gAMAwEAAhEDEQA/AL+AA//Z",
+  "image/png": makePng(2, 2).toString("base64"),
+  "image/gif": "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+  "image/webp": "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoCAAIAAgA0JaQAA3AA/vuUAAA=",
+  "application/pdf": makePdf(1).toString("base64"),
+};
 
 export interface AutoField {
   /** 点号路径，如 frequency_penalty 或 generationConfig.topK */
@@ -22,7 +28,9 @@ export interface AutoField {
 
 // 硬跳过：发射会破坏请求本身（model 决定模型、stream 改变响应形态、max_tokens 模板自带）。其余字段只跳过发射、仍递归
 const SKIP_COMMON = new Set(["model", "stream", "stream_options", "max_tokens", "betas"]);
-
+const OBJECT_SCHEMA = { type: "object", properties: {}, additionalProperties: false };
+const IMAGE_URI = `data:image/png;base64,${MEDIA_DATA["image/png"]}`;
+const PDF_URI = `data:application/pdf;base64,${MEDIA_DATA["application/pdf"]}`;
 // ---------- OpenAPI（OpenAI） ----------
 
 class OpenApi {
@@ -65,7 +73,10 @@ class OpenApi {
     if (Array.isArray(cur.allOf) || cur.properties) {
       const { props, required } = this.flatten(cur);
       const o: Obj = {};
-      for (const [k, v] of Object.entries(props)) if (required.has(k)) o[k] = this.sample(v, depth + 1);
+      for (const [k, v] of Object.entries(props)) {
+        const field = this.deref(v);
+        if (!field?.readOnly && (required.has(k) || k === "type" && (field?.const !== undefined || field?.enum?.length === 1))) o[k] = this.sample(v, depth + 1);
+      }
       return o;
     }
     switch (cur.type) {
@@ -128,6 +139,7 @@ export function openaiFields(specFile: string, endpoint: string): AutoField[] {
     const { props } = api.flatten(schema);
     for (const [name, prop] of Object.entries<any>(props)) {
       if (depth === 0 && (SKIP_COMMON.has(name) || ["response_format", "text", "instructions"].includes(name))) continue;
+      if (prop.readOnly) continue;
       const path = wirePath || name;
       const cur = api.deref(prop);
       if (!cur) continue;
@@ -163,6 +175,10 @@ export function openaiFields(specFile: string, endpoint: string): AutoField[] {
         const o: Obj = {};
         for (const [k2, v2] of Object.entries(props)) if (fl.required.has(k2) && k2 !== name) o[k2] = api.sample(v2, 1);
         o[name] = val;
+        if (props.type && name !== "type" && !Object.hasOwn(o, "type")) {
+          const type = api.deref(props.type);
+          if (type?.const !== undefined || type?.enum?.length === 1) o.type = api.sample(type);
+        }
         return o;
       };
       if (inner.length) {
@@ -241,14 +257,26 @@ export function geminiFields(specFile: string): AutoField[] {
     if (variant !== undefined) f.variant = variant;
     out.push(f);
   };
-  // Discovery 没有 required 标记：父对象形状 = 叶子字段本身（其余字段留空），覆盖信息在 covers 键里。
-  // top=true 表示这个根就是 wire 顶层（GenerateContentRequest）：根部标量裸值、下钻不包装；其余根（generationConfig 等）总是包装。
+  // Shared Content/Part types must be exercised in contents; systemInstruction accepts only text.
+  const defaults: Record<string, Obj> = {
+    Content: { role: "user", parts: [{ text: "OK" }] },
+    FunctionDeclaration: { name: "lookup" },
+    FunctionCall: { name: "lookup", args: {} }, FunctionResponse: { name: "lookup", response: { result: "ok" } },
+    SafetySetting: { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
+    Blob: { mimeType: "image/png", data: MEDIA_DATA["image/png"] },
+    FunctionResponseBlob: { mimeType: "image/png", data: MEDIA_DATA["image/png"] },
+    FileData: { mimeType: "image/png", fileUri: "files/gwprobe" },
+    FileSearch: { fileSearchStoreNames: ["fileSearchStores/gwprobe"] },
+    Part: { text: "OK" },
+    ExecutableCode: { language: "PYTHON", code: "print(1 + 1)" },
+    CodeExecutionResult: { outcome: "OUTCOME_OK", output: "2" },
+  };
   const walk = (schemaName: string, wirePath: string, wrap: (inner: unknown) => unknown, lineage: Set<string>, depth: number, skip: Set<string>, top = false): void => {
     if (depth > 6) return;
     for (const [name, prop] of Object.entries<any>(schemas[schemaName]?.properties ?? {})) {
       if (depth === 0 && skip.has(name)) continue;
       const path = wirePath || name;
-      if (prop?.readOnly || /output only/i.test(String(deref(prop)?.description ?? "").slice(0, 120))) continue;
+      if (prop?.readOnly || /^\s*(?:optional\.\s*)?output only\b/i.test(String(prop.description ?? ""))) continue;
       const cur = deref(prop);
       if (!cur) continue;
       // 结构化字段：对象或有属性；数组的元素是对象
@@ -257,70 +285,116 @@ export function geminiFields(specFile: string): AutoField[] {
       else if (cur.type === "array" && cur.items?.$ref && schemas[cur.items.$ref]?.properties) struct = cur.items.$ref;
       const isArr = cur.type === "array";
       const bare = top && depth === 0;
-      if (struct && !lineage.has(struct)) {
-        walk(struct, path, (iv: unknown) => (bare ? iv : wrap({ [name]: isArr ? [iv] : iv })), new Set([...lineage, schemaName]), depth + 1, new Set(), false);
+      const enclose = (value: unknown): unknown => {
+        if (bare) return value;
+        const member = { ...defaults[schemaName], [name]: value };
+        if (schemaName === "Part" && ["inlineData", "fileData", "functionCall", "functionResponse", "executableCode", "codeExecutionResult", "toolCall", "toolResponse"].includes(name)) delete member.text;
+        if (schemaName === "FunctionCallingConfig" && name === "allowedFunctionNames") member.mode = "ANY";
+        return wrap(member);
+      };
+      if (struct && !lineage.has(struct) && Object.keys(schemas[struct].properties).length) {
+        walk(struct, path, (inner) => enclose(isArr ? [inner] : inner), new Set([...lineage, schemaName]), depth + 1, new Set());
         continue;
       }
-      const v = sample(prop);
+      const v = schemaName === "FunctionCallingConfig" && name === "allowedFunctionNames" ? ["lookup"] : defaults[schemaName]?.[name] ?? sample(prop);
       if (v === undefined) continue;
-      emit(path, bare ? v : wrap({ [name]: v }), `${schemaName}.${name}`);
-      for (const e of enumsOf(prop)) {
-        // 与 py walker 一致：第一个值也发射变体探针
-        const ev = isArr ? [e] : e;
-        emit(path, bare ? ev : wrap({ [name]: ev }), `${schemaName}.${name}=${e}`, e);
-      }
+      emit(path, enclose(v), `${schemaName}.${name}`);
+      for (const e of enumsOf(prop)) emit(path, enclose(isArr ? [e] : e), `${schemaName}.${name}=${e}`, e);
     }
   };
-  walk("GenerateContentRequest", "", (x) => x, new Set(), 0, new Set(["model", "generationConfig", "toolConfig"]), true);
+  walk("GenerateContentRequest", "", (x) => x, new Set(), 0, new Set(["model", "systemInstruction", "generationConfig", "toolConfig"]), true);
+  if (schemas.GenerateContentRequest?.properties?.systemInstruction) emit("systemInstruction", { parts: [{ text: "Reply briefly." }] }, "GenerateContentRequest.systemInstruction");
   walk("GenerationConfig", "generationConfig", (x) => x, new Set(), 0, new Set(["responseSchema", "responseJsonSchema", "_responseJsonSchema"]));
   walk("ToolConfig", "toolConfig", (x) => x, new Set(), 0, new Set());
   return out;
 }
 
-// ---------- Anthropic SDK（Python TypedDict） ----------
+// ---------- 官方 Python SDK 类型 ----------
 
 interface PyClass {
+  name: string;
+  file: string;
+  bases: string[];
   fields: { name: string; ann: string; required: boolean }[];
 }
 const balanced = (s: string) => (s.match(/[[(]/g)?.length ?? 0) <= (s.match(/[\])]/g)?.length ?? 0);
 
-// 注意：SDK 里 Source/Content 这类裸别名在多个文件重复定义且内容不同（image 的 Source 是三个图片源，document 的 Source 是文档源）。
-// 类与别名各按"文件级 + 全局"两层索引：注解解析优先用所在类的本文件别名，避免互相覆盖。
+interface PyAlias { ann: string; file: string }
 interface PyIndex {
   classes: Map<string, PyClass>;
-  aliases: Map<string, string>;
-  /** class 名 → 定义它的文件名（无扩展名） */
-  classFile: Map<string, string>;
-  /** `文件/别名` → 表达式 */
-  fileAliases: Map<string, string>;
+  aliases: Map<string, PyAlias>;
+  localClasses: Map<string, PyClass>;
+  localAliases: Map<string, PyAlias>;
+  imports: Map<string, [file: string, name: string]>;
+}
+
+function pyArgs(expr: string): string[] {
+  const parts: string[] = [];
+  let depth = 0, start = 0, quote = "";
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "[" || ch === "(") depth++;
+    else if (ch === "]" || ch === ")") depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = expr.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
 }
 
 function loadPy(dirs: string[]): PyIndex {
   const classes = new Map<string, PyClass>();
-  const aliases = new Map<string, string>();
-  const classFile = new Map<string, string>();
-  const fileAliases = new Map<string, string>();
+  const aliases = new Map<string, PyAlias>();
+  const localClasses = new Map<string, PyClass>();
+  const localAliases = new Map<string, PyAlias>();
+  const imports = new Map<string, [string, string]>();
   for (const d of dirs) {
+    const sourceDir = d.replace(/[/\\]$/, "");
     for (const f of readdirSync(d).filter((n) => n.endsWith(".py"))) {
-      const fileKey = `${d}/${f.replace(/\.py$/, "")}`;
+      const fileKey = join(sourceDir, f.replace(/\.py$/, ""));
       const src = readFileSync(join(d, f), "utf8").replace(/"""[\s\S]*?"""/g, '""');
       const lines = src.split("\n");
       let cur: PyClass | null = null;
+      let modelClass = false, allRequired = false;
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
-        const cm = /^class (\w+)\(/.exec(line);
+        const im = /^from (\.+)([\w.]+) import (.*)$/.exec(line);
+        if (im) {
+          let imported = im[3]!;
+          while (!balanced(imported) && i + 1 < lines.length) imported += ` ${lines[++i]!.trim()}`;
+          const target = join(sourceDir, "../".repeat(im[1]!.length - 1), im[2]!.replaceAll(".", "/"));
+          // The vendored OpenAI snapshot stores common SDK files in shared_params.
+          const module = target.includes("openai-sdk-types/") ? target.replace("/shared/", "/shared_params/") : target;
+          for (const spec of pyArgs(imported.replace(/^\((.*)\)$/, "$1"))) {
+            const [name, local = name] = spec.split(/\s+as\s+/);
+            if (name && local) imports.set(`${fileKey}/${local}`, [module, name]);
+          }
+        }
+        const cm = /^class (\w+)\(([^)]*)\)/.exec(line);
         if (cm) {
-          cur = { fields: [] };
-          classes.set(cm[1]!, cur);
-          classFile.set(cm[1]!, fileKey);
+          const name = cm[1]!;
+          const bases = pyArgs(cm[2]!);
+          modelClass = bases.includes("BaseModel");
+          allRequired = bases.includes("TypedDict") && !bases.includes("total=False");
+          cur = { name, file: fileKey, bases, fields: [] };
+          classes.set(name, cur);
+          localClasses.set(`${fileKey}/${name}`, cur);
           continue;
         }
         const am = /^(\w+)\s*:\s*TypeAlias\s*=\s*(.*)$/.exec(line);
         if (am) {
           let e = am[2]!;
           while (!balanced(e) && i + 1 < lines.length) e += ` ${lines[++i]!.trim()}`;
-          aliases.set(am[1]!, e);
-          fileAliases.set(`${fileKey}/${am[1]!}`, e);
+          const alias = { ann: e, file: fileKey };
+          aliases.set(am[1]!, alias);
+          localAliases.set(`${fileKey}/${am[1]!}`, alias);
           cur = null;
           continue;
         }
@@ -329,85 +403,134 @@ function loadPy(dirs: string[]): PyIndex {
         if (cur && fm) {
           let a = fm[2]!;
           while (!balanced(a) && i + 1 < lines.length) a += ` ${lines[++i]!.trim()}`;
-          cur.fields.push({ name: fm[1]!, ann: a, required: /^Required\[/.test(a) });
+          const defaultAt = a.search(/\s+=\s+/);
+          const ann = (defaultAt < 0 ? a : a.slice(0, defaultAt)).replace(/\s+#.*$/, "");
+          const requiredAnn = ann.startsWith("Annotated[") ? pyArgs(ann.slice(10, -1))[0] ?? ann : ann;
+          cur.fields.push({ name: fm[1]!, ann, required: /^Required\[/.test(requiredAnn) || !/^NotRequired\[/.test(requiredAnn) && (allRequired || modelClass && defaultAt < 0) });
         }
       }
     }
   }
-  return { classes, aliases, classFile, fileAliases };
+  return { classes, aliases, localClasses, localAliases, imports };
 }
 
 function pySampler(sdkDirs: string[]) {
-  const idx = loadPy(sdkDirs);
-  const { classes, aliases } = idx;
-  const unwrap = (a: string) => a.replace(/^Required\[(.*)\]$/, "$1");
-  const literals = (a: string) => [...a.matchAll(/Literal\[([^\]]*)\]/g)].flatMap((m) => [...m[1]!.matchAll(/"([^"]*)"|'([^']*)'/g)].map((x) => x[1] ?? x[2] ?? ""));
-  /** 别名解析：fromClass 所在文件里有同名别名时优先（image 的 Source ≠ document 的 Source） */
-  const aliasOf = (name: string, fromClass?: string): string | undefined => {
-    if (fromClass) {
-      const local = idx.fileAliases.get(`${idx.classFile.get(fromClass)}/${name}`);
-      if (local) return local;
-    }
-    return aliases.get(name);
+  const { classes, aliases, localClasses, localAliases, imports } = loadPy(sdkDirs);
+  const literals = (ann: string): string[] => [...ann.matchAll(/Literal\[([^\]]*)\]/g)].flatMap((m) => [...m[1]!.matchAll(/"([^"]*)"|'([^']*)'/g)].map((x) => x[1] ?? x[2] ?? ""));
+  const aliasOf = (name: string, file?: string, depth = 0): PyAlias | undefined => {
+    if (!file) return aliases.get(name);
+    if (depth > 12) return undefined;
+    const key = `${file}/${name}`;
+    const imported = imports.get(key);
+    return localAliases.get(key) ?? (imported ? aliasOf(imported[1], imported[0], depth + 1) : undefined);
   };
-  const sample = (ann: string, depth = 0, fromClass?: string): unknown => {
-    const a = unwrap(ann).trim();
-    if (depth > 4) return undefined;
-    const lits = literals(a);
-    if (lits.length && /^(Optional\[)?Literal\[/.test(a)) return lits[0];
-    if (/^Optional\[(.*)\]$/.test(a)) return sample(/^Optional\[(.*)\]$/.exec(a)![1]!, depth + 1, fromClass);
-    const un = /^Union\[(.*)\]$/.exec(a);
-    if (un) {
-      // 取第一个能展开的成员（按顶层逗号切分）
-      let d = 0, cur = "";
-      const parts: string[] = [];
-      for (const c of un[1]!) {
-        if (c === "[") d++;
-        if (c === "]") d--;
-        if (c === "," && d === 0) { parts.push(cur.trim()); cur = ""; } else cur += c;
-      }
-      parts.push(cur.trim());
-      for (const p of parts) {
-        const v = sample(p, depth + 1, fromClass);
-        if (v !== undefined) return v;
-      }
-      return undefined;
+  const classOf = (name: string, file?: string, depth = 0): PyClass | undefined => {
+    if (!file) return classes.get(name);
+    if (depth > 12) return undefined;
+    const key = `${file}/${name}`;
+    const imported = imports.get(key);
+    return localClasses.get(key) ?? (imported ? classOf(imported[1], imported[0], depth + 1) : undefined);
+  };
+  const fieldsOf = (c: PyClass, depth = 0): PyClass["fields"] => {
+    if (depth > 8) return c.fields;
+    return [...c.bases.flatMap((b) => {
+      const base = classOf(b, c.file);
+      return base ? fieldsOf(base, depth + 1) : [];
+    }), ...c.fields];
+  };
+  const array = /^(?:Iterable|List|list|Sequence|SequenceNotStr)$/;
+  const members = (ann: string, file: string, depth = 0, arr = false): { cls: PyClass; arr: boolean }[] => {
+    if (depth > 16) return [];
+    const a = ann.trim();
+    const g = /^(\w+)\[(.*)\]$/.exec(a);
+    if (g) {
+      const args = pyArgs(g[2]!);
+      const kind = g[1]!;
+      if (kind === "Union") return args.flatMap((arg) => members(arg, file, depth + 1, arr));
+      if (["Required", "NotRequired", "Optional", "Annotated"].includes(kind) || array.test(kind)) return members(args[0] ?? "", file, depth + 1, arr || array.test(kind));
+      return [];
     }
-    if (/^(Iterable|List|Sequence|SequenceNotStr)\[(.*)\]$/.test(a)) {
-      const inner = /^[A-Za-z]+\[(.*)\]$/.exec(a)![1]!;
-      const v = sample(inner, depth + 1, fromClass);
-      return v === undefined ? [] : [v];
+    const cls = classOf(a, file);
+    if (cls) return [{ cls, arr }];
+    const alias = aliasOf(a, file);
+    return alias ? members(alias.ann, alias.file, depth + 1, arr) : [];
+  };
+  const literalMembers = (ann: string, file: string, depth = 0, arr = false): { value: string; arr: boolean }[] => {
+    if (depth > 16) return [];
+    const a = ann.trim();
+    const g = /^(\w+)\[(.*)\]$/.exec(a);
+    if (g) {
+      const args = pyArgs(g[2]!);
+      const kind = g[1]!;
+      if (kind === "Literal") return literals(a).map((value) => ({ value, arr }));
+      if (kind === "Union") return args.flatMap((arg) => literalMembers(arg, file, depth + 1, arr));
+      if (["Required", "NotRequired", "Optional", "Annotated"].includes(kind) || array.test(kind)) return literalMembers(args[0] ?? "", file, depth + 1, arr || array.test(kind));
+      return [];
+    }
+    const alias = aliasOf(a, file);
+    return alias ? literalMembers(alias.ann, alias.file, depth + 1, arr) : [];
+  };
+  const sample = (ann: string, file: string, depth = 0): unknown => {
+    if (depth > 18) return undefined;
+    const a = ann.trim();
+    const g = /^(\w+)\[(.*)\]$/.exec(a);
+    if (g) {
+      const args = pyArgs(g[2]!);
+      const kind = g[1]!;
+      const first = () => sample(args[0] ?? "", file, depth + 1);
+      if (kind === "Literal") {
+        const value = args[0] ?? "";
+        if (/^["']/.test(value)) return value.slice(1, -1);
+        if (value === "True" || value === "False") return value === "True";
+        if (value === "None") return null;
+        return value && Number.isFinite(Number(value)) ? Number(value) : undefined;
+      }
+      if (kind === "Union") {
+        for (const arg of args) {
+          const value = sample(arg, file, depth + 1);
+          if (value !== undefined) return value;
+        }
+        return undefined;
+      }
+      if (kind === "Optional") return first() ?? null;
+      if (["Required", "NotRequired", "Annotated"].includes(kind)) return first();
+      if (array.test(kind)) {
+        const value = first();
+        return value === undefined ? [] : [value];
+      }
     }
     if (a === "str") return "gwprobe";
     if (a === "int") return 1;
     if (a === "float") return 0.5;
     if (a === "bool") return true;
-    if (/^Dict\[|^object$|^Dict$/.test(a)) return {};
-    const al = aliasOf(a, fromClass);
-    if (al) return sample(al, depth + 1, fromClass);
-    const c = classes.get(a);
-    if (c) {
-      const o: Obj = {};
-      for (const f of c.fields) if (f.required) o[f.name] = sample(f.ann, depth + 1, a);
-      return o;
-    }
-    return undefined;
+    if (/^(?:Dict|dict|Mapping)\[|^(?:object|Dict|dict|Any)$/.test(a)) return {};
+    const alias = aliasOf(a, file);
+    if (alias) return sample(alias.ann, alias.file, depth + 1);
+    const c = classOf(a, file);
+    return c ? sampleAs(c, undefined, undefined, depth + 1) : undefined;
   };
-  return { classes, aliases, sample, literals, unwrap, aliasOf };
+  const sampleAs = (c: PyClass, name?: string, value?: unknown, depth = 0): Obj => {
+    const fields = fieldsOf(c);
+    const o: Obj = {};
+    for (const f of fields) {
+      if (f.name === name) continue;
+      if (f.required || f.name === "type" && literalMembers(f.ann, c.file).length === 1) o[f.name] = sample(f.ann, c.file, depth + 1);
+    }
+    if (name !== undefined) o[name] = value;
+    return o;
+  };
+  return { classes, aliases, sample, sampleAs, members, literalMembers, fieldsOf };
 }
 
 /** 联合类型（如 ToolUnionParam）的每个成员各生成一个只含必填字段的样例 */
 export function unionVariants(sdkDirs: string[], alias: string): { name: string; value: Obj }[] {
-  const { classes, aliases, sample } = pySampler(sdkDirs);
+  const { aliases, members, sampleAs } = pySampler(sdkDirs);
   const out: { name: string; value: Obj }[] = [];
   const expr = aliases.get(alias);
   if (!expr) throw new Error(`alias ${alias} not found`);
-  for (const id of [...new Set([...expr.matchAll(/\b([A-Z][A-Za-z0-9_]+)\b/g)].map((m) => m[1]!))]) {
-    const c = classes.get(id);
-    if (!c) continue;
-    const o: Obj = {};
-    for (const f of c.fields) if (f.required) o[f.name] = sample(f.ann, 1);
-    if (typeof o.type === "string") out.push({ name: id, value: o });
+  for (const { cls } of members(expr.ann, expr.file)) {
+    const value = sampleAs(cls);
+    if (typeof value.type === "string") out.push({ name: cls.name, value });
   }
   return out;
 }
@@ -415,128 +538,69 @@ export function unionVariants(sdkDirs: string[], alias: string): { name: string;
 // 沿 TypedDict 递归生成接受度探针：每个字段（含嵌套）一个探针；嵌套叶子的探针值按"叶子所在的精确成员类"构造，
 // 联合类型歧义被消解（下钻进每个成员类时，父结构用该成员类自己的必填形状）。wrap 续传把外层包装累积下去。
 export function anthropicFields(sdkDirs: string[], root = "MessageCreateParamsBase"): { fields: AutoField[]; betas: string[] } {
-  const { classes, aliases, sample, literals, unwrap, aliasOf } = pySampler(sdkDirs);
-  if (!classes.get(root)) throw new Error(`class ${root} not found in ${sdkDirs.join(", ")}`);
+  const { classes, aliases, sample, sampleAs, members, literalMembers, fieldsOf } = pySampler(sdkDirs);
+  const rootClass = classes.get(root);
+  if (!rootClass) throw new Error(`class ${root} not found in ${sdkDirs.join(", ")}`);
   const out: AutoField[] = [];
-  const emitted = new Set<string>();
-  const identsOf = (s: string) => [...new Set([...s.matchAll(/\b([A-Z][A-Za-z0-9_]+)\b/g)].map((m) => m[1]!))];
-  // 注解 → 成员类名（递归解别名，剥掉外层容器与 Required/Optional）
-  const classesOf = (ann: string, depth = 0, fromClass?: string): string[] => {
-    if (depth > 6) return [];
-    const a = unwrap(ann).trim().replace(/^Optional\[(.*)\]$/, "$1");
-    const out: string[] = [];
-    for (const id of identsOf(a)) {
-      if (classes.has(id)) out.push(id);
-      else {
-        const al = aliasOf(id, fromClass);
-        if (al) out.push(...classesOf(al, depth + 1, fromClass));
-      }
-    }
-    const uniq = [...new Set(out)];
-    return uniq.filter((n) => n.startsWith("Beta") || !uniq.includes(`Beta${n}`));
-  };
-  // Literal 可能藏在别名里（SequenceNotStr[SafetyPolicy] 之类）：解析别名后再取字面量
-  const resolveLits = (ann: string, d = 0, fromClass?: string): string[] => {
-    if (d > 4) return [];
-    const direct = literals(ann);
-    if (direct.length) return direct;
-    const out: string[] = [];
-    for (const id of identsOf(ann)) {
-      const al = aliasOf(id, fromClass);
-      if (al) out.push(...resolveLits(al, d + 1, fromClass));
-    }
-    return [...new Set(out)];
-  };
-  // 别名递归展开后的数组性判断：content: BetaMessageContentParam 这类别名内部才有 Iterable[...]
-  const expandAliases = (ann: string, d = 0, fromClass?: string): string => {
-    if (d > 5) return ann;
-    return ann.replace(/\b([A-Z][A-Za-z0-9_]+)\b/g, (m) => {
-      const al = aliasOf(m, fromClass);
-      return al ? ` ${expandAliases(al, d + 1, fromClass)} ` : m;
-    });
-  };
-  const CONTAINER = /\b(Iterable|List|Sequence|SequenceNotStr)\[/;
-  // 目标类在展开式里是否出现在容器内（下钻成员用）；无目标类时退化为"是否有容器"（标量叶子用）
-  const arrFor = (ann: string, clsTarget?: string, fromClass?: string): boolean => {
-    const ex = expandAliases(unwrap(ann).trim().replace(/^Optional\[(.*)\]$/, "$1"), 0, fromClass);
-    const cont = ex.search(CONTAINER);
-    if (cont < 0) return false;
-    if (!clsTarget) return true;
-    const pos = ex.indexOf(clsTarget);
-    return pos < 0 ? true : pos > cont;
-  };
-  const sampleAs = (clsName: string): Obj => {
-    const o: Obj = {};
-    for (const cf of classes.get(clsName)?.fields ?? []) if (cf.required) o[cf.name] = sample(cf.ann, 1, clsName);
-    return o;
-  };
-  // 请求面是 GA + beta 的并集：SDK 里 beta 字段在 Beta<root> 子类中，合并进 root 再下钻（beta 同名字段优先）
-  const betaRoot = classes.get(`Beta${root}`);
-  if (betaRoot) {
-    const gaFields = classes.get(root)?.fields ?? [];
-    const betaNames = new Set(betaRoot.fields.map((f) => f.name));
-    classes.set(root, { fields: [...betaRoot.fields, ...gaFields.filter((f) => !betaNames.has(f.name))] });
+  const emitted = new Map<string, { index: number; rank: number }>();
+  function fillMedia(node: unknown): void {
+    if (!node || typeof node !== "object") return;
+    const obj = node as Obj;
+    if (obj.type === "base64" && Object.hasOwn(MEDIA_DATA, obj.media_type)) obj.data = MEDIA_DATA[obj.media_type];
+    else for (const value of Object.values(obj)) fillMedia(value);
   }
-  const SKIP_TYPE_VARIANT = (clsName: string, fname: string) => fname === "type" && classes.get(clsName)?.fields.some((x) => x.name === "type" && literals(x.ann).length === 1);
+  const discriminator = (cls: PyClass) => {
+    const type = fieldsOf(cls).find((f) => f.name === "type");
+    return type ? literalMembers(type.ann, cls.file).map((m) => m.value) : [];
+  };
   const emit = (path: string, val: unknown, cover: string, variant?: string) => {
     const dk = `${cover}|${variant ?? ""}`;
-    if (emitted.has(dk)) return;
-    emitted.add(dk);
+    // Prefer native request fields to the same leaf inside a replay or a fallback model.
+    const first = root === "MessageCreateParamsBase" && path === "messages" && Array.isArray(val) ? val[0]?.content?.[0] : undefined;
+    const rank = root !== "MessageCreateParamsBase" || ["tools", "thinking", "output_config"].includes(path) ? 0 : first?.type === "compaction" ? 2 : 1;
+    const previous = emitted.get(dk);
+    if (previous && previous.rank <= rank) return;
+    fillMedia(val);
     const f: AutoField = { path, value: val, covers: [cover] };
     if (variant !== undefined) f.variant = variant;
-    out.push(f);
+    if (previous) out[previous.index] = f;
+    else out.push(f);
+    emitted.set(dk, { index: previous?.index ?? out.length - 1, rank });
   };
   /** 递归下降。wrap 把"叶子所在类的对象如何变成 wire 值"一路传下去；lineage 防循环。
       深度 0 特殊：标量叶子直接是 wire 值（不包进 root）；下钻时 root 不参与包装（c1 的对象本身就是 wire 值）。 */
-  const walk = (clsName: string, wirePath: string, wrap: (inner: unknown) => unknown, lineage: Set<string>, depth: number): void => {
-    const cls = classes.get(clsName);
-    if (!cls || depth > 6) return;
-    for (const f of cls.fields) {
+  const walk = (cls: PyClass, wirePath: string, wrap: (inner: unknown) => unknown, lineage: Set<PyClass>, depth: number): void => {
+    if (depth > 6) return;
+    const clsName = cls.name;
+    for (const f of fieldsOf(cls)) {
       if (depth === 0 && (SKIP_COMMON.has(f.name) || ["response_format", "text", "instructions", "functions", "function_call", "prompt"].includes(f.name))) continue;
       const path = wirePath || f.name;
-      const members = classesOf(f.ann, 0, clsName);
-      // 递归进结构化字段：叶子 probes 在递归里发射
-      const inner = members.filter((m) => !lineage.has(m));
+      const inner = members(f.ann, cls.file).filter((m) => !lineage.has(m.cls));
       if (inner.length) {
-        for (const mc of inner) {
-          const arr = arrFor(f.ann, mc, clsName);
+        for (const { cls: mc, arr } of inner) {
           const step = depth === 0
             ? (iv: unknown) => (arr ? [iv] : iv)
-            : (iv: unknown) => wrap(pin(clsName, f, arr ? [iv] : iv));
-          walk(mc, path, step, new Set([...lineage, clsName]), depth + 1);
-          // 判别字段的枚举叶子：使用这个成员类就必须带它的 type 字面量，结构探针本身就是该枚举取值的覆盖
-          const tf = classes.get(mc)?.fields.find((x) => x.name === "type");
-          const tv = tf ? literals(tf.ann) : [];
-          if (tv.length === 1) emit(path, step(sampleAs(mc)), `${mc}.type=${tv[0]}`, tv[0]);
+            : (iv: unknown) => wrap(sampleAs(cls, f.name, arr ? [iv] : iv));
+          walk(mc, path, step, new Set([...lineage, cls]), depth + 1);
+          const tv = discriminator(mc);
+          if (tv.length === 1) emit(path, step({ ...sampleAs(mc), type: tv[0] }), `${mc.name}.type=${tv[0]}`, tv[0]);
         }
         continue; // 结构字段本身的"被接受"由其叶子的探针承担
       }
       // 标量 / 自由对象 / 纯枚举：根部是裸值（root 即 wire 顶层），深处是 pin 链包出来的对象
-      const v = sample(f.ann, 1, clsName);
+      const v = sample(f.ann, cls.file);
       if (v === undefined) continue;
-      emit(path, depth === 0 ? v : wrap(pin(clsName, f, v)), `${clsName}.${f.name}`);
-      if (SKIP_TYPE_VARIANT(clsName, f.name)) continue;
-      const lits = resolveLits(f.ann, 0, clsName);
-      const isArr = arrFor(f.ann, undefined, clsName);
-      for (const e of lits) {
-        if (e === null || e === undefined) continue;
-        const ev = isArr ? [e] : e;
-        // 第一个值也要变体探针：基础探针的 sample 可能因 union 选了别的成员而不是合法形状，变体才是精确覆盖
-        emit(path, depth === 0 ? ev : wrap(pin(clsName, f, ev)), `${clsName}.${f.name}=${e}`, e);
+      emit(path, depth === 0 ? v : wrap(sampleAs(cls, f.name, v)), `${clsName}.${f.name}`);
+      if (f.name === "type" && discriminator(cls).length === 1) continue;
+      for (const { value, arr } of literalMembers(f.ann, cls.file)) {
+        const ev = arr ? [value] : value;
+        emit(path, depth === 0 ? ev : wrap(sampleAs(cls, f.name, ev)), `${clsName}.${f.name}=${value}`, value);
       }
     }
   };
-  const pin = (clsName: string, f: { name: string }, val: unknown): Obj => {
-    const o: Obj = {};
-    // 必填形状排除字段自身：pin 会用目标值覆盖它，带上 sample 的旧值只会掩盖 union 成员选择错误
-    for (const cf of classes.get(clsName)?.fields ?? []) if (cf.required && cf.name !== f.name) o[cf.name] = sample(cf.ann, 1, clsName);
-    o[f.name] = val;
-    return o;
-  };
-  walk(root, "", (x) => x as Obj, new Set(), 0);
-  // beta 头名：AnthropicBetaParam 的字面量
-  const beta = aliases.get("AnthropicBetaParam") ?? "";
-  return { fields: out, betas: [...new Set(literals(beta))] };
+  walk(rootClass, "", (x) => x, new Set(), 0);
+  const beta = aliases.get("AnthropicBetaParam");
+  return { fields: out, betas: beta ? [...new Set(literalMembers(beta.ann, beta.file).map((m) => m.value))] : [] };
 }
 
 // ---------- 输出 ----------
@@ -551,6 +615,197 @@ function setPath(root: Obj, path: string, value: unknown): Obj {
   return root;
 }
 
+// 这些是原生协议的最小搭配。真实资源、服务端签名及访问权限不能用样例补齐。
+function completeAutoFixture(protocol: string, body: Obj): Obj {
+  const overrides: Obj = {};
+  const lookup = "gwprobe";
+  const openaiFunction = (name: string) => protocol === "openai_chat"
+    ? { type: "function", function: { name, parameters: OBJECT_SCHEMA } }
+    : { type: "function", name, parameters: OBJECT_SCHEMA, strict: false };
+  const anthFunction = (name: string) => ({ name, input_schema: OBJECT_SCHEMA });
+
+  if (protocol === "anthropic_messages") {
+    if (body.output_config?.format?.type === "json_schema" && !body.output_config.format.schema?.type) {
+      body.output_config.format.schema = OBJECT_SCHEMA;
+    }
+    const taskBudget = body.output_config?.task_budget;
+    if (taskBudget?.type === "tokens") {
+      taskBudget.total = Math.max(20_000, taskBudget.total ?? 20_000);
+      overrides.headers = { [protocol]: { "anthropic-beta": "task-budgets-2026-03-13" } };
+    }
+    if (body.thinking?.type === "enabled") {
+      body.thinking.budget_tokens = Math.max(1024, body.thinking.budget_tokens ?? 1024);
+      overrides.request = { max_tokens: body.thinking.budget_tokens + 256 };
+    }
+    if (body.tool_choice && body.tool_choice.type !== "none") body.tools ??= [anthFunction(body.tool_choice.name ?? lookup)];
+    for (const t of body.tools ?? []) {
+      if ((t.type === "custom" || t.type === undefined) && isObj(t.input_schema)) {
+        if (Array.isArray(t.input_schema.required)) {
+          t.input_schema.properties ??= {};
+          for (const key of t.input_schema.required) t.input_schema.properties[key] ??= { type: "string" };
+        }
+        if (t.strict) {
+          t.input_schema.additionalProperties = false;
+          t.input_schema.properties ??= {};
+        }
+      }
+      if (t.type === "web_fetch_20250910") overrides.headers = { [protocol]: { "anthropic-beta": "web-fetch-2025-09-10" } };
+    }
+    const message = body.messages?.[0];
+    const block = Array.isArray(message?.content) ? message.content[0] : undefined;
+    if (message) {
+      const user = { role: "user", content: "Reply OK." };
+      const blockType = block?.type ?? "";
+      if (message.role === "system") {
+        message.content ??= "Reply briefly.";
+        body.messages = [user, message];
+      } else if (blockType === "tool_result") {
+        const id = block.tool_use_id === "gwprobe" ? "toolu_gwprobe" : block.tool_use_id;
+        block.tool_use_id = id;
+        body.tools ??= [anthFunction(lookup)];
+        message.role = "user";
+        body.messages = [user, { role: "assistant", content: [{ type: "tool_use", id, name: lookup, input: {} }] }, message];
+      } else if (blockType === "tool_use") {
+        if (block.id === "gwprobe") block.id = "toolu_gwprobe";
+        body.tools ??= [anthFunction(block.name ?? lookup)];
+        message.role = "assistant";
+        body.messages = [user, message, { role: "user", content: [{ type: "tool_result", tool_use_id: block.id, content: "OK" }] }];
+      } else if (blockType === "compaction") {
+        message.role = "assistant";
+        body.messages = [message, { ...user, content: "Continue." }];
+      } else if (message.role === "assistant" || /^(?:thinking|redacted_thinking|server_tool_use|mcp_tool_use|.*_tool_result)$/.test(blockType)) {
+        message.role = "assistant";
+        body.messages = [user, message, { ...user, content: "Continue." }];
+      }
+    }
+    const media = (v: unknown): void => {
+      if (Array.isArray(v)) return v.forEach(media);
+      if (!isObj(v)) return;
+      if (v.type === "image" && v.source?.type === "url") v.source.url = "https://platform.claude.com/docs/images/vision-example.jpg";
+      if (v.type === "document" && v.source?.type === "url") v.source.url = "https://assets.anthropic.com/m/1cd9d098ac3e6467/original/Claude-3-Model-Card-October-Addendum.pdf";
+      Object.values(v).forEach(media);
+    };
+    if (body.messages) media(body.messages);
+  }
+
+  if (protocol === "openai_chat" || protocol === "openai_responses") {
+    const chat = protocol === "openai_chat";
+    if (chat && body.top_logprobs != null) body.logprobs = true;
+    if (chat && (body.audio || body.modalities?.includes("audio"))) {
+      body.modalities = ["text", "audio"];
+      body.audio = { format: "wav", voice: "alloy", ...body.audio };
+    }
+    if (!chat && body.max_output_tokens != null) body.max_output_tokens = Math.max(16, body.max_output_tokens);
+    if (body.stream_options && !chat) body.stream = true;
+    if (body.function_call && body.function_call !== "none") body.functions ??= [{ name: body.function_call.name ?? lookup, parameters: OBJECT_SCHEMA }];
+    if (body.tool_choice && body.tool_choice !== "none") {
+      const choice = body.tool_choice;
+      if (choice.type === "allowed_tools") {
+        const config = chat ? choice.allowed_tools : choice;
+        config.tools = [chat ? { type: "function", function: { name: lookup } } : { type: "function", name: lookup }];
+        body.tools ??= [openaiFunction(lookup)];
+      } else if (choice.type === "custom") {
+        const name = choice.name ?? choice.custom?.name ?? lookup;
+        body.tools ??= [chat ? { type: "custom", custom: { name } } : { type: "custom", name }];
+      } else if (typeof choice === "string" || choice.type === "function") {
+        body.tools ??= [openaiFunction(choice.name ?? choice.function?.name ?? lookup)];
+      } else if (!chat && ["web_search_preview", "web_search_preview_2025_03_11", "computer", "image_generation", "apply_patch", "shell", "programmatic_tool_calling"].includes(choice.type)) {
+        body.tools ??= [{ type: choice.type }];
+      } else if (!chat && choice.type === "computer_use_preview") {
+        body.tools ??= [{ type: choice.type, display_width: 800, display_height: 600, environment: "browser" }];
+      } else if (!chat && choice.type === "code_interpreter") {
+        body.tools ??= [{ type: choice.type, container: { type: "auto" } }];
+      } else if (!chat && choice.type === "file_search") {
+        body.tools ??= [{ type: choice.type, vector_store_ids: ["vs_gwprobe"] }];
+      } else if (!chat && choice.type === "mcp") {
+        body.tools ??= [{ type: choice.type, server_label: choice.server_label ?? lookup }];
+      }
+    }
+    for (const tool of body.tools ?? []) {
+      const fn = chat ? tool.function : tool;
+      if (tool.type === "function" && fn) {
+        if (fn.strict && !fn.parameters?.type) fn.parameters = OBJECT_SCHEMA;
+        if (!chat) { fn.parameters ??= OBJECT_SCHEMA; fn.strict ??= false; }
+      }
+      if (tool.type === "code_interpreter" && tool.container === "gwprobe") tool.container = { type: "auto" };
+    }
+    const messages = chat ? body.messages : body.input;
+    if (Array.isArray(messages)) {
+      for (const m of messages) {
+        if (m.function_call?.arguments === "gwprobe") m.function_call.arguments = "{}";
+        if (m.type === "function_call" && m.arguments === "gwprobe") m.arguments = "{}";
+        for (const tc of m.tool_calls ?? []) if (tc.function?.arguments === "gwprobe") tc.function.arguments = "{}";
+        for (const c of Array.isArray(m.content) ? m.content : []) {
+          if (c.type === "image_url" && c.image_url) c.image_url.url = IMAGE_URI;
+          if (c.type === "input_image" && !c.file_id) c.image_url = IMAGE_URI;
+          if (c.type === "file" && c.file && !c.file.file_id) c.file = { filename: "demo.pdf", ...c.file, file_data: PDF_URI };
+          if (c.type === "input_file" && !c.file_id && !c.file_url) { c.filename ??= "demo.pdf"; c.file_data = PDF_URI; }
+        }
+      }
+      if (chat) {
+        const m = messages[0];
+        const prompt = { role: "user", content: "Reply OK." };
+        if (m?.role === "tool") {
+          body.tools ??= [openaiFunction(lookup)];
+          body.messages = [prompt, { role: "assistant", tool_calls: [{ id: m.tool_call_id, type: "function", function: { name: lookup, arguments: "{}" } }] }, m];
+        } else if (m?.role === "assistant" && m.tool_calls?.length) {
+          body.tools ??= m.tool_calls.map((c: Obj) => c.type === "custom" ? { type: "custom", custom: { name: c.custom?.name ?? lookup } } : openaiFunction(c.function?.name ?? lookup));
+          body.messages = [prompt, m, ...m.tool_calls.map((c: Obj) => ({ role: "tool", tool_call_id: c.id, content: "OK" }))];
+        } else if (m?.role === "assistant" && m.function_call) {
+          body.functions ??= [{ name: m.function_call.name, parameters: OBJECT_SCHEMA }];
+          body.messages = [prompt, m, { role: "function", name: m.function_call.name, content: "OK" }];
+        } else if (m?.role === "assistant" || ["system", "developer"].includes(m?.role)) {
+          if (m.role === "assistant") m.content ??= "OK";
+          body.messages = m.role === "assistant" ? [prompt, m, { ...prompt, content: "Continue." }] : [m, prompt];
+        } else if (m?.role === "function") {
+          body.functions ??= [{ name: m.name, parameters: OBJECT_SCHEMA }];
+          body.messages = [prompt, { role: "assistant", function_call: { name: m.name, arguments: "{}" } }, m];
+        }
+      } else {
+        const item = messages[0];
+        if (item?.type === "function_call_output") {
+          item.call_id ??= "call_gwprobe";
+          body.tools ??= [openaiFunction(item.name ?? lookup)];
+          body.input = [{ role: "user", content: "Look up a demonstration value." }, { type: "function_call", call_id: item.call_id, name: item.name ?? lookup, arguments: "{}" }, item];
+        } else if (item?.type === "custom_tool_call_output") {
+          body.tools ??= [{ type: "custom", name: lookup }];
+          body.input = [{ role: "user", content: "Look up a demonstration value." }, { type: "custom_tool_call", call_id: item.call_id, name: lookup, input: "OK" }, item];
+        }
+      }
+    }
+  }
+
+  if (protocol === "gemini_generate") {
+    const describeFunction = (name: string) => ({ name, description: "Look up a demonstration value." });
+    const config = body.generationConfig;
+    if (config?.logprobs != null) config.responseLogprobs = true;
+    if (config?.responseMimeType === "gwprobe") config.responseMimeType = "text/plain";
+    if (body.toolConfig?.functionCallingConfig) body.tools = [{ functionDeclarations: [describeFunction("lookup")] }];
+    if (Array.isArray(body.contents)) {
+      const content = body.contents[0];
+      const part = content?.parts?.[0];
+      const prompt = { role: "user", parts: [{ text: "Look up a demonstration value." }] };
+      if (part?.functionCall) {
+        const { name, id } = part.functionCall;
+        body.contents = [prompt, { ...content, role: "model" }, { role: "user", parts: [{ functionResponse: { name, id, response: { ok: true } } }] }];
+        body.tools ??= [{ functionDeclarations: [describeFunction(name)] }];
+      } else if (part?.functionResponse) {
+        const { name, id } = part.functionResponse;
+        body.contents = [prompt, { role: "model", parts: [{ functionCall: { name, id, args: {} } }] }, content];
+        body.tools ??= [{ functionDeclarations: [describeFunction(name)] }];
+      } else if (part?.executableCode || part?.codeExecutionResult || part?.toolCall || part?.toolResponse) {
+        body.contents = [prompt, { ...content, role: "model" }, { role: "user", parts: [{ text: "Continue." }] }];
+      }
+    }
+    for (const tool of body.tools ?? []) {
+      for (const decl of tool.functionDeclarations ?? []) decl.description ??= "Look up a demonstration value.";
+      if (Array.isArray(tool.mcpServers)) continue;
+      if (isObj(tool.mcpServers)) tool.mcpServers = [tool.mcpServers];
+    }
+  }
+  return overrides;
+}
+
 /** 生成一个 `expand:` 探针模板（一个文件 = 一个协议的全部字段探针） */
 export function renderProbeFile(opts: { prefix: string; protocol: string; vendor: string; spec: string; fields: AutoField[]; content?: string; note?: string }): string {
   const seen = new Set<string>();
@@ -561,12 +816,14 @@ export function renderProbeFile(opts: { prefix: string; protocol: string; vendor
     let key = slug(f.variant && !cover.endsWith(`=${f.variant}`) ? `${cover}-${f.variant}` : cover);
     if (seen.has(key)) key = `${key}-${seen.size}`;
     seen.add(key);
-    const title = `${opts.protocol} 接受 ${cover}`;
+    const title = `${opts.protocol} 字段探测 ${cover}`;
     const covers = f.covers?.length ? f.covers.map((c) => `${opts.vendor}|${c}`) : undefined;
     // header:<名> 表示这是请求头而不是 body 字段（例如 anthropic-beta）；空 path 表示在 body 顶层深合并
     const hdr = f.path.startsWith("header:") ? f.path.slice(7) : undefined;
     const body = hdr ? undefined : f.path ? setPath({}, f.path, f.value) : (f.value as Obj);
-    expand.push({ key, override: { title, ...(covers ? { covers } : {}), ...(hdr ? { headers: { [opts.protocol]: { [hdr]: String(f.value) } } } : { extra: { [opts.protocol]: body } }) } });
+    const settings = body ? { ...completeAutoFixture(opts.protocol, body), extra: { [opts.protocol]: body } }
+      : { headers: { [opts.protocol]: { [hdr!]: String(f.value) } } };
+    expand.push({ key, override: { title, ...(covers ? { covers } : {}), ...settings } });
   }
   const tpl = {
     id: `AUTO-${opts.prefix}-\${key}`,
@@ -599,7 +856,11 @@ export function renderToolProbeFile(opts: { prefix: string; protocol: string; sp
     oracle: ["baseline_diff"],
     protocols: [opts.protocol],
     request: { messages: [{ role: "user", content: "Reply with the single word OK." }], max_tokens: 16 },
-    expand: opts.tools.map((t) => ({ key: slug(t.key), override: { title: `${opts.protocol} 接受工具类型 ${t.key}`, request: { raw_tools: { [opts.protocol]: [t.tool] } } } })),
+    expand: opts.tools.map((t) => {
+      const body = { tools: [t.tool] };
+      const settings = completeAutoFixture(opts.protocol, body);
+      return { key: slug(t.key), override: { title: `${opts.protocol} 工具声明 ${t.key}`, ...settings, request: { ...settings.request, raw_tools: { [opts.protocol]: body.tools } } } };
+    }),
   };
   return `# 自动生成（gwprobe spec-gen）。不要手改。\n${stringify(tpl, { lineWidth: 0 })}`;
 }

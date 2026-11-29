@@ -398,7 +398,6 @@ capabilities:
       - serviceTier
       - usageMetadata.serviceTier
     source: https://aistudio.google.com/docs/flex-inference.md
-    semantic_blocked: no documented response field echoes the tier actually used
   - id: gemini.store_labels
     title: store (logging) and labels
     vendor: gemini

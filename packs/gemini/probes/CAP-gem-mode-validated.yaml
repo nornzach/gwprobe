@@ -13,3 +13,4 @@ request:
     - { name: get_weather, description: Get the weather for a city., parameters: { type: object, properties: { city: { type: string } }, required: [city] } }
 extra:
   gemini_generate: { toolConfig: { functionCallingConfig: { mode: VALIDATED } } }
+expect: { ok: true, allowed_tool_names: [get_weather] }

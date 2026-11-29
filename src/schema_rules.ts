@@ -1,5 +1,6 @@
 // 各家 strict / 结构化输出的 JSON Schema 子集规则（静态不变量）。
 // 来源见调研报告「关键字支持矩阵」。标 UNVERIFIED 的规则尚未在真实上游实测。
+import { validate } from "./jsonschema.ts";
 import type { Obj } from "./types.ts";
 import { isObj } from "./util.ts";
 
@@ -11,7 +12,7 @@ export interface Violation {
 export function walkSchema(node: unknown, path: string, visit: (n: Obj, p: string) => void): void {
   if (!isObj(node)) return;
   visit(node, path);
-  for (const k of ["properties", "$defs", "definitions", "patternProperties"]) {
+  for (const k of ["properties", "$defs", "definitions", "patternProperties", "dependentSchemas"]) {
     if (isObj(node[k])) for (const [name, sub] of Object.entries(node[k])) walkSchema(sub, `${path}.${k}.${name}`, visit);
   }
   for (const k of ["items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames"]) {
@@ -96,30 +97,40 @@ export function schemaKeywords(schema: unknown): Set<string> {
   return s;
 }
 
-/** 从 schema 生成一个最小合法样例（mock 用） */
+/** Generates small examples for the mock. The mock validates the completed document. */
 export function sampleFromSchema(s: unknown, depth = 0): unknown {
   if (!isObj(s) || depth > 80) return null;
   if ("const" in s) return s.const;
   if (Array.isArray(s.enum) && s.enum.length) return s.enum[0];
-  for (const k of ["anyOf", "oneOf"]) if (Array.isArray(s[k]) && s[k].length) return sampleFromSchema(s[k][0], depth + 1);
+  if (Array.isArray(s.anyOf) && s.anyOf.length) return sampleFromSchema(s.anyOf[0], depth + 1);
+  if (Array.isArray(s.oneOf)) for (const branch of s.oneOf) {
+    const value = sampleFromSchema(branch, depth + 1);
+    if (!validate(value, s).length) return value;
+  }
   const t = Array.isArray(s.type) ? s.type.find((x: string) => x !== "null") : s.type;
-  switch (t ?? (isObj(s.properties) ? "object" : undefined)) {
+  switch (t?.toLowerCase() ?? (isObj(s.properties) ? "object" : undefined)) {
     case "object": {
       const o: Obj = {};
-      for (const [k, sub] of Object.entries(isObj(s.properties) ? s.properties : {})) o[k] = sampleFromSchema(sub, depth + 1);
+      const props = isObj(s.properties) ? s.properties : {};
+      const keys = Array.isArray(s.propertyOrdering) ? new Set<string>([...s.propertyOrdering, ...Object.keys(props)]) : Object.keys(props);
+      for (const key of keys) if (Object.hasOwn(props, key)) o[key] = sampleFromSchema(props[key], depth + 1);
       return o;
     }
     case "array": {
-      const n = Math.max(typeof s.minItems === "number" ? s.minItems : 1, 1);
+      const n = typeof s.minItems === "number" ? s.minItems : s.items?.$ref === "#" ? 0 : 1;
       return Array.from({ length: n }, () => sampleFromSchema(s.items, depth + 1));
     }
     case "string":
       if (s.format === "date-time") return "2026-01-01T00:00:00Z";
       if (s.format === "date") return "2026-01-01";
       if (s.format === "email") return "mock@example.com";
+      if (s.format === "uuid") return "123e4567-e89b-42d3-a456-426614174000";
+      // ponytail: a fixed witness covers the catalog pattern; unsupported patterns fail mock validation.
+      if (typeof s.pattern === "string" && new RegExp(s.pattern, "u").test("ABC-123")) return "ABC-123";
       return "x".repeat(Math.max(typeof s.minLength === "number" ? s.minLength : 1, 1));
     case "integer":
-      return typeof s.minimum === "number" ? Math.ceil(s.minimum) : 1;
+      if (typeof s.multipleOf === "number" && s.multipleOf > 0) return Math.ceil((typeof s.minimum === "number" ? s.minimum : 1) / s.multipleOf) * s.multipleOf;
+      return typeof s.minimum === "number" ? Math.ceil(s.minimum) : typeof s.exclusiveMaximum === "number" ? Math.ceil(s.exclusiveMaximum) - 1 : 1;
     case "number":
       return typeof s.minimum === "number" ? s.minimum : 1.5;
     case "boolean":

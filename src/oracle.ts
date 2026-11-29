@@ -3,9 +3,12 @@
 //   2) 直连基线（同一探针直接打原厂，比较形状 / 枚举 / 接受与拒绝）
 //   3) mock 上游日志（网关把请求改成了什么、签名是否原样回传、上游会不会拒绝）
 // 在此之上：多采样的统计判定、agent 场景的跨轮不变量、跨探针的 compare（如 reasoning effort 是否真的生效）。
-import { validate } from "./jsonschema.ts";
-import { ADAPTERS, ARGUMENTS_WIRE_TYPE, EXPECTED_ENVELOPE, wantsStream } from "./protocols/index.ts";
+import { webCitations } from "./citations.ts";
+import { checkKeyOrder, validate } from "./jsonschema.ts";
+import { ADAPTERS, ARGUMENTS_WIRE_TYPE, wantsStream } from "./protocols/index.ts";
+import { auxiliary, errorFingerprint, inputRule, recordedErrorIssues, requestedSchema } from "./probe_policy.ts";
 import { schemaKeywords } from "./schema_rules.ts";
+import type { CandidateIR } from "./types.ts";
 import type {
   EvidenceTier,
   Exchange,
@@ -21,6 +24,7 @@ import type {
   Severity,
 } from "./types.ts";
 import { flattenLeaves, getPath, getPathAll, idClass, isObj, mean, shapeOf, stableStringify, truncate, tryJson } from "./util.ts";
+import { requestIssues } from "./wire_contracts.ts";
 
 type Add = (label: Label, severity: Severity, message: string, extra?: { turn?: number; evidence?: unknown; tier?: EvidenceTier }) => void;
 
@@ -57,10 +61,17 @@ export function evaluate(probe: Probe, run: ProbeRun, baseline?: ProbeRun | null
   const addBehav = mkAdd("behavioral");
 
   // 边界搜索和通用 HTTP 探针的往返不是"一次完整的生成"：静态不变量对它们没有意义（被拒的那次本来就是错误）
-  const generic = !!probe.http || !!probe.limit;
+  const generic = auxiliary(probe, run);
   if (!generic) {
     run.turns.forEach((t, i) => {
       staticChecks(run.protocol, t.ir, i + 1, addDet);
+      if (t.exchange.status >= 400) {
+        const issues = recordedErrorIssues(probe, run, i + 1, t.exchange.json ?? t.ir.body);
+        if (issues.length) addDet("TYPE_CHANGED", "S3", `error response fields: ${issues.join(". ")}`, { turn: i + 1, evidence: issues });
+      }
+      const choices = t.ir.candidates;
+      const primary = choices?.find((c) => c.index === 0) ?? choices?.[0];
+      for (const c of choices ?? []) if (c !== primary) staticChecks(run.protocol, { ...t.ir, ...c, stream: undefined, usage: undefined }, i + 1, (label, severity, msg, extra) => addDet(label, severity, `candidate[${c.index}]: ${msg}`, extra));
       modelEchoCheck(run.protocol, typeof run.sent_bodies[i]?.model === "string" ? run.sent_bodies[i]!.model : run.model, t.ir, i + 1, addDet);
     });
     if (run.turns.length > 2) agentInvariants(run, addDet);
@@ -87,14 +98,19 @@ export function evaluate(probe: Probe, run: ProbeRun, baseline?: ProbeRun | null
   if (probe.oracle.includes("baseline_diff") && baseline !== undefined) {
     if (!baseline || baseline.skipped) {
       addBase("INCONCLUSIVE", "S4", baseline ? `baseline skipped: ${baseline.skipped}` : "no baseline run for this probe/protocol");
-    } else diffAgainstBaseline(run, baseline, addBase);
+    } else {
+      diffAgainstBaseline(run, baseline, addBase);
+      if (probe.id.startsWith("AUTO-") && baseline.turns[0] && !baseline.turns[0].ir.ok && run.turns[0] && !run.turns[0].ir.ok) {
+        addBase("INCONCLUSIVE", "S4", "the direct baseline also rejected this generated request; acceptance was not demonstrated");
+      }
+    }
   }
   if (probe.classify && run.outcome) {
     const ref = probe.reference?.[run.protocol];
-    if (ref && ref !== run.outcome) addBehav("ENUM_REMAPPED", "S4", `outcome "${run.outcome}" differs from the reference behaviour "${ref}" (reference from research notes, partly unverified)`);
+    if (ref && ref !== run.outcome) addBehav("INCONCLUSIVE", "S4", `outcome "${run.outcome}" differs from the reference behaviour "${ref}" (research note, not a compatibility requirement)`);
     if (baseline && baseline.outcome && baseline.outcome !== run.outcome) addBase("ENUM_REMAPPED", "S3", `outcome "${run.outcome}", baseline "${baseline.outcome}"`);
   }
-  if (probe.oracle.includes("timing")) timingChecks(run, baseline, addDet);
+  if (probe.oracle.includes("timing")) timingChecks(run, baseline, addBehav);
   if (run.mock) mockChecks(probe, run, addDet);
   // tolerate：探针明确接受的标签（例如观察性探针里上游本来就会拒绝某些取值）
   return dedupe(findings.filter((f) => !probe.tolerate?.includes(f.label)));
@@ -159,11 +175,6 @@ function timingChecks(run: ProbeRun, baseline: ProbeRun | null | undefined, add:
 
 // ---------- 1. 静态不变量 ----------
 
-const OFFICIAL_ID_SHAPE: Partial<Record<Protocol, { call: RegExp; callDesc: string; item?: RegExp }>> = {
-  openai_chat: { call: /^call_/, callDesc: "call_" },
-  anthropic_messages: { call: /^toolu_/, callDesc: "toolu_" },
-  openai_responses: { call: /^call_/, callDesc: "call_", item: /^fc_/ },
-};
 
 function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add) {
   if (ir.status === 0) {
@@ -171,6 +182,10 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
     return;
   }
   if (!ir.ok) {
+    if (ir.stream) {
+      for (const v of ir.stream.violations) add("STREAM_GRAMMAR", "S2", v, { turn });
+      return;
+    }
     if (ir.status >= 200 && ir.status < 300) {
       add("TYPE_CHANGED", "S2", `HTTP ${ir.status} response carried an error payload: ${truncate(ir.error?.message ?? "", 160)}`, {
         turn,
@@ -178,15 +193,6 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
       });
       return;
     }
-    const exp = EXPECTED_ENVELOPE[protocol];
-    if (ir.error?.envelope !== exp) {
-      add("TYPE_CHANGED", "S3", `error envelope looks like "${ir.error?.envelope}", ${protocol} clients expect "${exp}"`, {
-        turn,
-        evidence: truncate(JSON.stringify(ir.body) ?? "", 400),
-      });
-    } else if (!ir.error?.message) add("MISSING", "S3", "error.message is missing", { turn });
-    // 校验类错误官方都是 400；422 常见于 Rust/serde 风格的网关
-    if (ir.status === 422) add("ENUM_REMAPPED", "S4", "validation error returned as HTTP 422 (official APIs use 400)", { turn });
     return;
   }
   if (ir.finish_raw === "error") {
@@ -195,13 +201,13 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
   const wire = ARGUMENTS_WIRE_TYPE[protocol];
   const ids = new Set<string>();
   ir.tool_calls.forEach((tc, i) => {
-    if (tc.custom) return; // 自定义工具的输入是自由文本，不是 JSON
-    if (tc.arguments_type !== wire && ir.finish !== "length") {
+    if (tc.custom && typeof tc.arguments_raw !== "string") add("TYPE_CHANGED", "S2", `tool_call[${i}] custom input is not a string`, { turn });
+    if (!tc.custom && tc.arguments_type !== wire && ir.finish !== "length") {
       add("TYPE_CHANGED", "S2", `tool_call[${i}] arguments is ${tc.arguments_type}; ${protocol} wire type is ${wire}`, {
         turn,
         evidence: tc.arguments_raw,
       });
-    } else if (!tc.arguments_valid && ir.finish !== "length") {
+    } else if (!tc.custom && !tc.arguments_valid && ir.finish !== "length") {
       add("SEMANTIC_DEGRADED", "S2", `tool_call[${i}] arguments are not a valid JSON object`, {
         turn,
         evidence: truncate(JSON.stringify(tc.arguments_raw) ?? "", 200),
@@ -215,22 +221,9 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
       if (protocol === "anthropic_messages" && !/^[a-zA-Z0-9_-]+$/.test(tc.id)) {
         add("ID_SHAPE", "S3", `tool_use id "${tc.id}" violates ^[a-zA-Z0-9_-]+$`, { turn });
       }
-      if (tc.id.length > 64 && (protocol === "anthropic_messages" || protocol === "openai_chat" || protocol === "openai_responses")) {
-        add("ID_SHAPE", "S2", `tool call id length ${tc.id.length} exceeds 64-char limit (possible thought_signature pollution)`, { turn });
-      } else if (tc.id.length > 40 && (protocol === "openai_chat" || protocol === "openai_responses")) {
-        add("ID_SHAPE", "S3", `tool call id length ${tc.id.length} exceeds OpenAI 40-char convention`, { turn });
-      }
     }
     if (!tc.name) add("MISSING", "S2", `tool_call[${i}] has no name`, { turn });
   });
-  // 官方观测到的 id 形状（不是硬规则，只记 S4，作为来源指纹）
-  const shape = OFFICIAL_ID_SHAPE[protocol];
-  if (shape) {
-    const offId = ir.tool_calls.find((t) => t.id && !shape.call.test(t.id));
-    if (offId) add("ID_SHAPE", "S4", `tool call ids lack the official ${shape.callDesc} prefix (e.g. "${offId.id!.slice(0, 8)}…")`, { turn });
-    const offItem = shape.item && ir.tool_calls.find((t) => t.item_id && !t.custom && !shape.item!.test(t.item_id));
-    if (offItem) add("ID_SHAPE", "S4", "function_call item ids lack the official fc_ prefix (they are not fc_-prefixed)", { turn });
-  }
   if (ir.stream) {
     for (const v of ir.stream.violations) add("STREAM_GRAMMAR", "S2", v, { turn });
     for (const w of ir.stream.warnings) add("STREAM_GRAMMAR", "S4", w, { turn });
@@ -257,6 +250,14 @@ function twinChecks(a: ResponseIR, b: ResponseIR, add: Add) {
     return;
   }
   if (!a.ok) return;
+  if (a.candidates && b.candidates) {
+    const ids = (rows: CandidateIR[]) => rows.map((c) => c.index).sort((x, y) => x - y).join(",");
+    if (ids(a.candidates) !== ids(b.candidates)) add("MISSING", "S2", "streamed and non-streamed candidate indices differ");
+    for (const c of a.candidates) {
+      const other = b.candidates.find((x) => x.index === c.index);
+      if (c.index !== 0 && other) twinChecks({ ...a, ...c, candidates: undefined, metrics: {} }, { ...b, ...other, candidates: undefined, metrics: {} }, add);
+    }
+  }
   const norm = (t: string) => t.replace(/\s+/g, " ").trim();
   const hasCalls = sa.tool_calls.length > 0 || sb.tool_calls.length > 0;
   // 带工具调用的回合，模型调用前的开场白天然不固定；只比较工具名、参数、结束信号和 input token
@@ -265,7 +266,7 @@ function twinChecks(a: ResponseIR, b: ResponseIR, add: Add) {
   if (!hasCalls && ta !== tb) {
     add("SEMANTIC_DEGRADED", "S2", `streamed text differs from non-streamed text: ${JSON.stringify(truncate(ta, 80))} vs ${JSON.stringify(truncate(tb, 80))} (chunks dropped or reordered on one path)`, { evidence: { stream: ta, nonstream: tb } });
   }
-  const sig = (ir: ResponseIR) => ir.tool_calls.map((t) => `${t.name}:${JSON.stringify(canon(t.arguments))}`).join("|");
+  const sig = (ir: ResponseIR) => ir.tool_calls.map((t) => `${t.name}:${JSON.stringify(t.custom ? t.arguments_raw : canon(t.arguments))}`).join("|");
   if (sig(sa) !== sig(sb)) add("SEMANTIC_DEGRADED", "S2", `tool calls differ between streaming and non-streaming: ${truncate(sig(sa), 100)} vs ${truncate(sig(sb), 100)}`);
   if (sa.finish !== sb.finish) add("ENUM_REMAPPED", "S3", `finish reason differs: streaming "${sa.finish_raw}" vs non-streaming "${sb.finish_raw}"`);
   const ia = sa.metrics.input;
@@ -310,7 +311,7 @@ function modelEchoCheck(protocol: Protocol, requested: string | undefined, ir: R
   add("SEMANTIC_DEGRADED", "S3", `response model "${got}" is not the requested model "${requested}" (silently served by a different model, or aliased by the gateway)`, { turn, tier: "behavioral", evidence: { requested, echoed: got } });
 }
 
-function usageChecks(protocol: Protocol, u: Obj | undefined, turn: number, add: Add) {
+export function usageChecks(protocol: Protocol, u: Obj | undefined, turn: number, add: Add) {
   if (!isObj(u)) return;
   const num = (x: unknown): x is number => typeof x === "number";
   const neg = Object.entries(u).filter(([, v]) => num(v) && v < 0);
@@ -331,7 +332,16 @@ function usageChecks(protocol: Protocol, u: Obj | undefined, turn: number, add: 
     const c = u.input_tokens_details?.cached_tokens;
     if (num(c) && num(u.input_tokens) && c > u.input_tokens) add("USAGE_ARITH", "S3", "cached_tokens > input_tokens", { turn });
   }
+  if (protocol === "anthropic_messages") {
+    const short = u.cache_creation?.ephemeral_5m_input_tokens;
+    const long = u.cache_creation?.ephemeral_1h_input_tokens;
+    if (num(short) && num(long) && num(u.cache_creation_input_tokens) && short + long !== u.cache_creation_input_tokens) add("USAGE_ARITH", "S3", "cache_creation_input_tokens differs from 5m + 1h buckets", { turn });
+  }
   if (protocol === "gemini_generate") {
+    for (const [details, total] of [["promptTokensDetails", "promptTokenCount"], ["cacheTokensDetails", "cachedContentTokenCount"], ["candidatesTokensDetails", "candidatesTokenCount"], ["toolUsePromptTokensDetails", "toolUsePromptTokenCount"]]) {
+      const rows = u[details];
+      if (Array.isArray(rows) && num(u[total]) && rows.some((row) => !num(row?.tokenCount) || row.tokenCount < 0 || row.tokenCount > u[total])) add("USAGE_ARITH", "S3", `${details} has a modality count outside ${total}`, { turn });
+    }
     if (num(u.promptTokenCount) && num(u.candidatesTokenCount) && num(u.totalTokenCount)) {
       const sum = u.promptTokenCount + u.candidatesTokenCount + (num(u.thoughtsTokenCount) ? u.thoughtsTokenCount : 0) + (num(u.toolUsePromptTokenCount) ? u.toolUsePromptTokenCount : 0);
       if (Math.abs(sum - u.totalTokenCount) > 2) add("USAGE_ARITH", "S3", `totalTokenCount ${u.totalTokenCount} ≠ prompt + candidates + thoughts + toolUse (${sum})`, { turn });
@@ -398,26 +408,29 @@ function sampledExpect(probe: Probe, e: Expect, views: SampleView[], multiTurn: 
 function checkExpect(probe: Probe, e: Expect, view: SampleView, turn: number, add: Add) {
   const ir = view.turns[turn - 1];
   if (!ir || ir.status === 0) return;
-  if (e.ok === true && !ir.ok) {
-    add("REJECT_FLIP", probe.severity ?? "S1", `expected success, got HTTP ${ir.status} ${ir.error?.type ?? ""}: ${truncate(ir.error?.message ?? "", 160)}`, { turn, tier: "deterministic" });
+  const sent = view.exchanges?.[turn - 1]?.request_body;
+  if (e.ok === true && !ir.ok && !errorFingerprint(probe, probe.id)) {
+    const issues = !probe.http && !probe.limit && (ir.status === 400 || ir.status === 422) ? requestIssues(ir.protocol, sent) : [];
+    if (issues.length) add("INCONCLUSIVE", "S4", "positive request fixture violates native input requirements", { turn, evidence: issues });
+    else add("INCONCLUSIVE", "S4", `this request did not verify the capability (HTTP ${ir.status}); no paired acceptance shown`, { turn });
   }
   if (e.ok === false && ir.ok) {
-    add("ACCEPT_FLIP", probe.severity ?? "S2", `expected the request to be rejected, but got HTTP ${ir.status}`, {
-      turn,
-      evidence: truncate(ir.text || JSON.stringify(ir.tool_calls.map((t) => t.arguments_raw)), 300),
-      tier: "deterministic",
-    });
+    const native = probe.auth === "invalid" || !!sent && (!probe.http && !!requestIssues(ir.protocol, sent).length || inputRule(probe, ir.protocol, sent)?.scope === "outside");
+    add(native ? "ACCEPT_FLIP" : "INCONCLUSIVE", native ? probe.severity ?? "S2" : "S4", `expected the request to be rejected, but got HTTP ${ir.status}`, { turn, tier: native ? "deterministic" : "behavioral" });
   }
   if (e.status && !e.status.includes(ir.status) && (e.ok === undefined || e.ok === ir.ok)) {
-    add("ENUM_REMAPPED", "S3", `HTTP status ${ir.status}, expected ${e.status.join("/")}`, { turn, tier: "deterministic" });
+    add("INCONCLUSIVE", "S4", `HTTP status ${ir.status}, expected ${e.status.join("/")}`, { turn });
   }
   for (const h of e.headers_has ?? []) {
     const ex = view.exchanges?.[turn - 1];
     if (ex && !(h.toLowerCase() in ex.headers)) add("MISSING", "S3", `response header "${h}" is missing`, { turn, tier: "deterministic" });
   }
+  for (const [key, expected] of Object.entries(e.headers_equal ?? {})) {
+    const ex = view.exchanges?.[turn - 1];
+    if (ex && ex.headers[key.toLowerCase()] !== expected) add("RESPONSE_REWRITE", "S3", `${key} expected ${expected}, received ${ex.headers[key.toLowerCase()] ?? "<absent>"}`, { turn });
+  }
   if (e.stream_error) {
-    const v = ir.stream?.violations.some((x) => /error/i.test(x));
-    if (ir.ok && !v) add("SEMANTIC_DEGRADED", "S2", "upstream failed mid-stream but the client saw no error event (the error was swallowed or the stream ended silently)", { turn, tier: "deterministic" });
+    if (!ir.stream || !ir.error?.message) add("SEMANTIC_DEGRADED", "S2", "upstream failed mid-stream but the client saw no error event (the error was swallowed or the stream ended silently)", { turn, tier: "deterministic" });
   }
   if (!ir.ok) {
     for (const re of e.error_matches ?? []) {
@@ -428,17 +441,24 @@ function checkExpect(probe: Probe, e: Expect, view: SampleView, turn: number, ad
   const n = ir.tool_calls.length;
   if (e.tool_calls_min !== undefined && n < e.tool_calls_min) add("SEMANTIC_DEGRADED", "S2", `${n} tool call(s), expected ≥ ${e.tool_calls_min}`, { turn });
   if (e.tool_calls_max !== undefined && n > e.tool_calls_max) add("SEMANTIC_DEGRADED", "S2", `${n} tool call(s), expected ≤ ${e.tool_calls_max}`, { turn });
+  if (e.allowed_tool_names) for (const call of ir.tool_calls) {
+    if (!call.name || !e.allowed_tool_names.includes(call.name)) add("SEMANTIC_DEGRADED", "S2", `call to disallowed tool ${call.name}`, { turn });
+  }
+  if (e.candidates !== undefined && ir.candidates?.length !== e.candidates) add("MISSING", "S2", `expected ${e.candidates} candidates, got ${ir.candidates?.length ?? 0}`, { turn });
   if (e.finish) {
     if (!ir.finish) add("MISSING", "S3", "no finish / stop reason", { turn });
     else if (!e.finish.includes(ir.finish)) add("ENUM_REMAPPED", "S3", `finish "${ir.finish_raw}" (→${ir.finish}), expected ${e.finish.join("/")}`, { turn });
   }
-  if (e.json_text && !tryJson(ir.text.trim()).ok) add("SEMANTIC_DEGRADED", "S2", "response text is not valid JSON", { turn, evidence: truncate(ir.text, 200), tier: "deterministic" });
-  if (e.schema_valid) {
-    const schema = probe.request.response_format?.schema;
-    const p = tryJson(ir.text.trim());
-    if (!p.ok) add("SEMANTIC_DEGRADED", "S2", "response text is not valid JSON", { turn, evidence: truncate(ir.text, 200), tier: "deterministic" });
-    else {
-      const errs = validate(p.value, schema);
+  const interrupted = ir.finish === "refusal" || ir.finish === "length" || ir.finish === "content_filter" || ir.body?.status === "incomplete";
+  if ((e.json_text || e.schema_valid || e.schema_key_order) && interrupted) add("INCONCLUSIVE", "S4", `structured output ended with ${ir.finish_raw ?? ir.finish}`, { turn });
+  else if ((e.schema_valid || e.schema_key_order) && (!isObj(sent) || !isObj(requestedSchema(ir.protocol, sent)) || inputRule(probe, ir.protocol, sent)?.scope !== "supported")) add("INCONCLUSIVE", "S4", "strict output not established for the captured request and documented schema subset", { turn });
+  else if (e.json_text || e.schema_valid || e.schema_key_order) {
+    const parsed = tryJson(ir.text.trim());
+    if (!parsed.ok) add("SEMANTIC_DEGRADED", "S2", "response text is not valid JSON", { turn, evidence: truncate(ir.text, 200), tier: "deterministic" });
+    else if (e.schema_valid || e.schema_key_order) {
+      const schema = requestedSchema(ir.protocol, sent!) as Obj;
+      const errs = validate(parsed.value, schema);
+      if (schema && e.schema_key_order) errs.push(...checkKeyOrder(ir.text.trim(), schema, ir.protocol));
       if (errs.length) add("SEMANTIC_DEGRADED", "S2", `output violates the requested schema: ${errs[0]}`, { turn, evidence: errs.slice(0, 5), tier: "deterministic" });
     }
   }
@@ -466,17 +486,20 @@ function checkExpect(probe: Probe, e: Expect, view: SampleView, turn: number, ad
   }
   const inTok = ir.metrics.input;
   if (e.input_tokens_max !== undefined && inTok !== undefined && inTok > e.input_tokens_max) {
-    add("REQUEST_REWRITE", "S2", `hidden content suspected: this request billed ${inTok} input tokens, a plain request should be ≤ ${e.input_tokens_max} (≈${inTok - e.input_tokens_max}+ tokens were added by the gateway/upstream — injected system prompt, tool definitions or inflated usage)`, { turn, tier: "deterministic", evidence: { input_tokens: inTok, max: e.input_tokens_max } });
+    add("INCONCLUSIVE", "S4", `input token count ${inTok} exceeded the probe threshold ${e.input_tokens_max}; prompt injection is not established`, { turn, tier: "behavioral", evidence: { input_tokens: inTok, max: e.input_tokens_max } });
   }
   if (e.input_tokens_range && inTok !== undefined && (inTok < e.input_tokens_range[0] || inTok > e.input_tokens_range[1])) {
-    const [lo, hi] = e.input_tokens_range;
-    const heavy = inTok > hi * 1.5 || inTok < lo / 1.5;
-    add("USAGE_ARITH", heavy ? "S2" : "S3", `token count is not linear in text length: text worth ≈${Math.round((lo + hi) / 2)} tokens was billed ${inTok} (${inTok > hi ? "over-counted: inflated usage or hidden prompt" : "under-counted: different tokenizer or truncated input"})`, { turn, tier: "deterministic", evidence: { input_tokens: inTok, range: e.input_tokens_range } });
+    add("USAGE_ARITH", "S4", `token count is not linear under the probe's estimate: observed ${inTok}, expected ${e.input_tokens_range[0]} to ${e.input_tokens_range[1]}; tokenizer and billing are not verified`, { turn, tier: "behavioral", evidence: { input_tokens: inTok, range: e.input_tokens_range } });
   }
   if (e.server_tool && ir.server_tools.length === 0) {
-    add("PARAM_IGNORED", "S2", "server-side tool was not executed although it was requested (silently dropped, or the model chose not to use it)", { turn });
+    add("INCONCLUSIVE", "S4", "no server-side tool execution observed in this response", { turn });
   }
   if (e.citations_min !== undefined && ir.citations < e.citations_min) add("MISSING", "S3", `${ir.citations} citation(s), expected ≥ ${e.citations_min}`, { turn });
+  if (e.web_citations) {
+    const evidence = webCitations(ir.protocol, ir.body ?? {}, view.exchanges?.[turn - 1]?.request_body ?? probe.extra?.[ir.protocol]);
+    for (const issue of evidence.issues) add("SEMANTIC_DEGRADED", "S2", issue, { turn, tier: "deterministic" });
+    if (!evidence.links.length) add("MISSING", "S3", "no web citation links a text segment to a source", { turn });
+  }
   for (const p of e.body_has ?? []) {
     if (getPath(ir.body, p) === undefined) add("MISSING", "S3", `response body has no "${p}"`, { turn });
   }
@@ -568,6 +591,11 @@ export function evaluateCompare(probe: Probe, run: ProbeRun, against: ProbeRun |
 
 // ---------- 2. 直连基线差分 ----------
 
+function pairedEvidence(run: ProbeRun, base: ProbeRun, i: number) {
+  const a = base.turns[i], b = run.turns[i], x = a.exchange?.request_body, y = b.exchange?.request_body;
+  return { baseline_status: a.ir.status, target_status: b.ir.status, same_model: !!run.model && run.model === base.model, same_input: isObj(x) && isObj(y) && !Object.hasOwn(x, "__omitted_bytes") && !Object.hasOwn(y, "__omitted_bytes") && stableStringify(x) === stableStringify(y) };
+}
+
 function diffAgainstBaseline(run: ProbeRun, base: ProbeRun, add: Add) {
   if (run.turns.length !== base.turns.length) {
     add("SEMANTIC_DEGRADED", "S3", `${run.turns.length} turn(s) vs baseline ${base.turns.length}`);
@@ -579,11 +607,11 @@ function diffAgainstBaseline(run: ProbeRun, base: ProbeRun, add: Add) {
     const turn = i + 1;
     if (a.status === 0 || b.status === 0) continue;
     if (a.ok && !b.ok) {
-      add("REJECT_FLIP", "S1", `baseline accepted, target returned HTTP ${b.status} ${b.error?.type ?? ""}`, { turn, evidence: b.error?.message });
+      add("REJECT_FLIP", "S2", `baseline accepted, target returned HTTP ${b.status}`, { turn, evidence: pairedEvidence(run, base, i) });
       continue;
     }
     if (!a.ok && b.ok) {
-      add("ACCEPT_FLIP", "S2", `baseline rejected (HTTP ${a.status} ${a.error?.type ?? ""}), target accepted`, { turn, evidence: a.error?.message });
+      add("ACCEPT_FLIP", "S2", `baseline rejected (HTTP ${a.status}), target accepted`, { turn, evidence: pairedEvidence(run, base, i) });
       continue;
     }
     if (!a.ok && !b.ok) {
@@ -593,9 +621,12 @@ function diffAgainstBaseline(run: ProbeRun, base: ProbeRun, add: Add) {
       } else if (a.error?.type !== b.error?.type) {
         add("ENUM_REMAPPED", "S4", `error.type "${b.error?.type}", baseline "${a.error?.type}"`, { turn });
       }
+      if (stableStringify(a.error?.details) !== stableStringify(b.error?.details)) add("TYPE_CHANGED", "S3", "error details differ from direct baseline", { turn });
+      if (a.error?.request_id && !b.error?.request_id) add("MISSING", "S3", "error request_id missing vs direct baseline", { turn });
       continue;
     }
-    shapeDiff(a.body, b.body, turn, add);
+    shapeDiff(a.body, b.body, turn, (label, severity, message, extra) => add(label, severity, message, label === "TYPE_CHANGED" ? { ...extra, evidence: pairedEvidence(run, base, i) } : extra));
+    if (a.candidates && b.candidates && a.candidates.length !== b.candidates.length) add("MISSING", "S2", `candidate count ${b.candidates.length}, baseline ${a.candidates.length}`, { turn });
     if (a.finish !== b.finish) {
       add("ENUM_REMAPPED", "S2", `finish ${b.finish_raw}→${b.finish}, baseline ${a.finish_raw}→${a.finish}`, { turn });
     } else if (a.finish_raw !== b.finish_raw) {
@@ -680,7 +711,12 @@ function mockChecks(probe: Probe, run: ProbeRun, add: Add) {
   for (const [turn, e] of lastPerTurn) {
     const ir = run.turns[turn - 1]?.ir;
     if (ir?.ok && e.status === 200) responseRewriteChecks(run, e, ir, add);
-    else if (ir && !ir.ok && e.status >= 400) errorPassthroughChecks(run, e, ir, add);
+    else if (ir && !ir.ok && e.status >= 400) {
+      errorPassthroughChecks(run, e, ir, add);
+      if (!shouldFail && !probe.followup?.mutate && !probe.agent?.mutate && (e.signature_check === "forged" || e.signature_check === "mismatch")) {
+        add("REJECT_FLIP", "S2", `controlled upstream rejected the altered signature (HTTP ${e.status})`, { turn });
+      }
+    }
   }
 }
 
@@ -713,6 +749,11 @@ function errorPassthroughChecks(run: ProbeRun, e: MockJournalEntry, ir: Response
 /** mock 吐出的工具调用 vs 客户端收到的工具调用 */
 function responseRewriteChecks(run: ProbeRun, e: MockJournalEntry, ir: ResponseIR, add: Add) {
   const turn = e.turn;
+  if (e.web_links && e.protocol === run.protocol) {
+    const received = webCitations(ir.protocol, ir.body ?? {}).links;
+    const pairs = (links: typeof received) => links.map((c) => JSON.stringify([c.text, c.url])).sort();
+    if (JSON.stringify(pairs(received)) !== JSON.stringify(pairs(e.web_links))) add("RESPONSE_REWRITE", "S2", "web citation text/source association changed", { turn, evidence: { upstream: e.web_links, client: received } });
+  }
   const got = ir.tool_calls;
   const sentNames = ADAPTERS[run.protocol].summarize(run.sent_bodies[turn - 1] ?? {}).tools.map((t) => t.name);
   if (got.length !== e.emitted.length) {
@@ -802,6 +843,8 @@ function requestRewriteChecks(protocol: Protocol, sent: Obj, e: MockJournalEntry
   const tca = sa.tool_choice ?? "auto";
   const tcb = sb.tool_choice ?? "auto";
   if (tca !== tcb && !toolsRemovedForNone && !rfAsTool) rw("S2", `tool_choice ${tca} → ${tcb}`);
+  const allowed = (s: typeof sa) => s.tool_allowed_names ?? (s.tool_choice?.startsWith("name:") ? [s.tool_choice.slice(5)] : []);
+  if (JSON.stringify(allowed(sa)) !== JSON.stringify(allowed(sb))) rw("S2", "allowed tool names changed", { sent: allowed(sa), received: allowed(sb) });
   if (sa.parallel_single && !sb.parallel_single && e.protocol !== "gemini_generate") rw("S2", "parallel_tool_calls:false was dropped");
   if (!sa.parallel_single && sb.parallel_single) rw("S3", "gateway disabled parallel tool calls");
 

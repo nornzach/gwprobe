@@ -1,7 +1,7 @@
 // 分组并发（先合后拆 / Group Testing）引擎：将独立的可合并 Schema 关键字探针打包成复合对象一次探测，
 // 若 2xx 全过直接归因并省去 (N-1) 次请求；若被 400 拒绝则自动二分定位具体不被支持的关键字，保证与逐条运行结果 100% 等价。
 import { validate } from "./jsonschema.ts";
-import { runProbe } from "./runner.ts";
+import { probeSkipReason, runProbe } from "./runner.ts";
 import { extractSignals } from "./signals.ts";
 import type { Obj, Probe, ProbeRun, Protocol, Target } from "./types.ts";
 import { clone, isObj, randHex, tryJson } from "./util.ts";
@@ -104,7 +104,7 @@ async function runChunk(
   }
 
   // 非明确校验拒绝（网络错/401/429/5xx）：回退原子执行以确保每条真实语义
-  if (!t || !t.ir.ok) {
+  if (!t || !t.ir.ok || ["length", "refusal", "content_filter"].includes(t.ir.finish ?? "")) {
     const atomRuns: ProbeRun[] = [];
     let calls = 1;
     for (const p of chunk) {
@@ -175,7 +175,7 @@ export async function runSchemaGroupBatch(
   const runnable: Probe[] = [];
   const skippedRuns: ProbeRun[] = [];
   for (const p of probes) {
-    if (!target.protocols.includes(protocol) || !target.models[protocol] || (p.real_only && target.upstream_mock) || (p.mock_only && !target.upstream_mock)) {
+    if (probeSkipReason(p, target, protocol)) {
       skippedRuns.push(await runProbe(p, target, protocol));
     } else {
       runnable.push(p);

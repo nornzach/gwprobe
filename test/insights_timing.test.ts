@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { lint, loadCapabilities } from "../src/capabilities.ts";
 import { loadProbes } from "../src/config.ts";
-import { buildAgentReadiness, buildCredibility, buildLimitsComparison, buildTargetStats, clusterFindings } from "../src/insights.ts";
+import { buildAgentReadiness, buildCredibility, buildEvidenceBreakdown, buildLimitsComparison, buildTargetStats, clusterFindings, wilsonCI } from "../src/insights.ts";
+import { ADAPTERS } from "../src/protocols/index.ts";
 import { startMock } from "../src/mock/server.ts";
 import { discoverPacks } from "../src/packs.ts";
 import { findPreset, matchPreset } from "../src/presets.ts";
@@ -15,7 +16,7 @@ import { renderHtml, renderMarkdown, type ReportData } from "../src/report.ts";
 import { collectFeatures, enrichFeatures, normalizeMessage, type FeatureVector } from "../src/signals.ts";
 import { extractAnthropic } from "../src/spec.ts";
 import { runSuite } from "../src/suite.ts";
-import { PROTOCOLS, type Target } from "../src/types.ts";
+import { PROTOCOLS, type Obj, type Probe, type ProbeRun, type Target } from "../src/types.ts";
 import { startNaughtyGateway } from "./helpers/naughty_gateway.ts";
 import { PROBES, describeFindings, has, mockTarget, probeOnce } from "./helpers/suite.ts";
 
@@ -148,9 +149,9 @@ class ChildParams(BaseParams):
 test("insights, presets & report rendering: clusters findings cleanly and renders valid HTML with SVG", () => {
   const litellm = JSON.parse(readFileSync("examples/results/litellm/results.json", "utf8")) as ReportData;
   const clusters = clusterFindings(litellm);
-  const realCount = litellm.findings.filter((f) => f.label !== "INCONCLUSIVE").length;
-  assert.ok(clusters.length > 0 && clusters.length < realCount / 3, `expected strong clustering: ${clusters.length} vs ${realCount}`);
-  assert.equal(clusters.reduce((n, g) => n + g.count, 0), realCount, "clustered item count must equal total real findings");
+  const tiers = buildEvidenceBreakdown(litellm), realCount = Object.values(tiers).reduce((sum, t) => sum + t.total, 0);
+  assert.equal(realCount, 0, "legacy status-only records cannot substantiate their original discrepancy labels");
+  assert.equal(clusters.reduce((n, g) => n + g.count, 0), realCount, "each confirmed finding belongs to exactly one evidence tier and one cluster");
 
   const readiness = buildAgentReadiness(litellm);
   assert.ok(readiness.length >= 4);
@@ -160,19 +161,21 @@ test("insights, presets & report rendering: clusters findings cleanly and render
   assert.ok(limits.some((r) => r.differs), "litellm-oai vs litellm-anth should highlight limit differences");
   const stats = buildTargetStats(litellm);
   for (const s of stats) {
-    const sum = s.passed + s.rejected_ok + s.runs_s1 + s.runs_s2 + s.runs_s3 + s.runs_s4 + s.runs_inconclusive + s.network_errors;
+    const sum = s.passed + s.rejected_ok + s.rejected_unverified + s.runs_s1 + s.runs_s2 + s.runs_s3 + s.runs_s4 + s.runs_inconclusive + s.network_errors;
     assert.equal(sum, s.executed, `${s.key}: mutually exclusive run buckets must sum to executed`);
+    assert.equal(Object.values(s.verdicts).reduce((a, b) => a + b, 0), s.total_runs);
+    assert.equal(s.scored_runs, s.verdicts.pass + s.verdicts.expected + s.verdicts.difference);
   }
 
   const md = renderMarkdown(litellm);
-  assert.match(md, /## 1\. 执行摘要/);
-  assert.match(md, /## 3\. 根因聚合发现/);
+  assert.match(md, /## 总体结论[\s\S]*## 技术附录[\s\S]*customer\.html#review\?executed=1/);
+  assert.doesNotMatch(md, /litellm-oai\/openai_chat/);
 
   const html = renderHtml(litellm);
   assert.match(html, /^<!doctype html>/i);
-  assert.match(html, /<svg\b/);
+  assert.equal([...html.matchAll(/id="review"/g)].length, 1);
   assert.ok(!html.includes("https://cdn."), "HTML report must have zero external CDN dependencies");
-  assert.ok(!html.includes("data-curl="), "HTML report should reference CLUSTERS[idx] via data-idx, not embed curl in attributes");
+  assert.ok(!html.includes("data-curl="), "offline report must keep request replay in the desktop evidence view");
   for (const r of limits) assert.ok(html.includes(r.probe_id), `HTML limits chart missing ${r.probe_id}`);
 
   const quick = matchPreset("quick", PROBES);
@@ -181,4 +184,48 @@ test("insights, presets & report rendering: clusters findings cleanly and render
   const bounds = matchPreset("boundaries", PROBES);
   assert.ok(bounds.every((p) => !!p.limit || p.id.startsWith("LIM-")));
   assert.ok(PROTOCOLS.length === 4);
+});
+
+test("compatibility presets cover full round trips, field acceptance, and high-cost checks at the chosen scope", () => {
+  const catalog = loadProbes("probes", discoverPacks(["packs"]));
+  const regular = matchPreset("compatibility", catalog);
+  for (const protocol of PROTOCOLS) {
+    const ids = new Set(regular.filter((p) => p.protocols.includes(protocol) && !p.mock_only).map((p) => p.id));
+    for (const id of ["A1-single-tool-roundtrip", "D1-stream-tool-call", "E4-json-schema-output", "F1-invalid-key", "G3-parallel-reverse-results", "T1-web-search-stream"]) {
+      assert.ok(ids.has(id), `${id} is missing for ${protocol}`);
+    }
+  }
+  assert.ok(!regular.some((p) => p.pack === "auto" || p.cost === "high" || p.limit));
+
+  const fields = matchPreset("fields", catalog);
+  for (const protocol of PROTOCOLS) assert.ok(fields.some((p) => p.protocols.includes(protocol) && p.covers?.length));
+  assert.ok(!fields.some((p) => p.id === "A1-single-tool-roundtrip"));
+
+  const full = matchPreset("all", catalog);
+  assert.equal(full.length, catalog.length);
+  assert.ok(full.some((p) => p.pack === "auto" && p.covers?.length));
+  assert.ok(full.some((p) => p.mock_only));
+  assert.ok(full.some((p) => p.id === "LIM-images-count" && p.cost === "high"));
+});
+
+test("statistics and replay readiness use evidenced cases, not old severities or experimental client variants", () => {
+  const protocol = "openai_chat", q = ADAPTERS[protocol], b = { model: "test", messages: [{ role: "user", content: "hello" }] };
+  const ok = { choices: [{ message: { role: "assistant", content: "OK" }, index: 0, finish_reason: "stop" }] };
+  const err = { error: { type: "invalid_request_error", message: "invalid", code: null, param: null } };
+  const def = (id: string, opts: Partial<Probe> = {}): Probe => ({ id, group: "test", title: id, protocols: [protocol], cost: "low", oracle: ["shape"], request: { messages: [] }, ...opts });
+  const probes = [def("basic"), def("bad-role", { capability: "identity.error_wording" }), def("CAP-oai-logprobs", { expect: { ok: true } }), def("AUTO-fixture"), def("K-OC3-dialect"), def("KR-opencode-one", { raw: { protocol, body: b } }), def("unknown-route"), def("duplicate")];
+  const runs: ProbeRun[] = [];
+  const add = (index: number, sent: Obj, status: number, json: Obj) => runs.push({ probe_id: probes[index].id, target: "t", model: "test", protocol, run_id: String(index), sent_bodies: [sent], notes: [], turns: [{ exchange: { url: "https://example.test/v1/chat/completions", request_headers: {}, request_body: sent, status, headers: { "content-type": "application/json" }, json, raw: "", latency_ms: 3, ttfb_ms: 1 }, ir: q.parse(status, json) }] });
+  add(0, b, 200, ok); add(1, { ...b, messages: [{ role: "wizard", content: "x" }] }, 400, err);
+  add(2, { ...b, logprobs: true }, 400, err); add(3, { ...b, top_logprobs: 5 }, 400, err);
+  add(4, { ...b, thinking: "none" }, 400, err); add(5, b, 200, ok); add(6, b, 404, {});
+  const call = { type: "function", id: "opaque", function: { name: "run", arguments: "{}" } };
+  add(7, b, 200, { choices: [{ message: { role: "assistant", tool_calls: [call, call] }, index: 0, finish_reason: "tool_calls" }] });
+  const data: ReportData = { started: "", finished: "", targets: ["t"], probes, runs, fingerprints: {}, findings: runs.slice(1, 5).map(r => ({ probe_id: r.probe_id, target: "t", protocol, label: "REJECT_FLIP", severity: "S1", message: "expected success, got HTTP 400" })) };
+  const [s] = buildTargetStats(data);
+  assert.deepEqual(s.verdicts, { pass: 2, difference: 1, expected: 1, optional: 1, observation: 1, setup: 1, unverified: 0, access: 1, skipped: 0 });
+  assert.equal(s.scored_runs, 4); assert.equal(s.pass_rate, 3 / 4); assert.deepEqual(s.pass_rate_ci, wilsonCI(3, 4));
+  assert.equal(s.s1, 0); assert.equal(s.s2, 1); assert.equal(s.generated, 3); assert.equal(s.latency_samples, 3);
+  const agent = buildAgentReadiness(data, [s]).find(a => a.agent === "opencode")!;
+  assert.equal(agent.tested_probes, 1); assert.equal(agent.status, "ready"); assert.equal(agent.rejected_replays, 0);
 });

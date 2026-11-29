@@ -30,13 +30,28 @@ export function tryJson(s: string): { ok: true; value: any } | { ok: false; erro
 export function truncate(s: string, n = 200): string {
   return s.length > n ? s.slice(0, n) + "…" : s;
 }
+export function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
-/** 深合并；patch 中值为 null 的键会被删除 */
-export function deepMerge(base: Obj, patch: Obj): Obj {
+export function escapeMarkdown(value: unknown): string {
+  const text = String(value ?? "").replace(/[\r\n\t]/g, " ").trim();
+  return escapeHtml(text.replace(/[\\`*_[\]{}()#!~$]/g, (c) => `\\${c}`))
+    .replace(/^[-+=]|^\d+\.(?=\s|$)|\bwww\.|\b(?:https?|mailto):|[|@]/gi, (s) =>
+      s.slice(0, -1) + `&#${s.charCodeAt(s.length - 1)};`);
+}
+
+/** Template overrides can remove a default with null. Wire patches preserve JSON null verbatim. */
+export function deepMerge(base: Obj, patch: Obj, preserveNull = false): Obj {
   const out: Obj = { ...base };
   for (const [k, v] of Object.entries(patch)) {
-    if (v === null) delete out[k];
-    else if (isObj(v) && isObj(out[k])) out[k] = deepMerge(out[k], v);
+    if (v === null && !preserveNull) delete out[k];
+    else if (isObj(v) && isObj(out[k])) out[k] = deepMerge(out[k], v, preserveNull);
     else out[k] = clone(v);
   }
   return out;

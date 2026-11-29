@@ -21,8 +21,9 @@ export interface RequestSummary {
   tools: { name: string; strict?: boolean; schema?: Obj }[];
   /** 原生/内置工具的类型名（web_search_20250305、googleSearch、custom、bash_20250124……） */
   raw_tool_types: string[];
-  /** auto | none | required | name:<tool> */
+  /** auto | validated | none | required | name:<tool> */
   tool_choice?: string;
+  tool_allowed_names?: string[];
   parallel_single: boolean;
   rf_schema?: Obj;
   rf_strict?: boolean;
@@ -79,14 +80,14 @@ export function detectError(body: unknown): ErrorIR {
   if (Array.isArray(body) && isObj(body[0]) && isObj(body[0].error)) body = body[0];
   if (!isObj(body)) return { envelope: "unknown", message: typeof body === "string" ? body.slice(0, 300) : undefined };
   if (body.type === "error" && isObj(body.error)) {
-    return { envelope: "anthropic", type: body.error.type, message: body.error.message };
+    return { envelope: "anthropic", type: body.error.type, message: body.error.message, request_id: body.request_id, details: body.error.details };
   }
   if (isObj(body.error)) {
     const e = body.error;
     if (typeof e.status === "string" && typeof e.code === "number") {
-      return { envelope: "google", type: e.status, code: e.code, message: e.message };
+      return { envelope: "google", type: e.status, code: e.code, message: e.message, details: e.details };
     }
-    return { envelope: "openai", type: e.type, code: e.code, message: e.message };
+    return { envelope: "openai", type: e.type, code: e.code, message: e.message, ...(e.param != null ? { details: { param: e.param } } : {}) };
   }
   // DeepSeek 的 Anthropic 端点在 422 时返回 {type, message}（没有 error 嵌套）
   if (typeof body.message === "string") return { envelope: "unknown", type: typeof body.type === "string" ? body.type : undefined, message: body.message };
@@ -150,12 +151,19 @@ export function normalizeChoice(tc: unknown): string | undefined {
   if (tc === undefined || tc === null) return undefined;
   if (typeof tc === "string") return tc;
   if (isObj(tc)) {
+    if (tc.type === "allowed_tools") return (tc.allowed_tools ?? tc).mode ?? "auto";
     const name = tc.name ?? tc.function?.name;
     if (name) return `name:${name}`;
     if (tc.type === "any") return "required";
     if (typeof tc.type === "string" && tc.type !== "function" && tc.type !== "tool") return tc.type;
   }
   return JSON.stringify(tc);
+}
+
+export function allowedNames(tc: unknown): string[] | undefined {
+  if (!isObj(tc) || tc.type !== "allowed_tools") return undefined;
+  const tools = (tc.allowed_tools ?? tc).tools;
+  return Array.isArray(tools) ? tools.filter((t) => isObj(t) && t.type === "function").map((t) => t.function?.name ?? t.name).filter((name) => typeof name === "string").sort() : undefined;
 }
 
 /** 字符串或 {text} 数组的总长度 */
@@ -197,13 +205,17 @@ export function usageMetrics(protocol: Protocol, u: unknown): Metrics {
     };
   if (protocol === "anthropic_messages") {
     const read = n(u.cache_read_input_tokens) ?? 0;
-    const write = n(u.cache_creation_input_tokens) ?? 0;
+    const cache_write_5m = n(u.cache_creation?.ephemeral_5m_input_tokens);
+    const cache_write_1h = n(u.cache_creation?.ephemeral_1h_input_tokens);
+    const write = n(u.cache_creation_input_tokens) ?? (cache_write_5m ?? 0) + (cache_write_1h ?? 0);
     return {
       // Anthropic 的 input_tokens 不含缓存部分，这里统一成"总输入"
       input: (n(u.input_tokens) ?? 0) + read + write,
       output: n(u.output_tokens),
       cached: read,
       cache_write: write,
+      cache_write_5m,
+      cache_write_1h,
       reasoning: n(u.output_tokens_details?.thinking_tokens),
     };
   }
@@ -211,6 +223,7 @@ export function usageMetrics(protocol: Protocol, u: unknown): Metrics {
     input: n(u.promptTokenCount),
     output: (n(u.candidatesTokenCount) ?? 0) + (n(u.thoughtsTokenCount) ?? 0),
     cached: n(u.cachedContentTokenCount),
+    tool_input: n(u.toolUsePromptTokenCount),
     reasoning: n(u.thoughtsTokenCount),
   };
 }

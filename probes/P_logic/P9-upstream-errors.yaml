@@ -21,7 +21,7 @@ expand:
       script: rate_limit
       stream: false
       tolerate: []
-      expect: { ok: false, status: [429], headers_has: [retry-after] }
+      expect: { ok: false, status: [429], headers_equal: { retry-after: '7' } }
       desc: 上游 429 + retry-after:7。状态码要保持 429，retry-after 头不能丢，否则客户端无法退避。
   - key: overloaded
     vars:
@@ -42,5 +42,5 @@ expand:
       script: stream_error
       stream: true
       tolerate: [STREAM_GRAMMAR]
-      expect: { ok: true, stream_error: true }
+      expect: { ok: false, status: [200], stream_error: true }
       desc: 流到一半上游出错。错误必须以错误事件送达客户端，不能被吞掉后悄悄结束流。

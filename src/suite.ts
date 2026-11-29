@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fingerprint } from "./fingerprint.ts";
 import { isGroupTestableSchemaProbe, runSchemaGroupBatch } from "./group_test.ts";
+import { buildAuditLedger } from "./insights.ts";
 import { attribute, inferModelFamily, type AttributionSummary, type Profile, summarizeAttribution } from "./profiles.ts";
 import { collectFeatures, featuresToJson, type FeatureVector } from "./signals.ts";
 import { startMock } from "./mock/server.ts";
@@ -46,7 +47,7 @@ export function loadBaselineDir(dir: string): Map<string, ProbeRun> {
   return m;
 }
 
-const planFor = (probes: Probe[], protocols: Protocol[]) =>
+export const planFor = (probes: Probe[], protocols: Protocol[]) =>
   probes.flatMap((p) => p.protocols.filter((x) => protocols.includes(x)).map((proto) => ({ probe: p, protocol: proto })));
 
 /** 受限并发的 map，结果保持输入顺序；onDone 按完成顺序回调 */
@@ -300,36 +301,7 @@ function buildMeta(o: SuiteOptions, runs: ProbeRun[], started: string, finished:
   }
   const probes_digest = h.digest("hex").slice(0, 16);
 
-  const seenBatch = new Set<string>();
-  let http_requests = 0;
-  let input_tokens = 0;
-  let output_tokens = 0;
-  let cached_tokens = 0;
-  let samples_max = 1;
-  for (const r of runs) {
-    if (r.skipped) continue;
-    samples_max = Math.max(samples_max, 1 + (r.samples?.length ?? 0));
-    if (r.batch && !r.batch.bisected) {
-      const bk = `${r.target}|${r.protocol}|${r.batch.id}`;
-      if (seenBatch.has(bk)) continue;
-      seenBatch.add(bk);
-    }
-    const turns = r.turns ?? [];
-    http_requests += turns.length + (r.samples ?? []).reduce((a, s) => a + s.ir.length, 0);
-    for (const t of turns) {
-      input_tokens += t.ir.metrics?.input ?? 0;
-      output_tokens += t.ir.metrics?.output ?? 0;
-      cached_tokens += t.ir.metrics?.cached ?? 0;
-    }
-    for (const s of r.samples ?? []) {
-      for (const ir of s.ir) {
-        input_tokens += ir.metrics?.input ?? 0;
-        output_tokens += ir.metrics?.output ?? 0;
-        cached_tokens += ir.metrics?.cached ?? 0;
-      }
-    }
-  }
-  const duration_ms = Math.max(0, Date.parse(finished) - Date.parse(started));
+  const { http_requests, input_tokens, output_tokens, cached_tokens, duration_ms, samples_max } = buildAuditLedger({ runs, started, finished });
   return {
     gwprobe_version: readPkgVersion(),
     node_version: process.version,
@@ -348,16 +320,22 @@ function buildMeta(o: SuiteOptions, runs: ProbeRun[], started: string, finished:
   };
 }
 
+export function selfcheckTargets(url: string) {
+  const models = Object.fromEntries(PROTOCOLS.map((p) => [p, "mock-model"]));
+  const mk = (name: string): Target => ({ name, base_url: url, api_key: "mock", protocols: [...PROTOCOLS], models, upstream_mock: { journal_url: url } });
+  return {
+    targets: { "mock-direct": mk("mock-direct"), "mock-baseline": mk("mock-baseline") },
+    targetNames: ["mock-direct"],
+    baseline: { target: "mock-baseline" },
+  };
+}
+
 /** 起一个临时 mock，把它同时当作目标和基线：任何发现都是检测器自身的假阳性 */
 export async function runSelfcheck(probes: Probe[], protocols: Protocol[], onEvent?: (e: SuiteEvent) => void, signal?: AbortSignal) {
   const m = await startMock({ port: 0 });
-  const models = Object.fromEntries(PROTOCOLS.map((p) => [p, "mock-model"]));
-  const mk = (name: string): Target => ({ name, base_url: m.url, api_key: "mock", protocols: [...PROTOCOLS], models, upstream_mock: { journal_url: m.url } });
   try {
     return await runSuite({
-      targets: { "mock-direct": mk("mock-direct"), "mock-baseline": mk("mock-baseline") },
-      targetNames: ["mock-direct"],
-      baseline: { target: "mock-baseline" },
+      ...selfcheckTargets(m.url),
       // 官方参考行为描述的是真实厂商，对 mock 没有意义
       probes: probes.map((p) => ({ ...p, reference: undefined })),
       protocols,

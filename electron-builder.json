@@ -6,6 +6,7 @@
   },
   "files": [
     "dist/**/*",
+    "!dist/eval-vm/**",
     "desktop/**/*",
     "package.json",
     "node_modules/yaml/**/*"
@@ -13,11 +14,13 @@
   "extraResources": [
     { "from": "probes", "to": "probes" },
     { "from": "packs", "to": "packs" },
-    { "from": "profiles", "to": "profiles" }
+    { "from": "profiles", "to": "profiles" },
+    { "from": "eval", "to": "eval", "filter": ["Dockerfile", "Dockerfile.base", ".dockerignore", "run_eval.mjs", "tap.ts", "scenarios.mjs"] }
   ],
   "mac": {
     "category": "public.app-category.developer-tools",
     "icon": "desktop/icon.png",
+    "extraResources": [{ "from": "dist/eval-vm", "to": "eval-vm", "filter": ["gwprobe-eval-vm", "kernel", "kernel-source-info", "root.squashfs"] }],
     "target": ["dir", "dmg"]
   },
   "win": {

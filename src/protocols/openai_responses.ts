@@ -3,14 +3,14 @@
 // 流式事件以 type 判别，带递增 sequence_number，以 response.completed/incomplete/failed 结束。
 import { resultText, type Resolver } from "../sim.ts";
 import type { Finish, Obj, ResponseIR, SemanticRequest, SemanticTool, SseEvent } from "../types.ts";
-import { clone, compressTokens, flipLastChar, isObj, truncate, tryJson } from "../util.ts";
-import { type Adapter, charLen, errorIR, lastUserText, makeToolCall, normalizeChoice, textOf, usageMetrics } from "./common.ts";
+import { clone, compressTokens, flipLastChar, isObj, stableStringify, truncate, tryJson } from "../util.ts";
+import { allowedNames, type Adapter, charLen, errorIR, lastUserText, makeToolCall, normalizeChoice, textOf, usageMetrics } from "./common.ts";
 
-const TERMINAL = new Set(["response.completed", "response.incomplete", "response.failed"]);
+const TERMINAL = new Set(["response.completed", "response.incomplete", "response.failed", "response.cancelled"]);
 /** 服务端执行的内置工具 item 类型 */
 const SERVER_ITEM = /^(web_search_call|file_search_call|code_interpreter_call|computer_call|image_generation_call|mcp_call|mcp_list_tools|local_shell_call|tool_search_call)$/;
 /** 回放时需要带回去的 item 类型 */
-const REPLAY_ITEM = /^(message|reasoning|function_call|custom_tool_call)$/;
+const REPLAY_ITEM = /^(message|reasoning|function_call|custom_tool_call|web_search_call|file_search_call|code_interpreter_call|image_generation_call|tool_search_call|tool_search_output|compaction|program|program_output|mcp_call|mcp_list_tools)$/;
 
 const SHORT: Record<string, string> = {
   "response.created": "created",
@@ -56,7 +56,7 @@ export const openaiResponses: Adapter = {
       ),
     };
     if (req.system) body.instructions = req.system;
-    if (req.max_tokens) body.max_output_tokens = req.max_tokens;
+    if (req.max_tokens !== undefined) body.max_output_tokens = req.max_tokens;
     const tools = [...(req.tools?.length ? renderTools(req.tools) : []), ...(req.raw_tools?.openai_responses ?? [])];
     if (tools.length) body.tools = tools;
     if (req.tool_choice) {
@@ -83,6 +83,7 @@ export const openaiResponses: Adapter = {
 
   parse(status, body): ResponseIR {
     if (status < 200 || status >= 300 || !isObj(body)) return errorIR("openai_responses", status, body);
+    if (isObj(body.error) || body.status === "failed" || body.status === "cancelled") return { ...errorIR("openai_responses", status, body), finish_raw: body.status };
     let text = "";
     let reasoning = false;
     let reasoningChars = 0;
@@ -106,7 +107,7 @@ export const openaiResponses: Adapter = {
         tool_calls.push(makeToolCall(item.call_id, item.name, item.arguments, { item_id: item.id }));
       } else if (item.type === "custom_tool_call") {
         tool_calls.push(makeToolCall(item.call_id, item.name, item.input, { item_id: item.id, custom: true }));
-      } else if (SERVER_ITEM.test(item.type ?? "")) server_tools.push(item.type);
+      } else if (SERVER_ITEM.test(item.type ?? "") && item.status !== "failed") server_tools.push(item.type);
     }
     let finish: Finish = "other";
     if (body.status === "completed") finish = refusal ? "refusal" : tool_calls.length ? "tool_call" : "stop";
@@ -144,8 +145,47 @@ export const openaiResponses: Adapter = {
     let done = false;
     const foreignSeen = new Set<string>();
     const items = new Map<number, Obj>();
-    const argBuf = new Map<string, string>();
-    const doneArgs = new Map<string, string>();
+    const hostedSearchDone = new Set<number>();
+    let streamError: Obj | undefined;
+    const fragments = new Map<Obj, Set<string>>();
+    const fieldEvents: Record<string, [string, string]> = {
+      "response.output_text": ["output_text", "text"], "response.refusal": ["refusal", "refusal"],
+      "response.function_call_arguments": ["function_call", "arguments"], "response.custom_tool_call_input": ["custom_tool_call", "input"],
+      "response.mcp_call_arguments": ["mcp_call", "arguments"], "response.code_interpreter_call_code": ["code_interpreter_call", "code"],
+    };
+    const atItem = (d: Obj, hint?: string): Obj => {
+      const item = items.get(d.output_index);
+      if (item) {
+        if (d.item_id && item.id && item.id !== d.item_id) v.push(`output[${d.output_index}] item_id changed`);
+        return item;
+      }
+      const initial: Obj = {};
+      if (d.item_id) initial.id = d.item_id;
+      if (hint) initial.type = hint;
+      items.set(d.output_index, initial);
+      return initial;
+    };
+    const atPart = (d: Obj, hint?: string): Obj => {
+      const item = atItem(d, "message");
+      item.content ??= [];
+      return item.content[d.content_index] ??= hint ? { type: hint } : {};
+    };
+    const reconcile = (seen: Obj, next: Obj, where: string, complete: boolean): void => {
+      for (const key of ["id", "type", "call_id", "name", "arguments", "input", "code", "text", "refusal"]) {
+        if (seen[key] !== undefined && seen[key] !== "" && ((next[key] !== undefined && seen[key] !== next[key]) || (complete && next[key] === undefined))) {
+          v.push(`${where} ${key} changed or dropped between stream events and final snapshot`);
+        }
+      }
+      for (const key of ["content", "annotations"] as const) if (Array.isArray(seen[key])) {
+        seen[key].forEach((entry: Obj, i: number) => {
+          const child = next[key]?.[i];
+          if (!child) {
+            if (complete) v.push(`${where}.${key}[${i}] missing from snapshot`);
+          } else if (key === "content") reconcile(entry, child, `${where}.${key}[${i}]`, complete);
+          else if (stableStringify(entry) !== stableStringify(child)) v.push(`${where}.annotations[${i}] changed`);
+        });
+      }
+    };
 
     for (const ev of events) {
       if (ev.data === "[DONE]") {
@@ -156,7 +196,7 @@ export const openaiResponses: Adapter = {
         continue;
       }
       const p = tryJson(ev.data);
-      if (!p.ok) {
+      if (!p.ok || !isObj(p.value) || typeof p.value.type !== "string") {
         v.push(`non-JSON data line: ${truncate(ev.data, 60)}`);
         continue;
       }
@@ -177,39 +217,71 @@ export const openaiResponses: Adapter = {
         if (d.sequence_number <= lastSeq) v.push(`sequence_number not increasing at ${t}`);
         lastSeq = d.sequence_number;
       }
-      if (terminal) v.push(`event after terminal event: ${t}`);
+      if (terminal || streamError) v.push(`event after terminal event: ${t}`);
       toks.push(SHORT[t] ?? t.replace(/^response\./, ""));
+      const delim = t.lastIndexOf(".");
+      const eventField = fieldEvents[t.slice(0, delim)];
+      if (eventField && (t.endsWith(".delta") || t.endsWith(".done"))) {
+        const [hint, field] = eventField;
+        const out = hint === "output_text" || hint === "refusal" ? atPart(d, hint) : atItem(d, hint);
+        if (t.endsWith(".delta")) {
+          if (typeof d.delta !== "string") v.push(`${t} is missing its string delta`);
+          else {
+            out[field] = (out[field] ?? "") + d.delta;
+            const fields = fragments.get(out) ?? new Set<string>();
+            fields.add(field);
+            fragments.set(out, fields);
+          }
+        } else if (typeof d[field] === "string") {
+          if (fragments.get(out)?.has(field) && out[field] !== d[field]) v.push(`${t} deltas do not concatenate to .done ${field}`);
+          out[field] = d[field];
+        } else v.push(`${t} is missing ${field}`);
+        continue;
+      }
       switch (t) {
         case "response.created":
           if (created || toks.length > 1) v.push("response.created is not the first event");
           created = true;
           break;
-        case "response.output_item.added":
-          items.set(d.output_index, clone(d.item));
-          if (d.item?.type === "function_call" && d.item.arguments !== "") {
-            w.push("function_call output_item.added carries non-empty arguments");
+        case "response.output_item.added": {
+          const before = items.get(d.output_index);
+          if (before?.type) v.push(`duplicate or late output_item.added at ${d.output_index}`);
+          if (isObj(d.item)) items.set(d.output_index, clone(d.item));
+          break;
+        }
+        case "response.content_part.added":
+        case "response.content_part.done": {
+          const part = atPart(d);
+          if (isObj(d.part)) {
+            if (t.endsWith(".done")) reconcile(part, d.part, `output[${d.output_index}].content[${d.content_index}]`, true);
+            Object.assign(part, d.part);
           }
           break;
-        case "response.function_call_arguments.delta":
-          argBuf.set(d.item_id, (argBuf.get(d.item_id) ?? "") + (d.delta ?? ""));
+        }
+        case "response.output_text.annotation.added": {
+          const part = atPart(d, "output_text");
+          if (Number.isSafeInteger(d.annotation_index) && d.annotation_index >= 0 && isObj(d.annotation)) (part.annotations ??= [])[d.annotation_index] = d.annotation;
+          else v.push("invalid annotation event");
           break;
-        case "response.function_call_arguments.done": {
-          const acc = argBuf.get(d.item_id);
-          if (typeof d.item_id === "string" && typeof d.arguments === "string") doneArgs.set(d.item_id, d.arguments);
-          if (acc !== undefined && acc !== d.arguments) v.push("function_call_arguments deltas do not concatenate to .done arguments");
+        }
+        case "response.web_search_call.in_progress":
+        case "response.web_search_call.searching":
+        case "response.web_search_call.completed": {
+          atItem(d, "web_search_call");
+          if (hostedSearchDone.has(d.output_index)) v.push(`web search event after completion for output[${d.output_index}]`);
+          if (t.endsWith(".completed")) hostedSearchDone.add(d.output_index);
           break;
         }
         case "response.output_item.done": {
           const before = items.get(d.output_index);
-          if (before?.type === "function_call" && d.item?.type === "function_call") {
-            for (const k of ["call_id", "name", "id"] as const) {
-              if (before[k] && d.item[k] && before[k] !== d.item[k]) v.push(`function_call ${k} changed between output_item.added and .done: ${truncate(String(before[k]), 40)} → ${truncate(String(d.item[k]), 40)}`);
-            }
+          if (isObj(d.item)) {
+            if (before) reconcile(before, d.item, `output[${d.output_index}]`, true);
+            items.set(d.output_index, { ...before, ...d.item });
           }
-          items.set(d.output_index, clone(d.item));
           break;
         }
         case "error":
+          streamError = { error: { code: d.code, message: d.message, param: d.param } };
           v.push(`error event in stream: ${truncate(JSON.stringify(d), 120)}`);
           break;
         default:
@@ -218,23 +290,22 @@ export const openaiResponses: Adapter = {
     }
 
     if (!created) v.push("no response.created event");
-    if (!terminal) v.push("no terminal response.completed / incomplete / failed event");
+    if (!terminal && !streamError) v.push("no terminal response.completed / incomplete / failed event");
     if (missingSeq) w.push(`${missingSeq} events without sequence_number`);
 
-    let body: Obj = terminal ?? { status: "completed", output: [] };
-    const streamed = [...items.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
-    if ((!Array.isArray(body.output) || body.output.length === 0) && streamed.length) {
-      if (terminal) w.push("terminal response has empty output; rebuilt from output_item events");
-      body = { ...body, output: streamed };
-    }
-    for (const item of Array.isArray(body.output) ? body.output : []) {
-      if (item?.type === "function_call" && typeof item.id === "string" && doneArgs.has(item.id)) {
-        const expectedArgs = doneArgs.get(item.id)!;
-        if (expectedArgs.length > 0 && (!item.arguments || item.arguments === "")) {
-          v.push(`function_call "${item.name ?? item.id}" arguments from .done event were dropped in final output`);
-        }
+    const body: Obj = terminal ? { ...terminal } : { status: streamError ? "failed" : "incomplete" };
+    const output: Obj[] = Array.isArray(body.output) ? body.output.slice() : [];
+    for (const [index, item] of items) {
+      if (!Number.isSafeInteger(index) || index < 0 || index > events.length) { v.push(`invalid output_index ${index}`); continue; }
+      if (output[index]) reconcile(item, output[index], `output[${index}]`, !!terminal && body.status === "completed");
+      else {
+        if (terminal && body.status === "completed") v.push(`output[${index}] missing from terminal snapshot`);
+        output[index] = item;
       }
+      if (hostedSearchDone.has(index) && output[index]?.status !== "completed") v.push(`completed web search output[${index}] is missing or has inconsistent status`);
     }
+    body.output = output.filter(Boolean);
+    if (streamError) body.error = streamError.error;
     const ir = openaiResponses.parse(status, body);
     ir.stream = { grammar: compressTokens(toks), violations: v, warnings: w, events: events.length, done_sentinel: done, usage_chunks: 0, ...(foreignSeen.size ? { foreign_events: [...foreignSeen].sort() } : {}) };
     return ir;
@@ -262,7 +333,6 @@ export const openaiResponses: Adapter = {
     if (opts.chain === "previous_response_id" && ir.body?.id) {
       // 链式续写：只发新的输入，历史由服务端按 previous_response_id 还原
       const next: Obj = { ...body, previous_response_id: ir.body.id, input: outputs };
-      delete next.instructions;
       return { body: next, applied };
     }
     const input: Obj[] = Array.isArray(body.input) ? body.input : [{ role: "user", content: String(body.input ?? "") }];
@@ -310,6 +380,7 @@ export const openaiResponses: Adapter = {
       tools: toolsArr.filter((t) => t.type === "function").map((t) => ({ name: t.name, strict: t.strict, schema: t.parameters })),
       raw_tool_types: toolsArr.filter((t) => t.type !== "function").map((t) => t.type),
       tool_choice: normalizeChoice(body.tool_choice),
+      tool_allowed_names: allowedNames(body.tool_choice),
       parallel_single: body.parallel_tool_calls === false,
       rf_schema: body.text?.format?.schema,
       rf_strict: body.text?.format?.strict,

@@ -22,7 +22,8 @@ test("hello billed 5000 tokens by a hidden prompt is flagged as S2 on every prot
   try {
     for (const proto of ["openai_chat", "anthropic_messages", "openai_responses"] as const) {
       const { findings, run } = await probeOnce(mockTarget("rev", gw.url, mock.url), "H1-hidden-prompt-overhead", proto);
-      assert.ok(has(findings, "REQUEST_REWRITE", "hidden content suspected"), `${proto}: ${describeFindings(findings)} input=${run.turns[0]?.ir.metrics.input}`);
+      assert.ok(has(findings, "INCONCLUSIVE", "probe threshold"), describeFindings(findings));
+      assert.ok(has(findings, "REQUEST_REWRITE", "injected a system prompt"), `${proto}: ${describeFindings(findings)} input=${run.turns[0]?.ir.metrics.input}`);
       assert.ok(findings.some((f) => f.severity === "S2"));
     }
     const { findings } = await probeOnce(mockTarget("rev", gw.url, mock.url), "H2-token-count-linearity", "openai_chat");

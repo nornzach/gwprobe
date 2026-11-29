@@ -14,4 +14,4 @@ extra:
   gemini_generate:
     generationConfig:
       responseFormat: { text: { mimeType: APPLICATION_JSON, schema: { type: object, properties: { ok: { type: boolean } }, required: [ok] } } }
-expect: { ok: true, json_text: true }
+expect: { ok: true, schema_valid: true }

@@ -31,5 +31,6 @@ request:
   messages:
     - role: user
       content: "${text}"
+extra: { openai_responses: { max_output_tokens: 16 } }
 signals:
   - { id: "anchor.tok.${key}", from: metric, path: input }

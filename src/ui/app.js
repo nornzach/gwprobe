@@ -30,14 +30,18 @@ function toast(msg, err = false) {
   setTimeout(() => el.remove(), err ? 6000 : 3500);
 }
 
-const PROTO = { openai_chat: "OpenAI Chat", anthropic_messages: "Anthropic Messages", openai_responses: "OpenAI Responses", gemini_generate: "Gemini generateContent" };
+const PROTO = { openai_chat: "OpenAI Chat Completions", anthropic_messages: "Anthropic Messages", openai_responses: "OpenAI Responses", gemini_generate: "Gemini generateContent" };
 const PROTO_SHORT = { openai_chat: "Chat", anthropic_messages: "Messages", openai_responses: "Responses", gemini_generate: "Gemini" };
+const PROTO_DOC = {
+  openai_chat: "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+  anthropic_messages: "https://platform.claude.com/docs/en/api/messages",
+  openai_responses: "https://developers.openai.com/api/reference/resources/responses/methods/create",
+  gemini_generate: "https://aistudio.google.com/api-reference/generate-content/generate-content",
+};
 const DEFAULT_PATH = { openai_chat: "/v1/chat/completions", anthropic_messages: "/v1/messages", openai_responses: "/v1/responses", gemini_generate: "/v1beta/models/{model}:generateContent" };
-const SEV = ["S1", "S2", "S3", "S4"];
-const SEV_TEXT = { S1: "中断 agent 循环", S2: "静默降级", S3: "形状偏差", S4: "外观差异" };
 const LABEL = {
-  ACCEPT_FLIP: "应拒却收",
-  REJECT_FLIP: "应收却拒",
+  ACCEPT_FLIP: "拒绝预期未满足",
+  REJECT_FLIP: "成功预期未满足",
   MISSING: "字段缺失",
   EXTRA: "多出字段",
   TYPE_CHANGED: "类型改变",
@@ -45,9 +49,9 @@ const LABEL = {
   ORDER_CHANGED: "顺序改变",
   ID_SHAPE: "ID 形状",
   SEMANTIC_DEGRADED: "语义降级",
-  PARAM_IGNORED: "参数被忽略",
+  PARAM_IGNORED: "参数效果待核对",
   STREAM_GRAMMAR: "流式语法",
-  STREAM_BUFFERED: "假流式缓冲",
+  STREAM_BUFFERED: "流式片段集中到达",
   USAGE_ARITH: "usage 算术",
   REQUEST_REWRITE: "请求改写",
   RESPONSE_REWRITE: "响应改写",
@@ -59,7 +63,12 @@ const LABEL = {
 const COSTS = ["zero", "low", "high"];
 const COST_TEXT = { zero: "零成本", low: "低成本", high: "高成本" };
 const ORACLE_TEXT = { shape: "形状", baseline_diff: "基线差分", should_fail: "应失败", stat: "统计", timing: "时序" };
-const TIER_ZH = { deterministic: "确定性实锤", baseline_diff: "基线差分", behavioral: "行为采样" };
+const RUN_MODES = {
+  run: { title: "网关兼容性", description: "检查网关的请求与响应行为，默认使用通用兼容性套餐。", hint: "支持多个目标和基线对照" },
+  agent_eval: { title: "真实 CLI 测试", description: "运行 Claude Code、Codex、opencode 或 pi，检查它完成任务的实际产物。", hint: "每次运行一个客户端和一个任务" },
+  selfcheck: { title: "本机 mock 自检", description: "把本机模拟服务同时当作目标和基线，检查 gwprobe 的判定。", hint: "本地执行，无需 API Key" },
+};
+const RUN_STEPS = ["选择测试", "配置目标", "确认范围"];
 const PRESETS = {
   DeepSeek: { name: "deepseek", base_url: "https://api.deepseek.com", protocols: ["openai_chat", "anthropic_messages", "openai_responses"], models: { openai_chat: "deepseek-flash", anthropic_messages: "deepseek-flash", openai_responses: "deepseek-flash" }, paths: { anthropic_messages: "/anthropic/v1/messages" }, api_key_env: "DEEPSEEK_API_KEY" },
   OpenRouter: { name: "openrouter", base_url: "https://openrouter.ai/api", protocols: ["openai_chat", "openai_responses"], models: {}, paths: {}, api_key_env: "OPENROUTER_API_KEY" },
@@ -90,7 +99,7 @@ const S = {
   config: null,
   sel: {
     targets: new Set(store.get("targets", [])),
-    protocols: new Set(store.get("protocols", Object.keys(PROTO))),
+    protocols: new Set(store.get("protocols", store.get("quick_protocols", ["openai_chat"]))),
     probes: store.get("probes", null) ? new Set(store.get("probes", [])) : null,
     baseline: store.get("baseline", ""),
     maxCost: store.get("maxCost", "low"),
@@ -102,19 +111,14 @@ const S = {
     apiKey: "",
     model: store.get("quick_model", ""),
     modelsList: [],
-    protocols: new Set(store.get("quick_protocols", ["openai_chat"])),
-    preset: store.get("quick_preset", "compact"),
-    groupTest: store.get("quick_groupTest", false),
     showKey: false,
     fetchingModels: false,
-    advancedOpen: store.get("quick_advancedOpen", false),
   },
+  run: { step: 0, kind: "", preset: "quick", source: "inline", agent: "claude", scenario: "config-port", target: "", localProtocols: new Set(Object.keys(PROTO)), review: null, busy: false, error: "" },
   job: null,
   report: null,
   reportName: store.get("reportName", null),
-  filters: { sev: new Set(SEV), showInc: false, q: "" },
-  groupFindings: true,
-  view: "findings",
+  technicalOpen: false,
   reports: [],
   baselines: [],
   drawer: null,
@@ -125,10 +129,11 @@ const S = {
 const saveSel = () => {
   store.set("targets", [...S.sel.targets]);
   store.set("protocols", [...S.sel.protocols]);
-  if (S.sel.probes) store.set("probes", [...S.sel.probes]);
+  store.set("probes", S.sel.probes ? [...S.sel.probes] : null);
   store.set("baseline", S.sel.baseline);
   store.set("maxCost", S.sel.maxCost);
   store.set("concurrency", S.sel.concurrency);
+  store.set("groupTest", S.sel.groupTest);
 };
 
 // ---------- 通用渲染 ----------
@@ -138,10 +143,10 @@ function jsonView(v) {
     try {
       v = JSON.parse(v);
     } catch {
-      return h("pre", { class: "code" }, v);
+      return h("pre", { class: "code" }, safeText(v));
     }
   }
-  const s = JSON.stringify(v, null, 2) ?? "undefined";
+  const s = JSON.stringify(v, redactValue, 2) ?? "未记录";
   const esc = s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
   const html = esc.replace(/("(\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g, (m) => {
     let c = "n";
@@ -155,7 +160,12 @@ function jsonView(v) {
 const card = (title, body, extra) => h("section", { class: "card" }, h("h3", {}, title, extra ? h("span", { class: "sp" }, extra) : null), h("div", { class: "body" }, body));
 const sevBadge = (s) => h("span", { class: `sev ${s}` }, s);
 const labelChip = (l) => h("span", { class: "chip", title: l }, LABEL[l] ?? l);
-const cellKey = (r) => `${r.target}/${r.protocol}`;
+const cellKey = (r) => JSON.stringify([r.target, r.protocol]);
+const probeFor = (d, id) => d.probes?.find((p) => p.id === id);
+const protocolName = (id) => Object.hasOwn(PROTO, id) ? PROTO[id] : "协议未记录";
+const protocolLink = (id) => Object.hasOwn(PROTO_DOC, id)
+  ? h("a", { href: PROTO_DOC[id], target: "_blank", rel: "noopener noreferrer" }, protocolName(id))
+  : protocolName(id);
 function modal(title, body, onOk, okText = "确定") {
   const m = $("#modal");
   const close = () => {
@@ -205,27 +215,84 @@ function svg(tag, attrs, ...kids) {
   return el;
 }
 
-function summarize(run) {
-  const turns = run.turns ?? [];
-  const err = turns.find((t) => !t.ir.ok)?.ir.error;
-  return {
-    statuses: turns.map((t) => t.exchange.status),
-    tool_calls: turns.map((t) => t.ir.tool_calls.length),
-    finish: turns.at(-1)?.ir.finish_raw,
-    error: err ? `${err.type ?? ""} ${err.message ?? ""}`.trim() : undefined,
-    reasoning: turns.map((t) => t.ir.reasoning_field).find(Boolean),
-    grammar: turns.find((t) => t.ir.stream)?.ir.stream.grammar,
-    latency: Math.round(turns.reduce((n, t) => n + t.exchange.latency_ms, 0)),
-    outcome: run.outcome,
-    samples: 1 + (run.samples?.length ?? 0),
-  };
+
+const SECRET_FIELD = /(?:^|[-_])(?:authorization|cookie|credentials?|password|secret|(?:api|private)[_-]?key|(?:access|auth|bearer|refresh|session|id)[_-]?token|token)(?:$|[-_])/i;
+const PUBLIC_HEADERS = new Set(["accept", "content-type", "anthropic-version", "anthropic-beta", "openai-beta", "retry-after", "request-id", "x-request-id"]);
+
+function maskCredentials(text) {
+  return text
+    .replace(/\b(?:sk-[\w-]{8,}|AIza[\w-]{20,}|xox[a-z]-[\w-]{8,}|gh[pousr]_[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)/g, "***")
+    .replace(/^([ \t]*(?:authorization|proxy-authorization|cookie|set-cookie|(?:x-|x-goog-)?api-key)[ \t]*:[ \t]*).*$/gim, "$1***")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 ***")
+    .replace(/(\b(?:[\w-]*(?:authorization|cookie)|api[_-]?key|password|(?:client[_-]?)?secret|(?:access|auth|refresh|session)[_-]?token)["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)/gi,
+      (_, field, val) => `${field}${val.startsWith('"') ? '"***"' : val.startsWith("'") ? "'***'" : "***"}`);
 }
 
-function toCurl(ex) {
-  const hs = Object.entries(ex.request_headers)
-    .map(([k, v]) => `-H '${k}: ${v === "***" ? (k === "authorization" ? "Bearer $GWPROBE_KEY" : "$GWPROBE_KEY") : v}'`)
-    .join(" \\\n  ");
-  return `curl -sS ${ex.request_body.stream ? "-N " : ""}'${ex.url}' \\\n  ${hs} \\\n  -d '${JSON.stringify(ex.request_body).replace(/'/g, "'\\''")}'`;
+function safeQuery(params) {
+  if (params.get("alt") === "sse") return params.size === 1 ? "?alt=sse" : "?alt=sse&…";
+  return params.size ? "?…" : "";
+}
+
+function safeUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" || url.protocol === "http:") return `${url.origin}${maskCredentials(url.pathname)}${safeQuery(url.searchParams)}`;
+  } catch {}
+  return "";
+}
+
+function safePath(value) {
+  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")) return "";
+  const path = value.split("#", 1)[0];
+  const queryAt = path.indexOf("?");
+  if (queryAt === -1) return maskCredentials(path);
+  return maskCredentials(path.slice(0, queryAt)) + safeQuery(new URLSearchParams(path.slice(queryAt)));
+}
+
+function safeText(value) {
+  const text = String(value ?? "").replace(/\bhttps?:\/\/[^\s<>"'`\\]+|\/[^/\s<>"'`\\?]*\?[^\s<>"'`\\]+/gi,
+    (url) => (url.startsWith("/") ? safePath(url) : safeUrl(url)) || "[地址已隐藏]");
+  return maskCredentials(text);
+}
+
+function redactValue(key, value) {
+  if (SECRET_FIELD.test(key)) return "***";
+  return typeof value === "string" ? safeText(value) : value;
+}
+
+function safeHeaders(headers) {
+  return Object.fromEntries(Object.entries(headers ?? {}).map(([name, value]) => [name, PUBLIC_HEADERS.has(name.toLowerCase()) ? safeText(value) : "***"]));
+}
+
+function wireMethod(ex, probe) {
+  const recorded = String(ex?.method ?? ex?.request_method ?? "").toUpperCase();
+  return /^[A-Z]+$/.test(recorded) ? recorded : probe?.http?.method ?? (probe?.http ? "GET" : "POST");
+}
+
+function wireEndpoint(ex, probe) {
+  const url = safeUrl(ex?.url);
+  return url ? `${wireMethod(ex, probe)} ${url}` : "";
+}
+
+
+function hasWireBody(ex, probe) {
+  const method = wireMethod(ex, probe);
+  return !["GET", "HEAD", "DELETE", "OPTIONS"].includes(method) && ex?.no_body !== true && (!probe?.http || probe.http.body != null);
+}
+
+function toCurl(ex, probe) {
+  const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const url = safeUrl(ex.url).replace(/([?&])…$/, "$1QUERY");
+  const parts = ["curl -sS --globoff", `-X ${quote(wireMethod(ex, probe))}`, quote(url)];
+  if (ex.events || ex.request_body?.stream === true) parts.push("-N");
+  for (const [name, value] of Object.entries(safeHeaders(ex.request_headers))) {
+    const key = name.toLowerCase();
+    if (value !== "***") parts.push(`-H ${quote(`${name}: ${value}`)}`);
+    else if (key === "authorization") parts.push('-H "Authorization: Bearer $GWPROBE_KEY"');
+    else if (["x-api-key", "api-key", "x-goog-api-key"].includes(key)) parts.push(`-H "${key}: $GWPROBE_KEY"`);
+  }
+  if (hasWireBody(ex, probe) && ex.request_body != null) parts.push(`--data-raw ${quote(JSON.stringify(ex.request_body, redactValue))}`);
+  return parts.join(" \\\n  ");
 }
 
 // ---------- 顶栏 ----------
@@ -248,7 +315,7 @@ function renderNav() {
           "span",
           { class: "pill", onclick: () => go("run") },
           h("span", { class: `dot ${j.status === "running" ? "live" : j.status === "done" ? "ok" : "bad"}` }),
-          j.status === "running" ? `运行中 ${j.index}/${j.total || "…"}` : j.status === "done" ? "已完成" : j.status === "cancelled" ? "已取消" : "出错",
+          j.status === "running" ? j.kind === "agent_eval" ? "CLI 执行中" : `运行中 ${j.index}/${j.total || "…"}` : j.status === "done" ? "已完成" : j.status === "cancelled" ? "已取消" : "出错",
         )
       : null,
   ].filter(Boolean));
@@ -260,31 +327,68 @@ function go(tab) {
   if (tab === "history") loadHistory();
 }
 
+
+function activateReview() {
+  if (S.tab === "results" || !S.report?.insights?.customer_html || !/^#review(?:\?|$)/.test(location.hash)) return false;
+  go("results");
+  return true;
+}
+window.addEventListener("hashchange", activateReview, { capture: true });
 // ---------- 运行页 ----------
 
-function effectiveProbes() {
-  const all = S.config?.probes ?? [];
-  const allowed = all.filter((p) => COSTS.indexOf(p.cost) <= COSTS.indexOf(S.sel.maxCost));
-  return S.sel.probes ? allowed.filter((p) => S.sel.probes.has(p.id)) : allowed;
+function selectedProbes() {
+  const c = S.config;
+  const choice = S.run.preset;
+  if (choice === "custom") return c.probes.filter((p) => (!S.sel.probes || S.sel.probes.has(p.id)) && COSTS.indexOf(p.cost) <= COSTS.indexOf(S.sel.maxCost));
+  const preset = c.presets.find((p) => p.id === choice);
+  if (!preset) return [];
+  const ids = new Set(preset.probes);
+  return c.probes.filter((p) => ids.has(p.id));
 }
-function estimate() {
-  const probes = effectiveProbes();
-  const targets = (S.config?.targets ?? []).filter((t) => S.sel.targets.has(t.name));
-  const live = S.sel.baseline.startsWith("t:") ? S.config.targets.find((t) => t.name === S.sel.baseline.slice(2)) : null;
-  let n = 0;
-  for (const t of [...targets, ...(live ? [live] : [])]) {
-    for (const p of probes) for (const pr of p.protocols) if (S.sel.protocols.has(pr) && t.protocols.includes(pr) && (!p.mock_only || t.upstream_mock)) n += Math.ceil(p.turns / 2) * (p.samples ?? 1);
+
+function probeMix(probes) {
+  let auto = 0;
+  let high = 0;
+  for (const probe of probes) {
+    if (probe.pack === "auto") auto++;
+    if (probe.cost === "high") high++;
   }
-  return n;
+  return [
+    probes.length > auto ? `${(probes.length - auto).toLocaleString()} 个手写探针` : null,
+    auto ? `${auto.toLocaleString()} 个自动生成的接受度探针` : null,
+    high ? `其中 ${high.toLocaleString()} 个高成本探针` : null,
+  ].filter(Boolean).join(" · ");
+}
+
+function allowedProtocols() {
+  if (S.run.kind === "agent_eval") return [S.config.agent_eval_agents[S.run.agent].protocol];
+  return S.config.presets.find((p) => p.id === S.run.preset)?.protocols ?? Object.keys(PROTO);
+}
+
+function protocolChoices() {
+  const { kind, source, localProtocols } = S.run;
+  const chosen = kind === "selfcheck" ? localProtocols : S.sel.protocols;
+  const targets = kind === "run" && source === "saved"
+    ? S.config.targets.filter((target) => S.sel.targets.has(target.name))
+    : null;
+  return allowedProtocols().map((protocol) => {
+    if (!targets) return { protocol, enabled: true, checked: kind === "agent_eval" || chosen.has(protocol) };
+    const enabled = targets.filter((target) => target.protocols.includes(protocol));
+    const ready = enabled.filter((target) => target.models[protocol]).length;
+    let note;
+    if (targets.length && !ready) note = enabled.length ? "缺少 Model ID" : "所选目标未启用";
+    else if (ready && ready < targets.length) note = `${ready} / ${targets.length} 个目标已配置`;
+    return { protocol, enabled: ready > 0, checked: ready > 0 && chosen.has(protocol), note };
+  });
+}
+
+function selectedProtocols(choices = protocolChoices()) {
+  return choices.filter((choice) => choice.checked).map((choice) => choice.protocol);
 }
 
 function saveQuick() {
   store.set("quick_url", S.quick.url);
   store.set("quick_model", S.quick.model);
-  store.set("quick_protocols", [...S.quick.protocols]);
-  store.set("quick_preset", S.quick.preset);
-  store.set("quick_groupTest", S.quick.groupTest);
-  store.set("quick_advancedOpen", S.quick.advancedOpen);
 }
 
 function quickNormalizeLocal(raw) {
@@ -306,20 +410,9 @@ function quickNormalizeLocal(raw) {
   return { base_url: u, detected_protocol: proto };
 }
 
-function quickProbes() {
-  const c = S.config;
-  if (!c) return [];
-  if (S.quick.preset === "__all__") {
-    return c.probes.filter((p) => p.cost !== "high" && p.pack !== "auto" && !p.mock_only);
-  }
-  const ps = (c.presets ?? []).find((x) => x.id === S.quick.preset);
-  const idSet = new Set(ps?.probes ?? []);
-  return c.probes.filter((p) => idSet.has(p.id) && (ps?.allowHighCost || p.cost !== "high") && !p.mock_only);
-}
-
 async function fetchQuickModels() {
   const rawUrl = S.quick.url.trim();
-  if (!/^https?:\/\//i.test(rawUrl)) return toast("请先填写以 http:// 或 https:// 开头的网关 URL", true);
+  if (!/^https?:\/\//i.test(rawUrl) || !URL.canParse(rawUrl)) return toast("请先填写有效的 Base URL", true);
   S.quick.fetchingModels = true;
   render();
   try {
@@ -328,11 +421,10 @@ async function fetchQuickModels() {
       body: JSON.stringify({
         base_url: rawUrl,
         api_key: S.quick.apiKey.trim(),
-        protocol: [...S.quick.protocols][0],
+        protocol: selectedProtocols()[0],
       }),
     });
     if (res.normalized_base_url) S.quick.url = res.normalized_base_url;
-    if (res.detected_protocol && S.quick.protocols.size <= 1) S.quick.protocols = new Set([res.detected_protocol]);
     if (!res.ok) {
       toast(`拉取模型失败：${res.error || "未知错误"}`, true);
     } else {
@@ -349,518 +441,387 @@ async function fetchQuickModels() {
   }
 }
 
-function startQuickRun() {
-  const rawUrl = S.quick.url.trim();
+function inlineTarget() {
+  const input = S.quick.url.trim();
   const model = S.quick.model.trim();
-  if (!/^https?:\/\//i.test(rawUrl)) return toast("请填写以 http:// 或 https:// 开头的 Base URL", true);
-  if (!model) return toast("请填写或拉取 Model ID", true);
-  if (!S.quick.protocols.size) return toast("请至少勾选 1 个测试协议", true);
-  const { base_url } = quickNormalizeLocal(rawUrl);
-  S.quick.url = base_url;
-  saveQuick();
-  const probes = quickProbes().map((p) => p.id);
-  if (!probes.length) return toast("当前预设下没有可用探针", true);
-  const b = S.sel.baseline;
-  postJob({
-    kind: "run",
-    inline_target: {
-      base_url,
-      api_key: S.quick.apiKey.trim(),
-      model,
-    },
-    probes,
-    protocols: [...S.quick.protocols],
-    baseline: b.startsWith("t:") ? b.slice(2) : undefined,
-    baseline_dir: b.startsWith("d:") ? b.slice(2) : undefined,
-    concurrency: S.sel.concurrency,
-    group_test: !!S.quick.groupTest,
-  });
+  if (!/^https?:\/\//i.test(input) || !URL.canParse(input)) throw new Error("请填写有效的 Base URL");
+  if (!model) throw new Error("请填写 Model ID");
+  return { base_url: quickNormalizeLocal(input).base_url, model, api_key: S.quick.apiKey.trim() };
 }
 
 async function saveQuickTarget() {
-  const rawUrl = S.quick.url.trim();
-  const model = S.quick.model.trim();
-  if (!/^https?:\/\//i.test(rawUrl)) return toast("请填写合法的 Base URL", true);
-  const { base_url } = quickNormalizeLocal(rawUrl);
-  S.quick.url = base_url;
-  let host = "quick-target";
-  try {
-    host = new URL(base_url).hostname.replace(/[^A-Za-z0-9._-]/g, "-") || "quick-target";
-  } catch {}
-  const protos = [...S.quick.protocols];
+  let input;
+  try { input = inlineTarget(); } catch (e) { return toast(e.message, true); }
+  const base_url = input.base_url;
+  const protos = selectedProtocols();
   if (!protos.length) return toast("请至少选择一个协议", true);
-  const models = Object.fromEntries(protos.map((p) => [p, model]));
+  const host = new URL(base_url).hostname.replace(/[^A-Za-z0-9._-]/g, "-") || "quick-target";
+  const existing = new Set(S.config.targets.map((t) => t.name));
+  let name = host;
+  for (let n = 2; existing.has(name); n++) name = `${host}-${n}`;
+  const models = Object.fromEntries(protos.map((p) => [p, input.model]));
   try {
-    S.config = await api(`/api/targets/${encodeURIComponent(host)}`, {
+    S.config = await api(`/api/targets/${encodeURIComponent(name)}`, {
       method: "PUT",
       body: JSON.stringify({
         base_url,
         protocols: protos,
         models,
-        api_key: S.quick.apiKey.trim(),
+        api_key: input.api_key,
       }),
     });
-    S.sel.targets.add(host);
+    S.sel.targets.add(name);
     saveSel();
     saveQuick();
-    toast(`已保存常用目标「${host}」`);
+    toast(`已保存常用目标「${name}」`);
     render();
   } catch (e) {
     toast(`保存失败：${e.message}`, true);
   }
 }
 
-function viewRun() {
+function runStep(step) {
+  S.run.step = step;
+  S.run.review = null;
+  S.run.error = "";
+  render();
+  $("#run-step-title")?.focus();
+}
+
+function pickProtocol(p, checked) {
+  const set = S.run.kind === "selfcheck" ? S.run.localProtocols : S.sel.protocols;
+  checked ? set.add(p) : set.delete(p);
+  if (S.run.kind === "run") saveSel();
+  S.run.error = "";
+  render();
+  $(`#run-protocol-${p}`)?.focus({ preventScroll: true });
+}
+
+function chooseMode(kind) {
+  if (kind === S.run.kind) return;
+  Object.assign(S.run, { kind, preset: kind === "run" ? "compatibility" : "quick", source: "inline", target: "", error: "" });
+  render();
+}
+
+function chooseSuite(id) {
+  S.run.preset = id;
+  const protocols = allowedProtocols();
+  if (protocols.length < Object.keys(PROTO).length && !selectedProtocols().length) {
+    const set = S.run.kind === "selfcheck" ? S.run.localProtocols : S.sel.protocols;
+    for (const p of protocols) set.add(p);
+  }
+  render();
+  $(".run-range select")?.focus({ preventScroll: true });
+}
+
+function runSelect(label, values, value, change) {
+  const options = (rows) => rows.map(([id, title]) => Array.isArray(title)
+    ? h("optgroup", { label: id }, options(title))
+    : h("option", { value: id }, title));
+  const select = h("select", { onchange: (e) => change(e.target.value) }, options(values));
+  select.value = value;
+  return h("label", { class: "quick-field" }, h("span", {}, label), select);
+}
+
+function customProbes() {
   const c = S.config;
-  if (!c) return h("div", { class: "empty" }, "加载中…");
-  const running = S.job?.status === "running";
-  const qProbes = quickProbes();
-  const qPresetDef = (c.presets ?? []).find((x) => x.id === S.quick.preset);
-  const qProtoList = [...S.quick.protocols];
-  const qRunsEst = qProbes.reduce((n, p) => n + p.protocols.filter((pr) => S.quick.protocols.has(pr)).length, 0);
+  const groups = Map.groupBy(c.probes.filter((p) => COSTS.indexOf(p.cost) <= COSTS.indexOf(S.sel.maxCost)), (p) => p.group);
+  const list = h("div", { class: "custom-probes" });
+  const search = h("input", { type: "search", "aria-label": "搜索自定义探针", placeholder: "搜索名称或 ID", oninput: (e) => show(e.target.value) });
+  const summary = h("span", { class: "small muted", role: "status" });
+  function update(ids, checked) {
+    S.sel.probes ??= new Set(c.probes.map((p) => p.id));
+    for (const id of ids) checked ? S.sel.probes.add(id) : S.sel.probes.delete(id);
+    saveSel();
+    summary.textContent = `已选 ${selectedProbes().length} 个探针`;
+  }
+  function show(query = "") {
+    const q = query.trim().toLowerCase();
+    list.replaceChildren();
+    for (const [group, probes] of groups) {
+      const hits = q ? probes.filter((p) => `${p.id} ${p.title} ${group}`.toLowerCase().includes(q)) : probes;
+      if (!hits.length) continue;
+      const detail = h("details", { open: !!q }, h("summary", {}, `${group} · ${hits.length} 个`));
+      const body = h("div", {});
+      detail.append(body);
+      detail.addEventListener("toggle", () => {
+        if (!detail.open || body.childElementCount) return;
+        const ids = hits.map((p) => p.id);
+        const choose = (on) => {
+          update(ids, on);
+          for (const input of body.querySelectorAll("input")) input.checked = on;
+        };
+        body.append(h("div", { class: "row" }, h("button", { class: "btn sm", onclick: () => choose(true) }, "全选本组"), h("button", { class: "btn sm", onclick: () => choose(false) }, "清空本组")),
+          ...hits.map((p) => h("label", { class: "pick" }, h("input", { type: "checkbox", checked: !S.sel.probes || S.sel.probes.has(p.id), onchange: (e) => update([p.id], e.target.checked) }), h("span", {}, h("code", {}, p.id), " · ", p.title))));
+      });
+      list.append(detail);
+    }
+    if (!list.childElementCount) list.append(h("p", { class: "small muted" }, "没有匹配的探针。"));
+  }
+  summary.textContent = `已选 ${selectedProbes().length} 个探针`;
+  show();
+  return h("div", {}, h("div", { class: "run-options" },
+    runSelect("成本上限", COSTS.map((cost) => [cost, COST_TEXT[cost]]), S.sel.maxCost, (value) => { S.sel.maxCost = value; saveSel(); render(); }),
+    search, summary,
+    h("button", { class: "btn sm", onclick: () => { S.sel.probes = null; saveSel(); render(); } }, "全部"),
+    h("button", { class: "btn sm", onclick: () => { S.sel.probes = new Set(); saveSel(); render(); } }, "清空")), list);
+}
 
-  const quickCard = h(
-    "section",
-    { class: "card quick-card" },
-    h(
-      "h3",
-      {},
-      "即填即测",
-      
-      h("span", { class: "sp small" }, S.quick.apiKey ? "API Key 仅保留在当前内存，不会写入配置或日志" : "输入 URL、API Key 与 Model ID 即可开测"),
-    ),
-    h(
-      "div",
-      { class: "body" },
-      h(
-        "div",
-        { class: "quick-fields" },
-        h(
-          "div",
-          { class: "quick-field" },
-          h("label", {}, "Base URL（支持直接粘贴完整端点）"),
-          h("input", {
-            type: "url",
-            value: S.quick.url,
-            placeholder: "https://api.example.com 或 .../v1/chat/completions",
-            oninput: (e) => {
-              S.quick.url = e.target.value;
-            },
-            onblur: (e) => {
-              const norm = quickNormalizeLocal(e.target.value);
-              if (norm.base_url && norm.base_url !== S.quick.url) {
-                S.quick.url = norm.base_url;
-                if (norm.detected_protocol) {
-                  S.quick.protocols = new Set([norm.detected_protocol]);
-                  toast(`已识别端点并自动切换到 ${PROTO_SHORT[norm.detected_protocol]}`);
-                }
-                saveQuick();
-                render();
-              } else {
-                saveQuick();
-              }
-            },
-          }),
-        ),
-        h(
-          "div",
-          { class: "quick-field" },
-          h("label", {}, "API Key"),
-          h(
-            "div",
-            { class: "input-group" },
-            h("input", {
-              type: S.quick.showKey ? "text" : "password",
-              value: S.quick.apiKey,
-              placeholder: "sk-...（选填，留空测无鉴权/公开端口）",
-              autocomplete: "off",
-              oninput: (e) => {
-                S.quick.apiKey = e.target.value;
-              },
-            }),
-            h(
-              "button",
-              {
-                class: "btn sm",
-                type: "button",
-                title: S.quick.showKey ? "隐藏 Key" : "显示 Key",
-                onclick: () => {
-                  S.quick.showKey = !S.quick.showKey;
-                  render();
-                },
-              },
-              S.quick.showKey ? "隐藏" : "显示",
-            ),
-          ),
-        ),
-        h(
-          "div",
-          { class: "quick-field" },
-          h("label", {}, "Model ID"),
-          h(
-            "div",
-            { class: "input-group" },
-            h("input", {
-              type: "text",
-              list: "quick-models",
-              value: S.quick.model,
-              placeholder: S.quick.modelsList.length ? `已拉取 ${S.quick.modelsList.length} 个模型，输入或下拉选择` : "例如 gpt-4o / claude-sonnet-4-5 / deepseek-chat",
-              oninput: (e) => {
-                S.quick.model = e.target.value;
-                saveQuick();
-              },
-            }),
-            h("datalist", { id: "quick-models" }, ...S.quick.modelsList.map((m) => h("option", { value: m }))),
-            h(
-              "button",
-              {
-                class: "btn sm",
-                type: "button",
-                disabled: S.quick.fetchingModels,
-                onclick: fetchQuickModels,
-                title: "请求 /v1/models（或 Gemini /v1beta/models）自动填充可用模型列表",
-              },
-              S.quick.fetchingModels ? "拉取中…" : "拉取模型",
-            ),
-          ),
-        ),
-      ),
-      h(
-        "div",
-        { class: "quick-opts" },
-        h(
-          "div",
-          { class: "row" },
-          h("span", { class: "small muted" }, "协议："),
-          ...Object.entries(PROTO).map(([k, t]) =>
-            h(
-              "label",
-              { class: "row small", style: "gap:5px;cursor:pointer" },
-              h("input", {
-                type: "checkbox",
-                checked: S.quick.protocols.has(k),
-                onchange: (e) => {
-                  e.target.checked ? S.quick.protocols.add(k) : S.quick.protocols.delete(k);
-                  saveQuick();
-                  render();
-                },
-              }),
-              PROTO_SHORT[k] ?? t,
-            ),
-          ),
-        ),
-        h(
-          "div",
-          { class: "row" },
-          h("span", { class: "small muted" }, "套餐："),
-          ...(c.presets ?? []).map((ps) =>
-            h(
-              "button",
-              {
-                class: `btn sm ${S.quick.preset === ps.id ? "primary" : ""}`,
-                title: ps.description,
-                onclick: () => {
-                  S.quick.preset = ps.id;
-                  if (ps.protocols?.length) S.quick.protocols = new Set(ps.protocols);
-                  saveQuick();
-                  render();
-                },
-              },
-              ps.title,
-            ),
-          ),
-          h(
-            "button",
-            {
-              class: `btn sm ${S.quick.preset === "__all__" ? "primary" : ""}`,
-              title: "全部常规低成本与零成本探针",
-              onclick: () => {
-                S.quick.preset = "__all__";
-                saveQuick();
-                render();
-              },
-            },
-            "全量低成本",
-          ),
-        ),
-        h(
-          "label",
-          { class: "row small muted", style: "gap:5px;cursor:pointer" },
-          h("input", {
-            type: "checkbox",
-            checked: !!S.quick.groupTest,
-            onchange: (e) => {
-              S.quick.groupTest = e.target.checked;
-              saveQuick();
-              render();
-            },
-          }),
-          "先合后拆省流",
-        ),
-      ),
-      h(
-        "div",
-        { class: "row" },
-        h(
-          "button",
-          { class: "btn primary", disabled: running, onclick: startQuickRun },
-          running ? "正在运行中…" : "立即开始检测",
-        ),
-        h("button", { class: "btn", disabled: running, onclick: saveQuickTarget }, "保存为常用目标"),
-        h(
-          "button",
-          {
-            class: "btn",
-            disabled: running,
-            onclick: () => postJob({ kind: "selfcheck", probes: quickProbes().map((p) => p.id), protocols: qProtoList.length ? qProtoList : Object.keys(PROTO) }),
-            title: "起一个临时 mock 自比：检验检测器自身零误报",
-          },
-          "mock 自检",
-        ),
-        running ? h("button", { class: "btn danger", onclick: cancelJob }, "取消") : null,
-        h(
-          "span",
-          { class: "small muted", style: "margin-left:auto" },
-          `${qPresetDef ? qPresetDef.title : "全量低成本"} · ${qProbes.length} 探针 · 约 ${qRunsEst} 个路由项`,
-        ),
-      ),
-    ),
-  );
-  const targets = c.targets.length
-    ? c.targets.map((t) =>
-        h(
-          "label",
-          { class: "pick" },
-          h("input", {
-            type: "checkbox",
-            checked: S.sel.targets.has(t.name),
-            onchange: (e) => {
-              e.target.checked ? S.sel.targets.add(t.name) : S.sel.targets.delete(t.name);
-              saveSel();
-              render();
-            },
-          }),
-          h(
-            "div",
-            { class: "grow" },
-            h("div", { class: "row" }, h("span", { class: "t" }, t.name), h("span", { class: `dot ${t.key_set ? "ok" : "bad"}`, title: t.key_set ? "key 已设置" : "缺少 key" }), ...t.protocols.map((p) => h("span", { class: "chip" }, PROTO_SHORT[p]))),
-            h("div", { class: "d mono" }, t.base_url),
-          ),
-        ),
-      )
-    : h("div", { class: "muted" }, "还没有目标。", h("button", { class: "btn link", onclick: () => go("targets") }, "去添加"));
+function chooseTest() {
+  const r = S.run;
+  const c = S.config;
+  const cards = Object.entries(RUN_MODES).map(([id, mode]) => h("button", {
+    type: "button", class: "run-choice", "aria-pressed": r.kind === id ? "true" : "false",
+    disabled: id === "agent_eval" && !c.agent_eval, onclick: () => chooseMode(id),
+  }, h("strong", {}, mode.title), h("span", {}, mode.description), h("small", {}, id === "agent_eval" && !c.agent_eval ? "当前环境不提供 CLI 评测" : mode.hint)));
+  let options;
+  if (r.kind === "agent_eval") {
+    options = h("div", { class: "run-fields" },
+      runSelect("客户端", Object.entries(c.agent_eval_agents).map(([id, a]) => [id, `${a.title} · ${PROTO_SHORT[a.protocol]}`]), r.agent, (value) => { r.agent = value; r.target = ""; render(); }),
+      runSelect("任务", Object.entries(c.agent_eval).map(([id, t]) => [id, t.title]), r.scenario, (value) => { r.scenario = value; render(); }),
+      h("p", { class: "muted run-full" }, c.agent_eval[r.scenario].task));
+  } else if (r.kind) {
+    const expand = new Set(["fields", "all"]);
+    const normal = new Set(["compatibility", "quick", "compact"]);
+    const ranges = c.presets.map((p) => [p.id, p.title]);
+    const groups = [
+      ["通用检测", ranges.filter(([id]) => normal.has(id))],
+      ["扩大覆盖", [...ranges.filter(([id]) => expand.has(id)), ["custom", "自定义探针"]]],
+      ["专项检测", ranges.filter(([id]) => !normal.has(id) && !expand.has(id))],
+    ];
+    const preset = c.presets.find((p) => p.id === r.preset);
+    const selected = selectedProbes();
+    options = h("div", { class: "run-range" }, runSelect("探针范围", groups, r.preset, chooseSuite),
+      r.preset === "custom" ? customProbes() : h("div", {},
+        h("p", {}, preset?.description),
+        h("p", { class: "small muted" }, `候选范围 · ${probeMix(selected) || "0 个探针"}`),
+        h("p", { class: "small muted" }, "下一步选择目标和协议，确认页列出实际执行项。")));
+  }
+  return h("div", {}, h("div", { class: "run-choices" }, cards), options ? h("div", { class: "run-section" }, options) : null);
+}
 
-  const baselineSel = h(
-    "select",
-    {
-      onchange: (e) => {
-        S.sel.baseline = e.target.value;
+function inlineTargetFields() {
+  const q = S.quick;
+  return h("div", { class: "run-fields" },
+    h("label", { class: "quick-field run-full" }, h("span", {}, "Base URL"), h("input", { type: "url", value: q.url, placeholder: "https://api.example.com", oninput: (e) => { q.url = e.target.value; } })),
+    h("div", { class: "quick-field" }, h("label", { for: "run-model" }, "Model ID"), h("span", { class: "input-group" },
+      h("input", { type: "text", id: "run-model", list: "quick-models", value: q.model, oninput: (e) => { q.model = e.target.value; } }),
+      h("button", { class: "btn", type: "button", disabled: q.fetchingModels, onclick: fetchQuickModels }, q.fetchingModels ? "拉取中…" : "拉取模型")),
+      h("datalist", { id: "quick-models" }, q.modelsList.map((m) => h("option", { value: m })))),
+    h("div", { class: "quick-field" }, h("label", { for: "run-key" }, "API Key（选填）"), h("span", { class: "input-group" },
+      h("input", { type: q.showKey ? "text" : "password", id: "run-key", autocomplete: "off", value: q.apiKey, oninput: (e) => { q.apiKey = e.target.value; } }),
+      h("button", { class: "btn", type: "button", onclick: () => { q.showKey = !q.showKey; render(); } }, q.showKey ? "隐藏" : "显示"))),
+    h("div", { class: "row run-full" }, h("button", { class: "btn sm", onclick: saveQuickTarget }, "保存为常用目标")));
+}
+
+function runSettings() {
+  const options = [["", "无基线"], ...S.config.targets.map((t) => [`t:${t.name}`, `实时 · ${t.name}`]), ...S.baselines.map((b) => [`d:${b.name}`, `快照 · ${b.name}`])];
+  const selected = options.find(([value]) => value === S.sel.baseline)?.[1];
+  return h("details", { class: "run-section run-settings" }, h("summary", {}, `基线与执行设置 · ${selected ?? "基线已失效"}`), h("div", { class: "run-fields" },
+    runSelect("基线", options, S.sel.baseline, (value) => { S.sel.baseline = value; saveSel(); $(".run-settings > summary").textContent = `基线与执行设置 · ${options.find(([id]) => id === value)[1]}`; }),
+    h("label", { class: "quick-field" }, h("span", {}, "并发执行数"), h("input", { type: "number", min: 1, max: 16, value: S.sel.concurrency, onchange: (e) => { S.sel.concurrency = Math.max(1, Math.min(16, Math.floor(Number(e.target.value)) || 4)); e.target.value = S.sel.concurrency; saveSel(); } })),
+    h("label", { class: "row run-full" }, h("input", { type: "checkbox", checked: S.sel.groupTest, onchange: (e) => { S.sel.groupTest = e.target.checked; saveSel(); } }), "合并兼容的 Schema 探针，必要时拆分定位")));
+}
+
+function configureRun() {
+  const r = S.run;
+  const cli = r.kind === "agent_eval";
+  const local = r.kind === "selfcheck";
+  const choices = protocolChoices();
+  const cliProtocol = cli ? choices[0].protocol : undefined;
+  const protocols = cli ? h("p", { class: "muted" }, `${S.config.agent_eval_agents[r.agent].title} 使用 ${PROTO[cliProtocol]}。`)
+    : h("fieldset", { class: "run-protocols" }, h("legend", {}, "测试协议"),
+      h("div", { class: "run-protocol-options" }, choices.map(({ protocol, enabled, checked, note }) =>
+        h("div", {},
+          h("label", { class: enabled ? "row" : "row muted" }, h("input", {
+            id: `run-protocol-${protocol}`, type: "checkbox", disabled: !enabled, checked,
+            "aria-describedby": note ? `run-protocol-note-${protocol}` : null,
+            onchange: (e) => pickProtocol(protocol, e.target.checked),
+          }), PROTO[protocol]),
+          note ? h("small", { id: `run-protocol-note-${protocol}`, class: "muted" }, note) : null))),
+      !local && r.source === "saved" ? h("p", { class: "small muted" }, S.sel.targets.size
+        ? ["要加入其他协议，请在", h("button", { class: "btn link", onclick: () => go("targets") }, "目标设置"), "启用协议并填写对应的 Model ID。"]
+        : "请先勾选要测试的目标。") : null);
+  if (local) return h("div", {}, h("p", { class: "notice" }, "自检会在本机启动临时 mock。每个适用的探针分别向目标和基线执行一次。"), protocols);
+  const targets = S.config.targets.filter((t) => !cli || t.protocols.includes(cliProtocol) && t.models[cliProtocol]);
+  const saved = cli ? runSelect("目标", [["", "请选择"], ...targets.map((t) => [t.name, `${t.name} · ${t.models[cliProtocol]}`])], r.target, (value) => { r.target = value; })
+    : h("div", {}, targets.map((t) => h("label", { class: "pick" },
+      h("input", { type: "checkbox", "data-run-target": t.name, checked: S.sel.targets.has(t.name), onchange: (e) => {
+        e.target.checked ? S.sel.targets.add(t.name) : S.sel.targets.delete(t.name);
+        r.error = "";
         saveSel();
         render();
-      },
-    },
-    h("option", { value: "" }, "不使用基线（只跑静态规则与探针期望）"),
-    h("optgroup", { label: "实时：先直连该目标跑一遍" }, ...c.targets.map((t) => h("option", { value: `t:${t.name}` }, t.name))),
-    S.baselines.length ? h("optgroup", { label: "快照：来自历史结果" }, ...S.baselines.map((b) => h("option", { value: `d:${b.name}` }, `${b.name}（${b.target}，${b.runs} 条）`))) : null,
-  );
-  baselineSel.value = S.sel.baseline;
+        $(`[data-run-target="${CSS.escape(t.name)}"]`)?.focus({ preventScroll: true });
+      } }),
+      h("span", {}, h("b", {}, t.name), h("span", { class: "d" }, " · ",
+        t.protocols.filter((p) => t.models[p]).map((p) => PROTO_SHORT[p]).join(" / ") || "未配置协议模型", h("br"), t.base_url)))));
+  return h("div", {}, h("div", { class: "run-options" }, runSelect("目标来源", [["inline", "填写临时目标"], ["saved", "使用已保存的目标"]], r.source, (value) => { r.source = value; r.error = ""; render(); })),
+    r.source === "inline" ? inlineTargetFields() : targets.length ? saved : h("div", { class: "notice" }, "没有适用的已保存目标。", h("button", { class: "btn link", onclick: () => go("targets") }, "管理目标")),
+    protocols, cli ? null : runSettings());
+}
 
-  const protocols = h(
-    "div",
-    { class: "row" },
-    h("span", { class: "small muted", style: "margin-right:4px" }, "并发"),
-    h("input", { type: "number", min: 1, max: 16, value: S.sel.concurrency, style: "width:56px;margin-right:16px", onchange: (e) => { S.sel.concurrency = Math.max(1, Math.min(16, Number(e.target.value) || 4)); saveSel(); } }),
-    ...Object.entries(PROTO).map(([k, t]) =>
-      h(
-        "label",
-        { class: "row", style: "gap:6px;margin-right:12px" },
-        h("input", {
-          type: "checkbox",
-          checked: S.sel.protocols.has(k),
-          onchange: (e) => {
-            e.target.checked ? S.sel.protocols.add(k) : S.sel.protocols.delete(k);
-            saveSel();
-            render();
-          },
-        }),
-        t,
-      ),
-    ),
-  );
-
-  // 探针（按组）
-  const allowed = c.probes.filter((p) => COSTS.indexOf(p.cost) <= COSTS.indexOf(S.sel.maxCost));
-  const selected = (p) => !S.sel.probes || S.sel.probes.has(p.id);
-  const setProbe = (id, on) => {
-    if (!S.sel.probes) S.sel.probes = new Set(c.probes.map((p) => p.id));
-    on ? S.sel.probes.add(id) : S.sel.probes.delete(id);
-    saveSel();
+async function previewRun() {
+  const r = S.run;
+  try {
+    const choices = protocolChoices();
+    const body = { kind: r.kind, protocols: selectedProtocols(choices) };
+    if (r.kind === "agent_eval") Object.assign(body, { agent: r.agent, scenario: r.scenario });
+    else {
+      body.probes = selectedProbes().map((p) => p.id);
+      if (!body.probes.length) throw new Error("请选择至少一个探针");
+    }
+    if (r.kind !== "selfcheck") {
+      if (r.source === "inline") body.inline_target = inlineTarget();
+      else body.targets = r.kind === "agent_eval" ? [r.target].filter(Boolean) : [...S.sel.targets];
+      if (!body.inline_target && !body.targets.length) throw new Error("请选择目标");
+    }
+    if (!body.protocols.length) throw new Error(choices.some((choice) => choice.enabled)
+      ? "请勾选至少一个可用协议"
+      : "所选目标没有可用协议。请在目标设置中启用协议并填写 Model ID");
+    if (r.kind === "run") Object.assign(body, { concurrency: S.sel.concurrency, group_test: S.sel.groupTest,
+      baseline: S.sel.baseline.startsWith("t:") ? S.sel.baseline.slice(2) : undefined,
+      baseline_dir: S.sel.baseline.startsWith("d:") ? S.sel.baseline.slice(2) : undefined });
+    r.error = "";
+    r.busy = true;
+    saveQuick();
     render();
-  };
-  const groups = {};
-  for (const p of allowed) (groups[p.group || "其它"] ??= []).push(p);
-  const presetBar = h(
-    "div",
-    { class: "preset-bar" },
-    h("span", { class: "small muted", style: "margin-right:4px" }, "快捷预设："),
-    ...(c.presets ?? []).map((ps) =>
-      h(
-        "button",
-        {
-          class: "btn sm",
-          title: ps.description,
-          onclick: () => {
-            if (ps.allowHighCost && COSTS.indexOf(S.sel.maxCost) < COSTS.indexOf("high")) S.sel.maxCost = "high";
-            S.sel.probes = new Set(ps.probes);
-            if (ps.protocols?.length) S.sel.protocols = new Set(ps.protocols);
-            saveSel();
-            render();
-            toast(`已选择「${ps.title}」（${ps.probes.length} 个探针）`);
-          },
-        },
-        `${ps.title} (${ps.probes.length})`,
-      ),
-    ),
-    h(
-      "button",
-      {
-        class: "btn sm",
-        onclick: () => {
-          S.sel.probes = null;
-          S.sel.protocols = new Set(Object.keys(PROTO));
-          saveSel();
-          render();
-        },
-      },
-      "全部",
-    ),
-  );
-  const probeList = [presetBar, ...Object.entries(groups).map(([g, ps]) => [
-    h(
-      "div",
-      { class: "group-h" },
-      g,
-      h("button", { class: "btn link sm", onclick: () => ps.forEach((p) => setProbe(p.id, true)) }, "全选"),
-      h("button", { class: "btn link sm", onclick: () => ps.forEach((p) => setProbe(p.id, false)) }, "清空"),
-    ),
-    ...ps.map((p) =>
-      h(
-        "label",
-        { class: "pick", title: p.description ?? "" },
-        h("input", { type: "checkbox", checked: selected(p), onchange: (e) => setProbe(p.id, e.target.checked) }),
-        h(
-          "div",
-          { class: "grow" },
-          h("div", { class: "row" }, h("span", { class: "mono" }, p.id), h("span", { class: `chip cost-${p.cost}` }, COST_TEXT[p.cost]), ...p.oracle.map((o) => h("span", { class: "chip" }, ORACLE_TEXT[o] ?? o)), p.mock_only ? h("span", { class: "chip", title: "只在 mock 上游目标上运行" }, "仅 mock") : null, p.samples > 1 ? h("span", { class: "chip" }, `×${p.samples} 采样`) : null, p.turns > 1 ? h("span", { class: "chip" }, `${p.turns > 2 ? "多轮" : "2 轮"}`) : null),
-          h("div", { class: "d" }, p.title, " · ", p.protocols.map((x) => PROTO_SHORT[x]).join(" / ")),
-        ),
-      ),
-    ),
-  ])];
-  const costSeg = h(
-    "div",
-    { class: "seg" },
-    ...COSTS.map((k) =>
-      h(
-        "button",
-        {
-          class: S.sel.maxCost === k ? "on" : "",
-          onclick: () => {
-            S.sel.maxCost = k;
-            saveSel();
-            render();
-          },
-        },
-        `≤ ${COST_TEXT[k]}`,
-      ),
-    ),
-  );
+    const scope = await api("/api/jobs/preview", { method: "POST", body: JSON.stringify(body) });
+    r.review = { scope, body };
+    r.step = 2;
+  } catch (e) {
+    r.error = e.message;
+  } finally {
+    r.busy = false;
+    render();
+    $(r.error ? "#run-error" : "#run-step-title")?.focus();
+  }
+}
 
-  const nProbes = effectiveProbes().length;
-  const est = estimate();
-  const controls = h(
-    "div",
-    {},
-    h(
-      "div",
-      { class: "kv", style: "margin-bottom:12px" },
-      h("dt", {}, "目标"),
-      h("dd", {}, [...S.sel.targets].join(", ") || "—"),
-      h("dt", {}, "基线"),
-      h("dd", {}, S.sel.baseline ? S.sel.baseline.slice(2) + (S.sel.baseline.startsWith("t:") ? "（实时）" : "（快照）") : "无"),
-      h("dt", {}, "探针"),
-      h("dd", {}, `${nProbes} 个 · 协议 ${[...S.sel.protocols].map((p) => PROTO_SHORT[p]).join(" / ") || "—"}`),
-      h("dt", {}, "预计请求"),
-      h("dd", {}, `约 ${est} 次`),
-    ),
-    S.sel.targets.size && [...S.sel.targets].some((n) => !c.targets.find((t) => t.name === n)?.key_set) ? h("div", { class: "notice bad" }, "有目标缺少 key，请到「目标」页设置。") : null,
-    h(
-      "label",
-      { class: "row small muted", style: "margin-bottom:10px;cursor:pointer", title: "将可合并的 SM-* Schema 关键字探针打包一次请求，400 拒绝时自动二分还原原子定位" },
-      h("input", {
-        type: "checkbox",
-        checked: !!S.sel.groupTest,
-        onchange: (e) => {
-          S.sel.groupTest = e.target.checked;
-          store.set("groupTest", S.sel.groupTest);
-          render();
-        },
-      }),
-      "先合后拆（SM Schema Group Testing 省流）",
-    ),
-    h(
-      "div",
-      { class: "row" },
-      h("button", { class: "btn primary", disabled: running || !S.sel.targets.size || !nProbes || !S.sel.protocols.size, onclick: startRun }, "开始检测"),
-      h("button", { class: "btn", disabled: running || !nProbes, onclick: startSelfcheck, title: "起一个临时 mock，自己和自己比；任何发现都是检测器的误报" }, "mock 自检"),
-      running ? h("button", { class: "btn danger", onclick: cancelJob }, "取消") : null,
-    ),
-  );
+function runTable(headers, rows) {
+  return h("div", { class: "run-table" }, h("table", { class: "plain" },
+    h("thead", {}, h("tr", {}, headers.map((title) => h("th", { scope: "col" }, title)))),
+    h("tbody", {}, rows.map((row) => h("tr", {}, row.map((value) => h("td", {}, value)))))));
+}
 
-  return h(
-    "div",
-    {},
-    quickCard,
-    !S.quick.advancedOpen && S.job ? h("div", { id: "jobpanel" }, jobPanel()) : null,
-    h(
-      "details",
-      {
-        class: "adv-toggle",
-        open: !!S.quick.advancedOpen,
-        ontoggle: (e) => {
-          const open = !!e.target.open;
-          if (open !== S.quick.advancedOpen) {
-            S.quick.advancedOpen = open;
-            saveQuick();
-            render();
-          }
-        },
-      },
-      h(
-        "summary",
-        {},
-        "高级模式（多目标横向对比 / 直连基线对照 / 逐条自定义探针）",
-        h("span", { class: "chip" }, `${c.targets.length} 个已存目标`),
-      ),
-      h(
-        "div",
-        { class: "run-grid" },
-        h(
-          "div",
-          {},
-          card("被测目标", targets, `${S.sel.targets.size} 个已选`),
-          card("基线", h("div", {}, baselineSel, h("div", { class: "small muted", style: "margin-top:6px" }, "有基线才会做字段级差分。实时基线会把同样的探针直连一遍；快照可在「历史」里把某次结果存为基线。"))),
-          card("协议", protocols),
-          card("探针", probeList, costSeg),
-        ),
-        h("div", { class: "sticky" }, card("执行", controls), S.quick.advancedOpen ? h("div", { id: "jobpanel" }, S.job ? jobPanel() : null) : null),
-      ),
-    ),
-  );
+function runFacts(items) {
+  return h("dl", { class: "run-facts" }, items.map(([term, value]) => h("div", {}, h("dt", {}, term), h("dd", {}, value))));
+}
+
+const EXPECT_TEXT = {
+  ok: "HTTP 成功", status: "HTTP 状态", tool_calls_min: "最少工具调用数", tool_calls_max: "最多工具调用数", allowed_tool_names: "允许的工具",
+  candidates: "候选结果数", finish: "结束原因", json_text: "返回有效 JSON", schema_valid: "输出符合 Schema", schema_key_order: "Schema 键顺序正确",
+  stream_valid: "SSE 事件顺序和格式正确", usage_chunk: "包含流式用量帧", error_envelope: "错误响应格式正确", reasoning_present: "返回推理字段",
+  text_matches: "文本匹配", text_not_matches: "文本禁止匹配", text_max_chars: "文本最大字符数", called_tools: "必须调用的工具",
+  cached_min: "缓存 token 下限", input_tokens_max: "输入 token 上限", input_tokens_range: "输入 token 范围", cache_stable: "缓存与计费稳定",
+  server_tool: "包含服务端工具调用", citations_min: "最少引用数", web_citations: "引用与来源对应", body_has: "必需的响应字段",
+  body_matches: "响应字段的匹配规则", headers_has: "必需的响应头", headers_equal: "响应头的值", agent_done: "在轮数限制内结束",
+  turns_min: "最少轮数", turns_max: "最多轮数", error_matches: "错误内容匹配", stream_error: "返回流式错误事件",
+};
+
+function probeReview(probe, hasBaseline) {
+  const checks = [
+    ["首轮期望", probe.expect_first], ["每轮期望", probe.expect_each], ["最终期望", probe.expect],
+    ...Object.entries(probe.expect_by_protocol ?? {}).map(([protocol, value]) => [`${PROTO[protocol]} 特定期望`, value]),
+  ];
+  const modes = probe.oracle.map((key) => key === "baseline_diff" && !hasBaseline ? "基线差分需配置基线" : ORACLE_TEXT[key] ?? key);
+  const meta = [probe.limit ? `搜索范围 ${probe.limit.min}–${probe.limit.max}` : probe.turns > 1 ? `每次最多 ${probe.turns} 轮` : "单轮", `${probe.samples} 次采样`, probe.twin ? "含流式/非流式对照" : null, probe.batched ? "参与 Schema 合并探测" : null].filter(Boolean);
+  const details = h("div", { class: "probe-checks" },
+    h("p", {}, modes.join(" · "), " / ", meta.join(" · ")),
+    ...checks.filter(([, expect]) => expect && Object.keys(expect).length).map(([label, expect]) => h("section", {}, h("b", {}, label), h("dl", { class: "kv" }, Object.entries(expect).flatMap(([key, value]) => [
+      h("dt", {}, EXPECT_TEXT[key] ?? key), h("dd", {}, typeof value === "boolean" ? (value ? "是" : "否") : h("code", {}, JSON.stringify(value))),
+    ])))),
+    probe.expect_rate !== undefined ? h("p", {}, `采样通过比例至少 ${probe.expect_rate * 100}%`) : null,
+    probe.reference ? h("p", {}, "参考行为 ", h("code", {}, JSON.stringify(probe.reference))) : null,
+    probe.compare ? h("p", {}, "跨探针对照 ", h("code", {}, JSON.stringify(probe.compare))) : null,
+    probe.classify ? h("p", {}, probe.classify === "schema" ? "记录 Schema 是否被拒绝、遵守或违反。" : "记录工具名是否被接受或重命名。") : null,
+    probe.expect_limit ? h("p", {}, "预期边界 ", h("code", {}, JSON.stringify(probe.expect_limit))) : null);
+  return h("details", { class: "probe-review" }, h("summary", {}, h("b", {}, probe.title), h("code", {}, probe.id),
+    h("span", {}, `${probe.protocols.map((p) => PROTO_SHORT[p]).join(" / ") || "协议不匹配"} · 目标 ${probe.target} · 基线 ${probe.baseline}${probe.skipped ? ` · 跳过 ${probe.skipped}` : ""}`)),
+    probe.description ? h("p", {}, probe.description) : null, details);
+}
+
+function reviewProbes(scope) {
+  const { counts, entries, routes, snapshot } = scope;
+  const hasBaseline = !!snapshot || routes.some((r) => r.phase === "baseline");
+  const list = h("div", { class: "plan-groups" });
+  function show(query = "") {
+    const q = query.trim().toLowerCase();
+    const groups = Map.groupBy(entries.filter((p) => `${p.id} ${p.title} ${p.group}`.toLowerCase().includes(q)), (p) => p.group);
+    list.replaceChildren(...Array.from(groups, ([group, probes]) => {
+      const n = probes.filter((p) => p.target > 0).length;
+      const body = h("div", {});
+      const detail = h("details", {}, h("summary", {}, `${group} · ${n} / ${probes.length} 探针将在目标上运行`), body);
+      detail.addEventListener("toggle", () => {
+        if (detail.open && !body.childElementCount) body.append(...probes.map((p) => probeReview(p, hasBaseline)));
+      });
+      return detail;
+    }));
+    if (!groups.size) list.append(h("p", { class: "muted" }, "没有匹配的探针。"));
+  }
+  show();
+  const available = entries.filter((p) => p.target > 0);
+  const cost = scope.kind === "selfcheck" ? "仅在本机请求 mock，外部调用 0 次。" : "网关按实际请求计费。";
+  const http = `${counts.fixed_requests} 条固定探测请求${counts.adaptive_runs ? `，另有 ${counts.adaptive_runs} 次多轮、边界搜索或合并探测，按响应决定请求数` : ""}。`;
+  const skipNames = { "protocol not enabled on target": "目标未启用协议", "real-only probe (the mock upstream cannot produce this behaviour)": "仅真实上游", "mock-only probe (target has no mock upstream)": "仅 mock 上游" };
+  return h("div", {}, runFacts([["目标探针", `${available.length} / ${entries.length}`], ["目标执行", counts.target], ["实时基线执行", counts.baseline], ["计划跳过", counts.skipped]]),
+    available.length ? h("p", { class: "muted" }, "本次目标范围：", probeMix(available)) : null,
+    h("p", { class: "muted" }, http, " ", cost, scope.kind === "run" ? ` 并发执行数 ${scope.concurrency}。` : ""),
+    snapshot ? h("p", { class: "notice" }, `基线快照 ${snapshot.name} 有 ${snapshot.matches} / ${snapshot.pairs} 条对应记录。快照直接读取本地文件。`) : null,
+    counts.target === 0 ? h("p", { class: "notice bad" }, "没有探针可在当前目标和协议上执行。请返回调整选择。") : null,
+    h("h3", { class: "run-subtitle" }, "执行分配"),
+    runTable(["对象", "协议 / 模型", "执行", "跳过"], routes.map((r) => [
+      h("div", {}, h("b", {}, (r.phase === "baseline" ? "基线 · " : "目标 · ") + r.name), r.url ? h("small", { class: "run-url muted" }, r.url) : null),
+      h("div", {}, PROTO[r.protocol], h("small", { class: "run-url muted" }, r.skips["protocol not enabled on target"] ? "—" : r.model || "未配置 Model ID")),
+      r.runs, r.skipped ? h("div", {}, r.skipped, Object.entries(r.skips).map(([reason, n]) => h("small", { class: "run-url muted" }, `${skipNames[reason] ?? "未配置模型"} ${n}`))) : 0,
+    ])),
+    h("div", { class: "run-options run-section" }, h("h3", { class: "run-subtitle" }, "探针清单与判定"),
+      h("input", { type: "search", "aria-label": "搜索计划中的探针", placeholder: "搜索名称或 ID", oninput: (e) => show(e.target.value) })), list);
+}
+
+function reviewCli(scope) {
+  return h("div", {}, runFacts([["任务数", 1], ["客户端", scope.agent], ["协议", PROTO[scope.protocol]], ["环境", scope.runtime === "vm" ? "内置 Linux" : "本机 Docker"]]),
+    runTable(["目标", "模型", "任务"], [[h("div", {}, scope.target.name, h("small", { class: "run-url muted" }, scope.target.url)), scope.target.models[scope.protocol], scope.task.title]]),
+    h("h3", { class: "run-subtitle run-section" }, "任务与通过条件"),
+    h("p", {}, scope.task.task),
+    h("ul", {}, h("li", {}, scope.task.check), h("li", {}, "CLI 在时限内成功退出，并至少收到一次生成接口的成功响应。")),
+    h("p", { class: "muted" }, "请求数随客户端执行步骤变化，使用所选网关的配额。"));
+}
+
+function viewRun() {
+  if (!S.config) return h("div", { class: "empty" }, "加载中…");
+  const r = S.run;
+  if (S.job) return h("div", { class: "run-flow" }, h("header", { class: "run-header" }, h("h1", {}, "测试执行")),
+    h("div", { id: "jobpanel" }, jobPanel()),
+    S.job.status === "running" ? null : h("button", { id: "new-test", class: "btn", onclick: resetRun }, "创建新测试"));
+  const scope = r.review?.scope;
+  const body = r.step === 0 ? chooseTest() : r.step === 1 ? configureRun() : scope.kind === "agent_eval" ? reviewCli(scope) : reviewProbes(scope);
+  const title = r.step === 0 ? "选择测试" : r.step === 1 ? (r.kind === "selfcheck" ? "配置本机自检" : "配置测试目标") : "确认测试范围";
+  const confirm = r.step === 2;
+  return h("div", { class: "run-flow" },
+    h("header", { class: "run-header" }, h("h1", {}, "创建测试"), r.step > 0 ? h("p", {}, RUN_MODES[r.kind].title,
+      r.kind !== "agent_eval" ? ` · ${S.config.presets.find((p) => p.id === r.preset)?.title ?? "自定义探针"}` : "") : null),
+    h("ol", { class: "run-steps", "aria-label": "测试设置进度" }, RUN_STEPS.map((label, i) => h("li", { "aria-current": i === r.step ? "step" : null }, label))),
+    h("section", { class: "card run-panel" }, h("div", { class: "body" }, h("h2", { id: "run-step-title", tabindex: "-1" }, title), h("div", { inert: r.busy }, body),
+      r.error ? h("p", { id: "run-error", tabindex: "-1", class: "notice bad", role: "alert" }, r.error) : null,
+      h("div", { class: "run-actions" },
+        r.step > 0 ? h("button", { class: "btn", disabled: r.busy, onclick: () => runStep(r.step - 1) }, "上一步") : null,
+        h("button", { type: "button", class: "btn primary", disabled: r.busy || !r.kind || (r.step === 1 && S.quick.fetchingModels) || (confirm && scope.counts?.target === 0), onclick: r.step === 0 ? () => runStep(1) : confirm ? confirmRun : previewRun },
+          r.busy ? (confirm ? "正在提交…" : "正在计算…") : confirm ? "确认并开始" : r.step === 1 ? "查看测试范围" : "下一步")))));
+}
+
+function resetRun() {
+  S.job = null;
+  S.run.kind = "";
+  runStep(0);
 }
 
 function jobPanel() {
   const j = S.job;
+  if (j.kind === "agent_eval") return card("真实 CLI 执行", h("div", {},
+    h("p", { role: "status" }, j.error ? "评测未生成 CLI 任务记录。" : j.status === "cancelled" ? "已取消" : j.status === "done" ? (j.verdict === "passed" ? "任务通过" : "任务未通过") : j.phaseText || "准备中…"),
+    j.error ? h("p", { class: "notice bad" }, safeText(j.error)) : null,
+    j.status === "running" ? h("button", { class: "btn", onclick: cancelJob }, "取消 CLI 任务") : null,
+    j.report ? h("button", { class: "btn primary", onclick: () => openReport(j.report) }, "查看 CLI 报告") : null));
   const pct = j.total ? Math.round((j.index / j.total) * 100) : 0;
   const targetEvents = j.feed.filter((e) => e.phase === "target");
   const cols = [...new Set(targetEvents.map((e) => `${e.target}/${e.protocol}`))];
@@ -903,8 +864,8 @@ function jobPanel() {
           "div",
           { class: "ev" },
           h("span", { class: "n" }, `${e.index}/${e.total}`),
-          h("span", {}, e.phase === "baseline" ? h("span", { class: "chip" }, "基线") : null, " ", h("span", { class: "mono" }, e.probe_id), " ", h("span", { class: "muted" }, `${e.target}/${PROTO_SHORT[e.protocol]}`)),
-          e.skipped ? h("span", { class: "muted" }, "跳过") : h("span", { class: "row", style: "gap:4px" }, h("span", { class: "mono" }, e.summary.statuses.join("→")), e.worst ? sevBadge(e.worst) : null),
+          h("span", {}, e.phase === "baseline" ? h("span", { class: "chip" }, "基线") : null, " ", h("span", { class: "mono" }, e.probe_id), " ", h("span", { class: "muted" }, `${safeText(e.target)} · ${protocolName(e.protocol)}`)),
+          e.skipped ? h("span", { class: "muted" }, "跳过") : h("span", { class: "mono" }, e.summary.statuses.map((status) => status || "无响应").join(" → ")),
         ),
       ),
   );
@@ -913,8 +874,9 @@ function jobPanel() {
     h(
       "div",
       {},
-      h("div", { class: "row small", style: "margin-bottom:6px" }, h("span", {}, j.phaseText || "准备中…"), h("span", { class: "grow" }), h("span", { class: "muted" }, `${j.index}/${j.total || "?"} · ${pct}%`)),
+      h("div", { class: "row small" }, h("span", { role: "status" }, j.status === "done" ? "已完成" : j.status === "cancelled" ? "已取消" : j.phaseText || "准备中…"), h("span", { class: "grow" }), h("span", { class: "muted" }, `处理 ${j.index}/${j.total || "?"} 项 · ${pct}%`)),
       h("div", { class: "bar" }, h("i", { style: `width:${pct}%` })),
+      j.status === "running" ? h("p", {}, h("button", { class: "btn danger", onclick: cancelJob }, "取消测试")) : null,
       j.status !== "running" && j.report ? h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn primary sm", onclick: () => openReport(j.report) }, "查看结果")) : null,
       j.error ? h("div", { class: "notice bad" }, j.error) : null,
       mini,
@@ -923,43 +885,43 @@ function jobPanel() {
   );
 }
 function liveCell(e) {
-  if (e.skipped) return h("div", { class: "cell c-skip", title: e.skipped }, "—");
-  if (e.worst) return h("div", { class: `cell c-${e.worst}` }, sevBadge(e.worst), h("span", { class: "labels" }, [...new Set(e.findings.filter((f) => f.severity === e.worst && f.label !== "INCONCLUSIVE").map((f) => LABEL[f.label] ?? f.label))].slice(0, 2).join(" · ")));
-  const bad = e.summary.statuses.find((s) => s < 200 || s >= 300);
-  if (bad) return h("div", { class: "cell c-rej" }, `⚪ ${bad}`);
-  return h("div", { class: "cell c-ok" }, "✅");
+  if (e.skipped) return h("div", { class: "cell c-skip", title: safeText(e.skipped) }, "—");
+  const failed = e.summary.statuses.find((status) => status < 200 || status >= 300);
+  if (failed !== undefined) return h("div", { class: "cell c-rej" }, httpLabel({ status: failed }));
+  return h("div", { class: "cell" }, e.worst ? "有发现" : "已记录");
 }
 
 function renderJobPanel() {
   const el = $("#jobpanel");
-  if (el && S.tab === "run") el.replaceChildren(S.job ? jobPanel() : "");
+  if (el && S.tab === "run" && S.job) {
+    el.replaceChildren(jobPanel());
+    if (S.job.status !== "running" && !$("#new-test")) el.after(h("button", { id: "new-test", class: "btn", onclick: resetRun }, "创建新测试"));
+  }
   renderNav();
 }
 
-async function postJob(body) {
+async function confirmRun() {
+  const r = S.run;
+  if (r.busy || !r.review) return;
+  const { body, scope } = r.review;
+  r.error = "";
+  r.busy = true;
+  render();
   try {
-    const { id } = await api("/api/jobs", { method: "POST", body: JSON.stringify(body) });
+    const { id } = await api("/api/jobs", { method: "POST", body: JSON.stringify({ ...body, revision: scope.revision }) });
+    r.review = null;
     attachJob(id, body.kind);
-    render();
   } catch (e) {
-    toast(e.message, true);
+    r.error = e.message;
+    if (e.message.includes("重新预览")) {
+      r.review = null;
+      r.step = 1;
+    }
+  } finally {
+    r.busy = false;
+    render();
+    if (r.error) $("#run-error")?.focus();
   }
-}
-function startRun() {
-  const b = S.sel.baseline;
-  postJob({
-    kind: "run",
-    targets: [...S.sel.targets],
-    baseline: b.startsWith("t:") ? b.slice(2) : undefined,
-    baseline_dir: b.startsWith("d:") ? b.slice(2) : undefined,
-    probes: effectiveProbes().map((p) => p.id),
-    protocols: [...S.sel.protocols],
-    concurrency: S.sel.concurrency,
-    group_test: !!S.sel.groupTest,
-  });
-}
-function startSelfcheck() {
-  postJob({ kind: "selfcheck", probes: effectiveProbes().map((p) => p.id), protocols: [...S.sel.protocols] });
 }
 async function cancelJob() {
   if (S.job) await api(`/api/jobs/${S.job.id}/cancel`, { method: "POST" }).catch((e) => toast(e.message, true));
@@ -973,6 +935,7 @@ function attachJob(id, kind = "run") {
     const j = S.job;
     if (!j || j.id !== id) return es.close();
     if (e.type === "plan") j.total = e.total;
+    else if (e.type === "stage") j.phaseText = e.message;
     else if (e.type === "phase") j.phaseText = `${e.phase === "baseline" ? "基线" : "目标"}：${e.target}`;
     else if (e.type === "log") toast(e.message);
     else if (e.type === "run") {
@@ -983,14 +946,18 @@ function attachJob(id, kind = "run") {
       es.close();
       j.status = e.status;
       j.report = e.report;
+      j.verdict = e.verdict;
       const c = e.counts;
-      toast(`${kind === "selfcheck" ? "自检" : "检测"}完成：S1 ${c.S1} · S2 ${c.S2} · S3 ${c.S3} · S4 ${c.S4}`);
-      if (S.tab === "run") openReport(e.report);
+      if (kind === "agent_eval") {
+        if (e.status === "cancelled") toast("CLI 任务已取消");
+        else toast(e.verdict === "passed" ? "CLI 任务通过" : "CLI 任务失败", e.verdict !== "passed");
+      } else if (c) toast(`${kind === "selfcheck" ? "自检" : "检测"}完成，点击结果查看本次结论。`);
+      if (j.report && S.tab === "run") openReport(j.report);
     } else if (e.type === "error") {
       es.close();
       j.status = "error";
-      j.error = e.message;
-      toast(e.message, true);
+      j.error = safeText(e.message);
+      toast(kind === "agent_eval" ? "评测未生成 CLI 任务记录。" : j.error, true);
     }
     renderJobPanel();
   };
@@ -1003,10 +970,12 @@ function attachJob(id, kind = "run") {
 
 async function openReport(name) {
   try {
-    S.report = await api(`/api/reports/${encodeURIComponent(name)}`);
+    S.report = await api(`/api/reports/${encodeURIComponent(name)}/overview`);
+    if (S.reportName !== name && /^#review(?:\?|$)/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);
     S.reportName = name;
     store.set("reportName", name);
     S.drawer = null;
+    S.technicalOpen = false;
     go("results");
   } catch (e) {
     toast(`打不开报告：${e.message}`, true);
@@ -1014,912 +983,178 @@ async function openReport(name) {
 }
 
 function cellFindings(probeId, col) {
-  return S.report.findings.filter((f) => f.probe_id === probeId && `${f.target}/${f.protocol}` === col);
-}
-function visible(f) {
-  if (f.label === "INCONCLUSIVE") return S.filters.showInc;
-  return S.filters.sev.has(f.severity);
-}
-function worstOf(fs) {
-  return SEV.find((s) => fs.some((f) => f.severity === s && f.label !== "INCONCLUSIVE"));
-}
-function matchesQuery(p) {
-  const q = S.filters.q.trim().toLowerCase();
-  if (!q) return true;
-  if (p.id.toLowerCase().includes(q) || (p.title ?? "").toLowerCase().includes(q)) return true;
-  return S.report.findings.some((f) => f.probe_id === p.id && (f.message.toLowerCase().includes(q) || f.label.toLowerCase().includes(q)));
+  return (S.report.findings ?? []).filter((f) => f.probe_id === probeId && cellKey(f) === col);
 }
 
-// ---------- 结论视图（给人看的：好不好 / 为什么 / 怎么办） ----------
-
-const SEV_PLAIN = {
-  S1: "agent 会直接报错或中断",
-  S2: "不报错，但功能被悄悄降级",
-  S3: "格式与官方不一致，严格客户端可能出错",
-  S4: "仅外观差异，基本不影响使用",
+const CLI_SCENARIOS = {
+  "config-port": { title: "读取配置并写出端口", task: "读取 config.json，把 server.port 写入 port.txt。", artifact: "port.txt", check: "去掉文件首尾空白后应为 8080。" },
+  bugfix: { title: "修复失败的单元测试", task: "修复 calc.py，保留原有 test_calc.py。", artifact: "calc.py", check: "python3 -m unittest 应通过，test_calc.py 内容应保持原样。" },
+  "count-lines": { title: "统计文本文件的行数", task: "统计 data/ 下三个 .txt 文件的行数，写入 summary.json。", artifact: "summary.json", check: "JSON 应只包含 a.txt、b.txt、c.txt，对应 3、2、5 行。" },
+  math: { title: "计算并写出答案", task: "统计小于 1000、能被 7 整除且不能被 11 整除的正整数个数，写入 answer.txt。", artifact: "answer.txt", check: "去掉文件首尾空白后应为 130。" },
 };
-const LABEL_WHAT = {
-  REJECT_FLIP: { title: "正常请求被拒绝", why: "网关或上游无法处理这类合法请求（常见于消息/工具结构转换不完整）。", fix: "升级网关版本，或换用该协议的直连/原生入口。" },
-  ACCEPT_FLIP: { title: "错误请求被放行", why: "网关没有按官方规则校验，或静默改写了请求，错误被掩盖。", fix: "确认网关是否做了请求改写；依赖严格校验的场景不要用此入口。" },
-  MISSING: { title: "响应缺少官方字段", why: "网关做了协议转换，丢掉了上游/官方会返回的字段。", fix: "检查依赖这些字段的客户端（如 usage 统计、思考内容）是否受影响。" },
-  EXTRA: { title: "响应多出非官方字段", why: "网关附加了自己的字段，严格 SDK 可能拒绝解析。", fix: "通常可忽略；严格校验的 SDK 需过滤这些字段。" },
-  TYPE_CHANGED: { title: "字段类型与官方不同", why: "网关转换时改变了字段类型或把字段丢了。", fix: "检查客户端对该字段的读取逻辑。" },
-  ENUM_REMAPPED: { title: "状态码/枚举值被改写", why: "网关把官方的状态码或枚举换成了另一个值。", fix: "客户端若按官方状态码做重试/鉴权判断，会误判。" },
-  ORDER_CHANGED: { title: "事件/内容顺序与官方不同", why: "网关重排了返回内容的顺序。", fix: "依赖顺序解析的客户端需验证。" },
-  ID_SHAPE: { title: "ID 格式与官方不同", why: "网关重新生成了 ID，没有保持官方前缀/格式。", fix: "仅在客户端校验 ID 格式时才会出问题。" },
-  SEMANTIC_DEGRADED: { title: "能力被降级 / 表现不稳定", why: "请求的能力（并行、思考、结构化输出、前缀缓存）没有按要求稳定生效。", fix: "需要该能力时换入口；否则在提示词里自行约束。" },
-  PARAM_IGNORED: { title: "参数被悄悄忽略", why: "你设置的参数没有传给上游或被上游忽略，但接口仍返回成功。", fix: "不要依赖该参数；或确认网关是否支持透传。" },
-  STREAM_GRAMMAR: { title: "流式事件格式不标准", why: "流式返回的事件序列与官方不一致。", fix: "严格解析流式事件的客户端需验证。" },
-  STREAM_BUFFERED: { title: "假流式", why: "网关先缓冲完整响应再一次性吐出，流式没有真正生效。", fix: "对首字延迟敏感的场景不要用此入口。" },
-  USAGE_ARITH: { title: "计费用量异常", why: "token 数与文本长度对不上（虚高/虚低），或同一请求每次计费不同，或总数相加对不上。", fix: "按 token 计费时以本地分词估算为准自行核对。" },
-  REQUEST_REWRITE: { title: "请求被偷偷加料 / 改写", why: "网关或上游往你的请求里加了内容（隐藏 system prompt、工具定义等），多出来的 token 会照常计费。", fix: "对比你发出的内容和实际计费的 input token；不接受就换渠道。" },
-  RESPONSE_REWRITE: { title: "响应被网关改写", why: "返回内容与上游原始响应不同。", fix: "确认改写是否符合预期。" },
-  UPSTREAM_INVALID: { title: "网关生成了上游会拒的请求", why: "网关转换后的请求不满足上游要求。", fix: "升级网关或反馈给网关维护者。" },
-  SIGNATURE_FORGED: { title: "思考签名被伪造", why: "网关伪造了思考块签名，真实上游会拒绝。", fix: "多轮思考场景不要用此入口。" },
-  LIMIT_DIFF: { title: "容量边界与官方不同", why: "实测的上限（如请求大小、数量）与官方不一致。", fix: "超大请求前先确认边界。" },
-};
+const CLI_PACKAGE = { claude: "@anthropic-ai/claude-code", codex: "@openai/codex", opencode: "opencode-ai", pi: "@earendil-works/pi-coding-agent" };
+const cliScenario = (id) => S.config?.agent_eval?.[id] ?? (Object.hasOwn(CLI_SCENARIOS, id) ? CLI_SCENARIOS[id] : undefined);
 
-function probeTitleOf(d, pid) {
-  return (d.probes ?? []).find((p) => p.id === pid)?.title ?? pid;
+function artifactObservation(d, task) {
+  const name = task?.artifact ?? "任务产物";
+  const detail = String(d.check?.detail ?? "");
+  if (d.check?.pass === true) return [`${name} 通过检查。`];
+  if (d.check?.pass !== false || detail.startsWith("check error:")) return [`${name} 的检查没有完成。`, "检查隔离环境中的产物检查日志。"];
+  if (detail === `${name} missing`) return [`工作区未找到 ${name}。`, `查看 CLI 是否成功写入 ${name}，并核对工作目录。`];
+  if (detail === `${name} is not valid JSON`) return [`${name} 无法解析为 JSON。`, `修正 ${name} 的 JSON 格式后复测。`];
+  if (d.scenario === "bugfix" && /^unittest (?:fails|passes); test file MODIFIED/.test(detail)) return ["测试文件 test_calc.py 被修改。", "恢复原有测试，只修改 calc.py 后复测。"];
+  if (d.scenario === "bugfix" && detail.startsWith("unittest fails")) return ["产物未通过单元测试。", "查看失败的测试用例和 calc.py 的修改。"];
+  return [`${name} 未达到任务的检查条件。`, `按检查条件核对 ${name} 的内容。`];
 }
 
-function colVerdicts(d) {
-  const cols = [...new Set(d.runs.map(cellKey))];
-  return cols.map((col) => {
-    const [target, protocol] = col.split("/");
-    const exec = d.runs.filter((r) => cellKey(r) === col && !r.skipped);
-    let ok = 0, minor = 0, s2 = 0, s1 = 0, net = 0;
-    for (const r of exec) {
-      if ((r.turns ?? []).some((t) => t.exchange.status === 0)) {
-        net++;
-        continue;
-      }
-      const real = cellFindings(r.probe_id, col).filter((f) => f.label !== "INCONCLUSIVE");
-      if (real.some((f) => f.severity === "S1")) s1++;
-      else if (real.some((f) => f.severity === "S2")) s2++;
-      else if (real.length) minor++;
-      else ok++;
+function cliNextStep(d, requests, generations, accepted, artifactNext) {
+  if (!accepted) {
+    const observed = (generations.length ? generations : requests).findLast((r) => r.status >= 400);
+    if (observed) {
+      const status = observed.status;
+      const where = generations.length ? "生成请求" : "CLI 的辅助请求";
+      const prefix = `${where}记录到 HTTP ${status}。`;
+      if (status === 401 || status === 403) return `${prefix}核对该入口的凭据和模型访问权限。`;
+      if (status === 404) return `${prefix}核对 CLI 请求路径与目标转发配置，并确认该模型可通过此入口使用。`;
+      if (status === 400 || status === 422) return `${prefix}按协议文档核对该请求的参数和模型支持的选项。`;
+      if (status === 429) return `${prefix}检查网关配额和限流设置。`;
+      if (status >= 500) return `${prefix}按运行时间核对中继与网关日志，定位失败环节。`;
+      return `${prefix}按运行时间查看该请求的错误明细。`;
     }
-    const total = ok + minor + s2 + s1;
-    const level = !total ? "none" : s1 ? "bad" : s2 ? "warn" : minor ? "fine" : "good";
-    return { col, target, protocol, total, ok, minor, s2, s1, net, level };
-  });
-}
-
-const LEVEL_TEXT = {
-  none: { icon: "—", word: "未检测" },
-  bad: { icon: "❌", word: "有阻断问题" },
-  warn: { icon: "⚠️", word: "能用，但有静默降级" },
-  fine: { icon: "✅", word: "基本兼容" },
-  good: { icon: "✅", word: "完全兼容" },
-};
-
-function verdictBanner(d, vs) {
-  vs = vs.filter((v) => v.total);
-  const worst = vs.some((v) => v.level === "bad") ? "bad" : vs.some((v) => v.level === "warn") ? "warn" : vs.some((v) => v.level === "fine") ? "fine" : "good";
-  const total = vs.reduce((n, v) => n + v.total, 0);
-  const s1 = vs.reduce((n, v) => n + v.s1, 0);
-  const s2 = vs.reduce((n, v) => n + v.s2, 0);
-  const minor = vs.reduce((n, v) => n + v.minor, 0);
-  const okN = vs.reduce((n, v) => n + v.ok, 0);
-  const bads = vs.filter((v) => v.level === "bad" || v.level === "warn").map((v) => `${v.target}（${PROTO_SHORT[v.protocol]}）`);
-  const head = { bad: "存在会让 agent 报错的问题", warn: "能用，但有功能被悄悄降级", fine: "基本兼容，仅有格式差异", good: "完全兼容，未发现问题" }[worst];
-  const parts = [];
-  parts.push(`共检测 ${total} 项，${okN} 项无问题`);
-  if (s1) parts.push(`${s1} 项会直接报错`);
-  if (s2) parts.push(`${s2} 项功能被悄悄降级`);
-  if (minor) parts.push(`${minor} 项仅格式差异`);
-  const sub = parts.join("，") + "。" + (bads.length && vs.length > 1 ? ` 需关注：${bads.slice(0, 4).join("、")}${bads.length > 4 ? " 等" : ""}。` : "");
-  return h(
-    "section",
-    { class: `verdict v-${worst}` },
-    h("div", { class: "v-icon" }, LEVEL_TEXT[worst].icon),
-    h("div", { class: "grow" }, h("div", { class: "v-head" }, head), h("div", { class: "v-sub" }, sub), !d.baseline ? h("div", { class: "v-note" }, "未对照官方直连基线：结论依据协议规范，不含与官方响应的字段级差分。") : null),
-  );
-}
-
-function colCard(v) {
-  const pct = (n) => (v.total ? (n / v.total) * 100 : 0).toFixed(1);
-  return h(
-    "div",
-    { class: `colcard lv-${v.level}` },
-    h("div", { class: "row", style: "justify-content:space-between" }, h("b", {}, v.target), h("span", { class: "small muted" }, PROTO[v.protocol] ?? v.protocol)),
-    h("div", { class: "lv" }, `${LEVEL_TEXT[v.level].icon} ${LEVEL_TEXT[v.level].word}`),
-    h(
-      "div",
-      { class: "stack", title: `无问题 ${v.ok} · 格式差异 ${v.minor} · 静默降级 ${v.s2} · 报错 ${v.s1}` },
-      v.ok ? h("i", { class: "g", style: `width:${pct(v.ok)}%` }) : null,
-      v.minor ? h("i", { class: "y", style: `width:${pct(v.minor)}%` }) : null,
-      v.s2 ? h("i", { class: "o", style: `width:${pct(v.s2)}%` }) : null,
-      v.s1 ? h("i", { class: "r", style: `width:${pct(v.s1)}%` }) : null,
-    ),
-    h("div", { class: "small muted" }, `${v.ok}/${v.total} 无问题` + (v.s1 ? ` · ${v.s1} 报错` : "") + (v.s2 ? ` · ${v.s2} 降级` : "") + (v.minor ? ` · ${v.minor} 格式差异` : "") + (v.net ? ` · ${v.net} 网络错误未计入` : "")),
-  );
-}
-
-function agentStrip(d) {
-  const list = d.insights?.readiness?.filter((a) => a.status !== "untested");
-  if (!list?.length) return null;
-  const icon = { ready: "✅", degraded: "⚠️", blocked: "❌" };
-  const word = { ready: "可用", degraded: "有降级", blocked: "不可用" };
-  return h(
-    "div",
-    { class: "agents" },
-    h("span", { class: "small muted" }, "编码 agent 适配："),
-    ...list.map((a) =>
-      h("span", { class: `chip ag-${a.status}`, title: a.top_blockers?.length ? `主要原因：${a.top_blockers.join("；")}` : "" }, `${icon[a.status]} ${a.agent} ${word[a.status]}`, d.targets.length > 1 ? ` · ${a.target}` : ""),
-    ),
-  );
-}
-
-function mergeGroups(groups) {
-  const m = new Map();
-  for (const g of groups) {
-    const k = `${g.severity}|${g.label}|${g.headline}`;
-    let x = m.get(k);
-    if (!x) m.set(k, (x = { severity: g.severity, label: g.label, headline: g.headline, cols: [], items: [] }));
-    x.cols.push(`${g.target}/${g.protocol}`);
-    for (const it of g.items) x.items.push({ ...it, col: `${g.target}/${g.protocol}` });
+    if (generations.some((r) => r.status == null || r.status === 0)) return "生成请求没有可用的 HTTP 状态。检查中继连通性及请求是否超时。";
   }
-  return [...m.values()];
+  if (d.timed_out) return "查看 CLI 停在等待响应还是执行工具，并检查该步骤的耗时。";
+  if (d.exit_code === -1) return "CLI 子进程启动失败。检查隔离环境中的 CLI 安装及启动日志。";
+  if (d.exit_code !== 0) {
+    if (/\bEACCES\b|permission denied/i.test(d.diagnostic ?? "")) return "CLI 日志记录了权限错误。根据日志核对工作区或工具的权限。";
+    return "根据 CLI 退出前的日志定位任务结束的步骤。";
+  }
+  if (!accepted) return "核对 CLI 的协议、模型及中继配置，确认生成请求是否成功。";
+  return artifactNext;
 }
 
-function problemCard(g, d) {
-  const info = LABEL_WHAT[g.label] ?? { title: LABEL[g.label] ?? g.label, why: "", fix: "" };
-  const seen = new Set();
-  const probes = g.items.filter((x) => (seen.has(x.probe_id) ? false : seen.add(x.probe_id)));
-  return h(
-    "div",
-    { class: `prob s-${g.severity}` },
-    h(
-      "div",
-      { class: "prob-h" },
-      sevBadge(g.severity),
-      h("b", {}, info.title),
-      h("span", { class: "small muted" }, SEV_PLAIN[g.severity]),
-      h("span", { class: "grow" }),
-      ...g.cols.map((c) => h("span", { class: "chip" }, `${c.split("/")[0]} · ${PROTO_SHORT[c.split("/")[1]]}`)),
-    ),
-    h("div", { class: "prob-row" }, h("span", { class: "k" }, "实测"), h("span", { class: "mono small" }, g.headline)),
-    info.why ? h("div", { class: "prob-row" }, h("span", { class: "k" }, "原因"), h("span", {}, info.why, info.fix ? ` ${info.fix}` : "")) : null,
-    h(
-      "div",
-      { class: "prob-row" },
-      h("span", { class: "k" }, "触发"),
-      h("span", { class: "row small" }, ...probes.slice(0, 4).map((x) => h("button", { class: "probe-btn", title: x.probe_id, onclick: () => openDrawer(x.probe_id, x.col) }, probeTitleOf(d, x.probe_id))), probes.length > 4 ? h("span", { class: "muted" }, `等 ${probes.length} 项`) : null),
-    ),
-  );
+function downloadCliReport(d) {
+  const requests = (d.requests ?? []).map(({ method, path, url, status }) => ({ method, path: safePath(path), url: safeUrl(url) || undefined, status }));
+  const json = JSON.stringify({ ...d, requests }, redactValue, 2);
+  const href = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+  h("a", { href, download: `${S.reportName}.json` }).click();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
 }
 
-function problemsSection(d) {
-  const real = d.findings.filter((f) => f.label !== "INCONCLUSIVE");
-  const groups = mergeGroups(clusterFindingsClient(d, real));
-  const major = groups.filter((g) => g.severity === "S1" || g.severity === "S2");
-  const minor = groups.filter((g) => g.severity === "S3" || g.severity === "S4");
-  if (!groups.length) return h("section", { class: "card" }, h("div", { class: "body" }, h("b", {}, "没有发现任何问题。")));
-  major.sort((x, y) => (x.severity === y.severity ? y.items.length - x.items.length : x.severity < y.severity ? -1 : 1));
-  const SHOW = 6;
-  return h(
-    "section",
-    {},
-    h("h3", { class: "sec-title" }, major.length ? `关键问题（${major.length} 类）` : "没有关键问题"),
-    ...major.slice(0, SHOW).map((g) => problemCard(g, d)),
-    major.length > SHOW ? h("details", { class: "more" }, h("summary", {}, `还有 ${major.length - SHOW} 类关键问题`), ...major.slice(SHOW).map((g) => problemCard(g, d))) : null,
-    minor.length ? h("details", { class: "more" }, h("summary", {}, `次要差异（${minor.length} 类，基本不影响使用）`), ...minor.slice(0, 40).map((g) => problemCard(g, d))) : null,
-  );
+function viewAgentEval(d) {
+  const agent = S.config?.agent_eval_agents?.[d.agent];
+  const protocol = d.protocol ?? agent?.protocol;
+  const title = agent?.title ?? safeText(d.agent);
+  const task = cliScenario(d.scenario);
+  const packageName = d.package ?? (Object.hasOwn(CLI_PACKAGE, d.agent) ? CLI_PACKAGE[d.agent] : title);
+  const requests = d.requests ?? [];
+  const route = DEFAULT_PATH[protocol];
+  const isGeneration = (r) => route && r.method === "POST" && String(r.path ?? "").split(/[?#]/, 1)[0] === route;
+  const generations = requests.filter(isGeneration);
+  const accepted = generations.some((r) => r.status >= 200 && r.status < 300);
+  const result = d.status === "passed" ? "本次任务通过。" : "本次任务未通过。";
+  const [artifact, artifactNext] = artifactObservation(d, task);
+  const exit = d.exit_code == null ? "未记录退出码。" : `退出码为 ${d.exit_code}。`;
+  const process = d.timed_out ? `CLI 在时限内未退出。${exit}` : d.exit_code === 0 ? "CLI 正常退出（退出码 0）。" : `CLI ${exit}`;
+  const generation = accepted ? "记录到生成接口返回 HTTP 2xx。" : generations.length ? "记录到生成请求，未收到 HTTP 2xx。" : "未记录到生成请求。";
+  const runtime = d.runtime === "vm" ? "内置 Linux" : d.runtime === "docker" ? "Docker" : "未记录";
+  const httpOk = generations.filter((r) => r.status >= 200 && r.status < 300).length;
+  const next = d.status === "passed" ? null : cliNextStep(d, requests, generations, accepted, artifactNext);
+  return h("div", {},
+    card(`${title} · ${task?.title ?? "真实 CLI 任务"}`, h("div", { class: "cli-conclusion" },
+      h("p", {}, task?.task ?? `运行场景 ${safeText(d.scenario)}。`),
+      h("p", { role: "status" }, h("strong", {}, result), process, generation, artifact),
+      task?.check ? h("p", {}, task.check) : null,
+      next ? h("p", {}, next) : null,
+      h("p", { class: "muted small" }, "结论适用于本次任务、所列客户端版本、模型及协议。"),
+      runFacts([["CLI 包 / 版本", `${safeText(packageName)} · ${safeText(d.version) || "未记录"}`], ["目标 / 模型", `${safeText(d.target)} · ${safeText(d.model)}`], ["协议", protocolLink(protocol)], ["运行环境", runtime]]))),
+    requests.length ? h("figure", { class: "card cli-trace" },
+      h("figcaption", {}, h("b", {}, "本次 CLI 请求轨迹"), " · ", Number.isFinite(d.duration_ms) ? `${(d.duration_ms / 1000).toFixed(2)} 秒` : "用时未记录"),
+      h("ol", { "aria-label": "按抓包记录顺序" }, requests.map((r) => h("li", { class: r.status >= 200 && r.status < 300 ? "trace-ok" : "trace-error" },
+        isGeneration(r) ? "生成" : "辅助", " · ", r.status > 0 ? `HTTP ${r.status}` : "无响应"))),
+      h("p", { class: "small muted" }, `生成请求 ${generations.length} 次，其中 ${httpOk} 次返回 2xx。另有 ${requests.length - generations.length} 次辅助请求。`)) : null,
+    h("details", { class: "technical-appendix" }, h("summary", {}, "技术附录 · CLI 请求与产物"),
+      h("div", { class: "card" }, h("div", { class: "body" },
+        h("p", { class: "small muted" }, `相对路径来自 CLI 到评测中继的抓包。${Number.isFinite(d.duration_ms) ? `运行耗时 ${(d.duration_ms / 1000).toFixed(1)} 秒。` : ""}`),
+        requests.length ? runTable(["用途", "请求", "HTTP 状态"], requests.map((r) => [
+          isGeneration(r) ? "生成" : "辅助", h("code", { class: "run-url" }, `${safeText(r.method)} ${safeUrl(r.url) || safePath(r.path) || "地址未记录"}`), r.status > 0 ? r.status : "未记录响应",
+        ])) : h("p", {}, "没有请求抓包记录。"),
+        d.check?.detail ? h("details", {}, h("summary", {}, "产物检查记录"), h("pre", { class: "code" }, safeText(d.check.detail))) : null,
+        d.artifact !== undefined ? h("details", {}, h("summary", {}, `查看 ${task?.artifact ?? "任务产物"}`), jsonView(d.artifact)) : null,
+        d.diagnostic ? h("details", {}, h("summary", {}, "CLI 日志"), h("pre", { class: "code" }, safeText(d.diagnostic))) : null,
+        h("button", { class: "btn sm", onclick: () => downloadCliReport(d) }, "下载脱敏 JSON")))));
 }
 
 function viewResults() {
   const d = S.report;
   if (!d)
     return h("div", { class: "card" }, h("div", { class: "empty" }, h("b", {}, "还没有结果"), "去「运行」页跑一次，或在「历史」里打开以前的结果。"));
-  const real = d.findings.filter((f) => f.label !== "INCONCLUSIVE");
-  const inc = d.findings.length - real.length;
-  const cols = [...new Set(d.runs.map(cellKey))];
-  const probeList = d.probes ?? [...new Set(d.runs.map((r) => r.probe_id))].map((id) => ({ id, title: id }));
-  const probes = probeList.filter(matchesQuery);
-
-  const summary = h(
-    "div",
-    { class: "summary" },
-    ...SEV.map((s) =>
-      h(
-        "div",
-        {
-          class: `sumchip ${S.filters.sev.has(s) ? "" : "off"}`,
-          title: "点击筛选",
-          onclick: () => {
-            S.filters.sev.has(s) ? S.filters.sev.delete(s) : S.filters.sev.add(s);
-            render();
-          },
-        },
-        sevBadge(s),
-        h("b", {}, real.filter((f) => f.severity === s).length),
-        h("span", { class: "small muted" }, SEV_TEXT[s]),
-      ),
-    ),
-    h(
-      "div",
-      {
-        class: `sumchip ${S.filters.showInc ? "" : "off"}`,
-        onclick: () => {
-          S.filters.showInc = !S.filters.showInc;
-          render();
-        },
-      },
-      h("span", { class: "sev INC" }, "?"),
-      h("b", {}, inc),
-      h("span", { class: "small muted" }, "待定"),
-    ),
-  );
-
-  const matrix = h(
-    "div",
-    { class: "matrix-wrap" },
-    h(
-      "table",
-      { class: "matrix" },
-      h(
-        "thead",
-        {},
-        h(
-          "tr",
-          {},
-          h("th", {}, "探针"),
-          ...cols.map((c) => {
-            const [t, p] = c.split("/");
-            return h("th", {}, t, h("div", { class: "small muted", style: "font-weight:400" }, PROTO[p] ?? p));
-          }),
-        ),
-      ),
-      h(
-        "tbody",
-        {},
-        ...probes.map((p) =>
-          h(
-            "tr",
-            {},
-            h("th", { title: p.description ?? "" }, h("div", { class: "id" }, p.id), h("div", { class: "ti" }, p.title)),
-            ...cols.map((c) => h("td", {}, resultCell(p, c))),
-          ),
-        ),
-      ),
-    ),
-    h("div", { class: "small muted", style: "padding:8px 10px" }, "✅ 无偏差 · ⚪ 被拒绝但未违反规则（点开看原因） · ❔ 仅有待定项 · — 跳过 · · 不适用该协议"),
-  );
-
-  const views = [
-    ["findings", `发现 (${d.findings.filter(visible).length})`],
-    ["obs", "运行观测"],
-    ...(d.runs.some((r) => r.limit) ? [["limits", "实测边界"]] : []),
-    ...(d.attribution || d.gateway ? [["attr", "来源归属"]] : []),
-    ["fp", "指纹线索"],
-  ];
-  const sub = h(
-    "div",
-    { class: "card" },
-    h("div", { class: "body" }, h("div", { class: "tabs" }, ...views.map(([k, t]) => h("button", { class: S.view === k ? "on" : "", onclick: () => ((S.view = k), render()) }, t))), S.view === "findings" ? findingsList(d) : S.view === "obs" ? observations(d) : S.view === "limits" ? limitsView(d) : S.view === "attr" ? attributionView(d) : fingerprints(d)),
-  );
-
-  const vs = colVerdicts(d);
-  const head = h(
-    "div",
-    { class: "row", style: "margin-bottom:14px" },
-    h(
-      "div",
-      { class: "grow" },
-      h("div", { style: "font-size:16px;font-weight:700" }, d.targets.join(" + "), d.cancelled ? h("span", { class: "chip", style: "margin-left:8px" }, "已取消（部分结果）") : null),
-      h("div", { class: "small muted" }, new Date(d.started).toLocaleString()),
-    ),
-    h("a", { class: "btn", href: `/api/reports/${encodeURIComponent(S.reportName)}/report.html`, target: "_blank" }, "完整网页报告"),
-    h("a", { class: "btn", href: `/api/reports/${encodeURIComponent(S.reportName)}/report.md`, download: `${S.reportName}.md` }, "下载 Markdown"),
-    h("button", { class: "btn", onclick: () => saveAsBaseline(S.reportName, d.targets) }, "存为基线…"),
-  );
-  const detail = h(
-    "details",
-    { class: "more detail-all" },
-    h("summary", {}, "全部检测明细（矩阵 / 统计 / 可信度审计）"),
-    h(
-      "div",
-      { class: "row", style: "margin:10px 0" },
-      h("input", {
-        type: "search",
-        placeholder: "搜索探针 / 发现…",
-        value: S.filters.q,
-        oninput: (e) => {
-          S.filters.q = e.target.value;
-          const pos = e.target.selectionStart;
-          render();
-          const el = $('input[type="search"]');
-          el.focus();
-          el.setSelectionRange(pos, pos);
-        },
-      }),
-      h("div", { class: "grow" }),
-      summary,
-    ),
-    h("section", { class: "card" }, matrix),
-    overviewPanel(d),
-    sub,
-  );
-  const claimWarn = d.targets.flatMap((t) =>
-    (d.attribution?.[t]?.claim_issues ?? []).map((issue) => h("div", { class: "notice bad", style: "margin-bottom:10px" }, `⚠ ${t} 疑似模型/来源冒充：${issue}`)),
-  );
-  return h("div", {}, head, verdictBanner(d, vs), ...claimWarn, agentStrip(d), h("div", { class: "colgrid" }, ...vs.filter((v) => v.total).map(colCard)), problemsSection(d), detail);
+  if (d.kind === "agent_eval") return viewAgentEval(d);
+  const base = `/api/reports/${encodeURIComponent(S.reportName)}`;
+  const targets = d.targets ?? [];
+  const head = h("div", { class: "row report-toolbar" },
+    h("div", { class: "grow" }, h("strong", {}, targets.map(safeText).join("、")),
+      d.cancelled ? h("span", { class: "muted small" }, " · 已取消，以下是已记录结果") : null,
+      d.started ? h("div", { class: "small muted" }, new Date(d.started).toLocaleString()) : null),
+    h("a", { class: "btn", href: `${base}/customer.html`, target: "_blank", rel: "noopener noreferrer" }, "客户版网页"),
+    h("a", { class: "btn", href: `${base}/customer.html`, download: "customer.html" }, "下载 HTML"),
+    h("a", { class: "btn", href: `${base}/customer.md`, download: "customer.md", title: "与 customer.html 一起保存" }, "下载 Markdown"));
+  const customer = d.insights?.customer_html ? h("div", { html: d.insights.customer_html, onclick: (e) => {
+    const link = e.target.closest?.("[data-probe][data-target][data-protocol][data-turn]");
+    if (!link) return;
+    e.preventDefault();
+    const { probe, target, protocol, turn, twin, sample, trial } = link.dataset;
+    openDrawer(probe, cellKey({ target, protocol }), Number(turn), twin === "1", Number(sample), Number(trial));
+  } }) : h("p", { class: "notice" }, "这份记录未提供客户版结论。展开技术附录查看曾保存的证据。");
+  const detail = h("details", { class: "technical-appendix", open: S.technicalOpen, ontoggle: () => {
+    if (detail.isConnected) S.technicalOpen = detail.open;
+  } }, h("summary", {}, "技术附录 · 用例筛选、审计记录与边界"), technicalPanel(d, base, targets));
+  return h("div", {}, head, customer, detail);
 }
 
-function normMsgClient(msg) {
-  return String(msg ?? "")
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<uuid>")
-    .replace(/\b(req|request|msg|resp|chatcmpl|toolu|call|rs|fc)[_-][A-Za-z0-9_-]{8,}\b/g, "<$1-id>")
-    .replace(/\bat line \d+ column \d+\b/gi, "at line <n> column <n>")
-    .replace(/\s*\(request_id:\s*[^)]+\)/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function rootKeyClient(f) {
-  let m = normMsgClient(f.message);
-  if (m.startsWith(f.probe_id + ": ")) m = m.slice(f.probe_id.length + 2);
-  if (m.startsWith("fields missing vs baseline: ")) {
-    const roots = [...new Set(m.slice(28).split(/,\s*/).map((p) => p.replace(/…$/, "").trim().split(".").slice(0, 2).join(".")).filter(Boolean))];
-    return `fields missing vs baseline (${roots.slice(0, 3).join(", ")})`;
-  }
-  if (m.startsWith("extra fields vs baseline: ")) {
-    const roots = [...new Set(m.slice(26).split(/,\s*/).map((p) => p.replace(/…$/, "").trim().split(".").slice(0, 2).join(".")).filter(Boolean))];
-    return `extra fields vs baseline (${roots.slice(0, 3).join(", ")})`;
-  }
-  if (m.startsWith("same-protocol passthrough changed ")) return "same-protocol passthrough modified request fields";
-  return m
-    .replace(/expected success, got HTTP (\d+) ([^:]*): .*/, "expected success, got HTTP $1 $2")
-    .replace(/tool call ids lack the official ([^\s]+) prefix.*/, "tool call ids lack the official $1 prefix")
-    .replace(/final text is \d+ chars, expected ≤ \d+.*/, "final text exceeded max_chars limit");
-}
-
-function wilsonClient(k, n, z = 1.96) {
-  if (!n) return [0, 0];
-  const p = Math.min(1, Math.max(0, k / n));
-  const z2 = z * z;
-  const denom = 1 + z2 / n;
-  const center = (p + z2 / (2 * n)) / denom;
-  const half = (z * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n))) / denom;
-  return [+Math.max(0, center - half).toFixed(4), +Math.min(1, center + half).toFixed(4)];
-}
-
-function clusterFindingsClient(d, fs) {
-  const groups = new Map();
-  for (const f of fs) {
-    const headline = rootKeyClient(f);
-    const k = `${f.target}|${f.protocol}|${f.severity}|${f.label}|${headline}`;
-    let g = groups.get(k);
-    if (!g) {
-      g = { key: k, severity: f.severity, label: f.label, evidence_tier: f.evidence_tier, target: f.target, protocol: f.protocol, headline, items: [] };
-      groups.set(k, g);
+function technicalPanel(d, base, targets) {
+  const { ledger, credibility, limits } = d.insights ?? {};
+  const cases = (text, filters = {}) => h("a", { class: "btn sm", href: `#review?${new URLSearchParams(filters)}` }, text);
+  const routes = h("nav", { class: "row report-toolbar", "aria-label": "定位用例" },
+    cases("全部用例"), cases("隐藏纯 HTTP 200", { hide200: "1" }), cases("按预期拒绝", { verdict: "expected" }),
+    cases("证实差异", { verdict: "difference" }), cases("结构不匹配", { wire: "fail" }));
+  const scope = credibility ? h("div", {}, h("div", { class: "row" },
+    cases(`已执行 ${credibility.executed_runs} 个用例`, { executed: "1" }), cases(`已跳过 ${credibility.skipped_runs} 个用例`, { executed: "0" })),
+    h("p", {}, credibility.has_baseline ? `对照基线为 ${safeText(credibility.baseline_name)}。` : "本次判断基于保存的网关往返。定位转发差异需要可比的直连请求或上游日志。")) : null;
+  const audit = ledger ? h("details", {}, h("summary", {}, "请求账本与探针摘要"), runFacts([
+    ["执行方式", ledger.execution_mode === "group_test" ? `合并请求后拆分（节省 ${ledger.group_test_saved_requests} 次请求）` : "独立请求"],
+    ["留存的往返", cases(`${ledger.http_requests} 次`, { http: "any" })], ["已记录输入 / 输出 / 缓存 token", [ledger.input_tokens, ledger.output_tokens, ledger.cached_tokens].map(n => n.toLocaleString()).join(" / ")],
+    ["最大采样次数", ledger.samples_max], ...(ledger.probes_digest ? [["探针集摘要", h("code", {}, ledger.probes_digest)]] : []),
+  ]), h("p", { class: "small muted" }, "同一用例可含多轮、孪生对照、额外采样或边界试验。共享的分组往返只计一次。")) : null;
+  const boundaries = limits?.length ? h("details", { ontoggle: () => {
+    if (!boundaries.open || boundaries.childElementCount > 1) return;
+    const cells = limits.flatMap(row => Object.values(row.cells).map(cell => ({ row, cell })));
+    const body = h("div"), count = h("span", { role: "status" });
+    let page = 0;
+    const prev = h("button", { type: "button", class: "btn sm", onclick: () => show(page - 1) }, "上一页");
+    const next = h("button", { type: "button", class: "btn sm", onclick: () => show(page + 1) }, "下一页");
+    function show(n) {
+      page = n;
+      const start = page * 25, end = Math.min(start + 25, cells.length);
+      body.replaceChildren(runTable(["边界用例", "目标", "协议", "实测结果"], cells.slice(start, end).map(({ row, cell }) => [
+        safeText(row.title), safeText(cell.target), protocolName(cell.protocol),
+        cases(safeText(cell.display), { target: cell.target, protocol: cell.protocol, probe: row.probe_id }),
+      ])));
+      count.textContent = `第 ${start + 1}–${end} 条，共 ${cells.length} 个目标与协议组合结果`;
+      prev.disabled = page === 0;
+      next.disabled = end >= cells.length;
     }
-    if (f.evidence_tier === "deterministic") g.evidence_tier = "deterministic";
-    g.items.push(f);
-  }
-  const order = [...SEV, "INC"];
-  return [...groups.values()].sort((a, b) => order.indexOf(a.label === "INCONCLUSIVE" ? "INC" : a.severity) - order.indexOf(b.label === "INCONCLUSIVE" ? "INC" : b.severity) || b.items.length - a.items.length);
+    boundaries.append(h("p", {}, "≥ 表示搜索到上限仍通过；< 表示下限已被拒绝。数值链接定位到对应目标和协议的试验。"), body,
+      h("div", { class: "row" }, prev, count, next));
+    show(0);
+  } }, h("summary", {}, `实测边界（${limits.length} 项）`)) : null;
+  return h("div", {}, routes, scope, boundaries, audit,
+    h("div", { class: "row report-toolbar" },
+      h("a", { class: "btn sm", href: `${base}/report.html`, target: "_blank", rel: "noopener noreferrer" }, "完整技术报告"),
+      h("a", { class: "btn sm", href: `${base}/report.md`, download: `${S.reportName}.md` }, "下载技术 Markdown"),
+      targets.length ? h("button", { class: "btn sm", onclick: () => saveAsBaseline(S.reportName, targets) }, "存为基线…") : null));
 }
 
-function computeColStats(d) {
-  const byCol = new Map();
-  for (const r of d.runs) {
-    const k = cellKey(r);
-    if (!byCol.has(k)) byCol.set(k, []);
-    byCol.get(k).push(r);
-  }
-  const out = [];
-  for (const [k, runs] of byCol) {
-    const exec = runs.filter((r) => !r.skipped);
-    let passed = 0, rejected_ok = 0, network_errors = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, inc = 0, runs_s1 = 0, runs_s2 = 0, runs_s3 = 0, runs_s4 = 0, runs_inconclusive = 0, buf = 0;
-    const lats = [], ttfbs = [];
-    for (const r of exec) {
-      const fs = cellFindings(r.probe_id, k);
-      const real = fs.filter((f) => f.label !== "INCONCLUSIVE");
-      const incFs = fs.filter((f) => f.label === "INCONCLUSIVE");
-      inc += incFs.length;
-      for (const f of real) {
-        if (f.severity === "S1") s1++;
-        else if (f.severity === "S2") s2++;
-        else if (f.severity === "S3") s3++;
-        else s4++;
-      }
-      if (fs.some((f) => f.label === "STREAM_BUFFERED")) buf++;
-      const turns = r.turns ?? [];
-      const hasNetErr = turns.some((t) => t.exchange.status === 0);
-      if (hasNetErr) network_errors++;
-      else if (real.length) {
-        if (real.some((f) => f.severity === "S1")) runs_s1++;
-        else if (real.some((f) => f.severity === "S2")) runs_s2++;
-        else if (real.some((f) => f.severity === "S3")) runs_s3++;
-        else runs_s4++;
-      } else if (incFs.length) runs_inconclusive++;
-      else if (turns.some((t) => !t.ir.ok)) rejected_ok++;
-      else passed++;
-      const lat = turns.reduce((n, t) => n + t.exchange.latency_ms, 0);
-      if (turns.length && lat > 0) lats.push(lat);
-      if (turns[0]?.exchange.ttfb_ms) ttfbs.push(turns[0].exchange.ttfb_ms);
-    }
-    lats.sort((a, b) => a - b);
-    ttfbs.sort((a, b) => a - b);
-    const q = (arr, p) => (arr.length ? Math.round(arr[Math.min(arr.length - 1, Math.floor((arr.length - 1) * p))]) : 0);
-    const okCount = passed + rejected_ok;
-    out.push({ key: k, executed: exec.length, passed, rejected_ok, network_errors, s1, s2, s3, s4, inconclusive: inc, runs_s1, runs_s2, runs_s3, runs_s4, runs_inconclusive, buffered_streams: buf, pass_rate: exec.length ? okCount / exec.length : 0, pass_rate_ci: wilsonClient(okCount, exec.length), p50_ms: q(lats, 0.5), p95_ms: q(lats, 0.95), p50_ttfb_ms: q(ttfbs, 0.5) });
-  }
-  return out;
-}
-
-function overviewPanel(d) {
-  const ins = d.insights;
-  const stats = ins?.stats ?? computeColStats(d);
-  const cred = ins?.credibility;
-  const exec = d.runs.filter((r) => !r.skipped);
-  const netErr = cred?.network_error_runs ?? exec.filter((r) => (r.turns ?? []).some((t) => t.exchange.status === 0)).length;
-  const modes = cred?.oracle_modes ?? d.meta?.oracle_modes ?? ["静态不变量", ...(d.baseline ? ["基线差分"] : []), ...(d.runs.some((r) => r.limit) ? ["边界二分搜索"] : [])];
-  const validPct = cred ? Math.round(cred.valid_rate * 100) : (exec.length ? Math.round(((exec.length - netErr) / exec.length) * 100) : 0);
-  const validCount = cred?.valid_runs ?? (exec.length - netErr);
-  const execCount = cred?.executed_runs ?? exec.length;
-
-  const compatSvg = (() => {
-    if (!stats.length) return h("div", { class: "muted small" }, "无数据");
-    const labelW = 185, barW = 220, rightW = 152, rowH = 28;
-    const w = labelW + barW + rightW, hh = stats.length * rowH + 26;
-    const cols = { ok: "var(--ok)", s1: "var(--s1)", s2: "var(--s2)", s3: "var(--s3)", s4: "var(--s4)", inc: "var(--inc)" };
-    const els = [];
-    [["通过", cols.ok], ["S1", cols.s1], ["S2", cols.s2], ["S3", cols.s3], ["S4", cols.s4]].forEach(([n, c], i) => {
-      els.push(svg("rect", { x: labelW + i * 50, y: 2, width: 9, height: 9, rx: 2, fill: c }));
-      els.push(svg("text", { x: labelW + i * 50 + 12, y: 10, "font-size": 10.5, fill: "var(--muted)" }, n));
-    });
-    stats.forEach((s, idx) => {
-      const y = idx * rowH + 20;
-      const okN = s.passed + s.rejected_ok;
-      const denom = Math.max(1, s.executed);
-      const barEnd = labelW + barW;
-      els.push(svg("text", { x: 2, y: y + 12, "font-size": 11.5, fill: "currentColor" }, s.key.length > 24 ? s.key.slice(0, 23) + "…" : s.key));
-      let cx = labelW;
-      for (const [val, c, nm] of [[okN, cols.ok, "通过"], [s.runs_s1, cols.s1, "S1"], [s.runs_s2, cols.s2, "S2"], [s.runs_s3, cols.s3, "S3"], [s.runs_s4, cols.s4, "S4"], [s.runs_inconclusive + s.network_errors, cols.inc, "待定/错"]]) {
-        if (!val) continue;
-        const sw = Math.min(barEnd - cx, Math.max(2, (val / denom) * barW));
-        if (sw <= 0) continue;
-        els.push(svg("rect", { x: cx.toFixed(1), y, width: sw.toFixed(1), height: 15, rx: 2, fill: c }, svg("title", {}, `${s.key} ${nm}: ${val} 探针`)));
-        cx += sw;
-      }
-      if (s.pass_rate_ci && s.executed > 0) {
-        const lo = (labelW + s.pass_rate_ci[0] * barW).toFixed(1);
-        const hi = (labelW + s.pass_rate_ci[1] * barW).toFixed(1);
-        els.push(svg("line", { x1: lo, y1: y + 7.5, x2: hi, y2: y + 7.5, stroke: "currentColor", "stroke-width": 1.4, opacity: 0.72 }));
-        els.push(svg("line", { x1: lo, y1: y + 4, x2: lo, y2: y + 11, stroke: "currentColor", "stroke-width": 1.4, opacity: 0.72 }));
-        els.push(svg("line", { x1: hi, y1: y + 4, x2: hi, y2: y + 11, stroke: "currentColor", "stroke-width": 1.4, opacity: 0.72 }));
-      }
-      const ciTxt = s.pass_rate_ci ? ` [${Math.round(s.pass_rate_ci[0] * 100)}–${Math.round(s.pass_rate_ci[1] * 100)}%]` : "";
-      els.push(svg("text", { x: labelW + barW + 6, y: y + 12, "font-size": 10.5, fill: "currentColor", class: "mono" }, `${Math.round(s.pass_rate * 100)}%${ciTxt} (${okN}/${s.executed})`));
-    });
-    return svg("svg", { viewBox: `0 0 ${w} ${hh}`, width: "100%", style: `max-width:${w}px;display:block` }, ...els);
-  })();
-
-  const latValid = stats.filter((s) => s.p50_ms > 0 || s.p95_ms > 0);
-  const latSvg = (() => {
-    if (!latValid.length) return h("div", { class: "muted small" }, "当前结果无耗时明细");
-    const labelW = 185, barW = 220, rightW = 115, rowH = 28;
-    const maxMs = Math.max(100, ...latValid.map((s) => s.p95_ms));
-    const w = labelW + barW + rightW, hh = latValid.length * rowH + 26;
-    const els = [
-      svg("rect", { x: labelW, y: 2, width: 9, height: 9, rx: 2, fill: "#0ca678" }),
-      svg("text", { x: labelW + 12, y: 10, "font-size": 10.5, fill: "var(--muted)" }, "TTFB"),
-      svg("rect", { x: labelW + 58, y: 2, width: 9, height: 9, rx: 2, fill: "var(--accent)" }),
-      svg("text", { x: labelW + 70, y: 10, "font-size": 10.5, fill: "var(--muted)" }, "P50"),
-      svg("rect", { x: labelW + 106, y: 2, width: 9, height: 9, rx: 2, fill: "var(--accent)", opacity: 0.3 }),
-      svg("text", { x: labelW + 118, y: 10, "font-size": 10.5, fill: "var(--muted)" }, "P95"),
-    ];
-    latValid.forEach((s, idx) => {
-      const y = idx * rowH + 20;
-      const w95 = Math.max(2, (s.p95_ms / maxMs) * barW);
-      const w50 = Math.max(2, (s.p50_ms / maxMs) * barW);
-      const wt = Math.min(w50, Math.max(2, (s.p50_ttfb_ms / maxMs) * barW));
-      els.push(svg("text", { x: 2, y: y + 12, "font-size": 11.5, fill: "currentColor" }, s.key.length > 24 ? s.key.slice(0, 23) + "…" : s.key));
-      els.push(svg("rect", { x: labelW, y: y + 2, width: w95.toFixed(1), height: 12, rx: 3, fill: "var(--accent)", opacity: 0.28 }, svg("title", {}, `P95: ${s.p95_ms}ms`)));
-      els.push(svg("rect", { x: labelW, y: y + 2, width: w50.toFixed(1), height: 12, rx: 3, fill: "var(--accent)" }, svg("title", {}, `P50: ${s.p50_ms}ms`)));
-      els.push(svg("rect", { x: labelW, y: y + 2, width: wt.toFixed(1), height: 12, rx: 3, fill: "#0ca678" }, svg("title", {}, `P50 TTFB: ${s.p50_ttfb_ms}ms`)));
-      els.push(svg("text", { x: labelW + barW + 6, y: y + 12, "font-size": 11, fill: "currentColor", class: "mono" }, `${s.p50_ms}/${s.p95_ms}ms${s.buffered_streams ? ` ⚠×${s.buffered_streams}` : ""}`));
-    });
-    return svg("svg", { viewBox: `0 0 ${w} ${hh}`, width: "100%", style: `max-width:${w}px;display:block` }, ...els);
-  })();
-
-  const agents = [
-    { name: "Claude Code", proto: "anthropic_messages", prefix: "K-CC" },
-    { name: "Codex CLI", proto: "openai_responses", prefix: "K-CX" },
-    { name: "opencode", proto: "openai_chat", prefix: "K-OC" },
-    { name: "pi", proto: "openai_chat", prefix: "K-PI" },
-  ];
-  const agentList = ins?.readiness
-    ? ins.readiness.filter((a) => a.status !== "untested").map((a) => ({ ...a, prefix: agents.find((x) => x.name === a.agent)?.prefix ?? "" }))
-    : (() => {
-        const list = [];
-        for (const t of d.targets) {
-          for (const ag of agents) {
-            const runs = exec.filter((r) => r.target === t && r.protocol === ag.proto);
-            const relIds = new Set(runs.filter((r) => r.probe_id.startsWith(ag.prefix) || /^[A-G]\d|^P\d|^R\d|^T\d|^KR-/.test(r.probe_id)).map((r) => r.probe_id));
-            if (!relIds.size) continue;
-            const fs = d.findings.filter((f) => f.label !== "INCONCLUSIVE" && f.target === t && f.protocol === ag.proto && relIds.has(f.probe_id));
-            const s1 = fs.filter((f) => f.severity === "S1").length, s2 = fs.filter((f) => f.severity === "S2").length, s3 = fs.filter((f) => f.severity === "S3").length;
-            list.push({ target: t, agent: ag.name, protocol: ag.proto, prefix: ag.prefix, status: s1 > 0 ? "blocked" : s2 > 0 ? "degraded" : "ready", tested_probes: relIds.size, s1, s2, s3 });
-          }
-        }
-        return list;
-      })();
-  const agentCards = agentList.map((a) => {
-    const status = a.status === "blocked" ? "❌ 阻断" : a.status === "degraded" ? "⚠ 降级" : "✅ 就绪";
-    return h(
-      "div",
-      {
-        class: "subcard click",
-        title: "点击按该 Agent 专属探针筛选",
-        onclick: () => {
-          S.filters.q = a.prefix;
-          render();
-        },
-      },
-      h("div", { class: "row", style: "justify-content:space-between" }, h("b", {}, a.agent), h("span", { class: "chip" }, status)),
-      h("div", { class: "small muted" }, `${a.target} · ${PROTO_SHORT[a.protocol]} · ${a.tested_probes} 探针`),
-      h("div", { class: "mono small", style: "margin-top:4px" }, `S1:${a.s1} · S2:${a.s2} · S3:${a.s3}`),
-    );
-  });
-
-  const ev = ins?.evidence;
-  const ledger = ins?.ledger;
-  const auditPanel =
-    ev || ledger || cred?.validity?.length
-      ? card(
-          "证据分级（3-Tier Evidence）与科学效度审计",
-          h(
-            "div",
-            { class: "small" },
-            ev
-              ? h(
-                  "div",
-                  { class: "row", style: "margin-bottom:8px" },
-                  h("span", { class: "chip" }, `Tier 1 确定性实锤: ${ev.deterministic.total} (S1:${ev.deterministic.s1} S2:${ev.deterministic.s2})`),
-                  h("span", { class: "chip" }, `Tier 2 基线差分: ${ev.baseline_diff.total} (S1:${ev.baseline_diff.s1} S2:${ev.baseline_diff.s2})`),
-                  h("span", { class: "chip" }, `Tier 3 行为/采样: ${ev.behavioral.total} (S1:${ev.behavioral.s1} S2:${ev.behavioral.s2})`),
-                )
-              : null,
-            ledger
-              ? h(
-                  "div",
-                  { class: "mono muted", style: "margin-bottom:8px" },
-                  `${ledger.probes_digest ? `sha256:${ledger.probes_digest} · ` : ""}${ledger.execution_mode === "group_test" ? `先合后拆(省${ledger.group_test_saved_requests}请求)` : "原子隔离"} · HTTP ${ledger.http_requests} 次 · In ${ledger.input_tokens.toLocaleString()} / Out ${ledger.output_tokens.toLocaleString()} / Cache ${ledger.cached_tokens.toLocaleString()} tok · k=${ledger.samples_max}`,
-                )
-              : null,
-            cred?.validity?.length
-              ? h(
-                  "details",
-                  {},
-                  h("summary", { style: "cursor:pointer;font-weight:600" }, `展开效度声明（Threats to Validity · ${cred.validity.length} 项）`),
-                  h("ul", { style: "margin:6px 0 0;padding-left:18px" }, ...cred.validity.map((v) => h("li", {}, h("b", {}, v.title), `（${v.category}）：${v.detail}`))),
-                )
-              : null,
-          ),
-        )
-      : null;
-
-  return h(
-    "div",
-    {},
-    h(
-      "div",
-      { class: "row small", style: "margin-bottom:10px" },
-      ...modes.map((m) => h("span", { class: "chip" }, m)),
-      h("span", { class: "chip" }, `有效率 ${validPct}% (${validCount}/${execCount})`),
-      !d.baseline ? h("span", { class: "chip", style: "color:var(--s3)" }, "未启用基线（未做字段级差分）") : null,
-    ),
-    ...(cred?.warnings ?? []).map((w) => h("div", { class: "notice", style: "margin-bottom:8px" }, `⚠ ${w}`)),
-    h("div", { class: "dash-grid" }, card("目标兼容性分布（含 95% Wilson CI）", compatSvg), card("延迟与流式节奏（TTFB / P50 / P95）", latSvg)),
-    auditPanel,
-    agentCards.length ? card("Coding Agent 就绪度（点击卡片筛选）", h("div", { class: "agent-grid" }, ...agentCards)) : null,
-  );
-}
-
-function resultCell(p, col) {
-  const run = S.report.runs.find((r) => r.probe_id === p.id && cellKey(r) === col);
-  if (!run) return h("div", { class: "cell c-na" }, "·");
-  const open = () => openDrawer(p.id, col);
-  if (run.skipped) return h("button", { class: "cell c-skip", title: run.skipped, onclick: open }, "—");
-  const fs = cellFindings(p.id, col);
-  const vis = fs.filter(visible);
-  const worst = worstOf(vis);
-  const s = summarize(run);
-  if (worst) {
-    const labels = [...new Set(vis.filter((f) => f.severity === worst && f.label !== "INCONCLUSIVE").map((f) => LABEL[f.label] ?? f.label))];
-    const n = vis.filter((f) => f.label !== "INCONCLUSIVE").length;
-    return h("button", { class: `cell c-${worst}`, onclick: open }, sevBadge(worst), h("span", { class: "labels" }, labels.slice(0, 2).join(" · "), n > 1 ? h("span", { class: "muted" }, ` +${n - 1}`) : null));
-  }
-  if (s.outcome) {
-    const cls = s.outcome === "enforced" || s.outcome === "accepted" ? "c-ok" : s.outcome.startsWith("rejected") ? "c-rej" : "c-S3";
-    return h("button", { class: `cell ${cls}`, onclick: open, title: s.error ?? "" }, h("span", { class: "small" }, s.outcome));
-  }
-  const bad = s.statuses.find((x) => x < 200 || x >= 300);
-  if (bad !== undefined) return h("button", { class: "cell c-rej", onclick: open, title: s.error ?? "" }, `⚪ ${bad || "网络错误"}`);
-  if (fs.some((f) => f.label === "INCONCLUSIVE")) return h("button", { class: "cell c-rej", onclick: open }, "❔");
-  return h("button", { class: "cell c-ok", onclick: open }, "✅ ", h("span", { class: "small muted mono" }, s.statuses.join("→")));
-}
-
-function findingsList(d) {
-  const fs = d.findings.filter(visible).filter((f) => matchesQuery((d.probes ?? []).find((p) => p.id === f.probe_id) ?? { id: f.probe_id }));
-  if (!fs.length) return h("div", { class: "empty" }, "当前筛选下没有发现。");
-  const modeBar = h(
-    "div",
-    { class: "row", style: "margin-bottom:10px" },
-    h(
-      "div",
-      { class: "seg" },
-      h("button", { class: S.groupFindings ? "on" : "", onclick: () => ((S.groupFindings = true), render()) }, "按根因聚合"),
-      h("button", { class: !S.groupFindings ? "on" : "", onclick: () => ((S.groupFindings = false), render()) }, `明细条目 (${fs.length})`),
-    ),
-  );
-  if (!S.groupFindings) {
-    const order = [...SEV, "INC"];
-    fs.sort((a, b) => order.indexOf(a.label === "INCONCLUSIVE" ? "INC" : a.severity) - order.indexOf(b.label === "INCONCLUSIVE" ? "INC" : b.severity));
-    return h(
-      "div",
-      {},
-      modeBar,
-      h(
-        "div",
-        { class: "flist" },
-        ...fs.map((f) =>
-          h(
-            "div",
-            { class: "fitem", onclick: () => openDrawer(f.probe_id, `${f.target}/${f.protocol}`) },
-            f.label === "INCONCLUSIVE" ? h("span", { class: "sev INC" }, "?") : sevBadge(f.severity),
-            labelChip(f.label),
-            h("div", {}, h("div", {}, f.message), h("div", { class: "where" }, `${f.probe_id} · ${f.target}/${PROTO[f.protocol]}${f.turn ? ` · 第 ${f.turn} 轮` : ""}`)),
-          ),
-        ),
-      ),
-    );
-  }
-  const groups = clusterFindingsClient(d, fs);
-  return h(
-    "div",
-    {},
-    modeBar,
-    ...groups.map((g) => {
-      const col = `${g.target}/${g.protocol}`;
-      const uniqProbes = [...new Set(g.items.map((x) => x.probe_id))];
-      return h(
-        "div",
-        { class: "rc-card" },
-        h(
-          "div",
-          { class: "row" },
-          g.label === "INCONCLUSIVE" ? h("span", { class: "sev INC" }, "?") : sevBadge(g.severity),
-          labelChip(g.label),
-          g.evidence_tier ? h("span", { class: "chip" }, TIER_ZH[g.evidence_tier] ?? g.evidence_tier) : null,
-          h("span", { class: "mono small" }, `${g.target}/${PROTO_SHORT[g.protocol]}`),
-          h("span", { class: "chip" }, `影响 ${g.items.length} 次`),
-        ),
-        h("div", { style: "margin:6px 0;font-weight:600" }, g.headline),
-        h(
-          "div",
-          { class: "row small" },
-          h("span", { class: "muted" }, "探针："),
-          ...uniqProbes.slice(0, 8).map((pid) => h("button", { class: "probe-btn", onclick: () => openDrawer(pid, col) }, pid)),
-          uniqProbes.length > 8 ? h("span", { class: "muted" }, `等共 ${uniqProbes.length} 个`) : null,
-        ),
-        g.items.length > 1
-          ? h(
-              "details",
-              { style: "margin-top:6px" },
-              h("summary", {}, `展开全部受影响条目 (${g.items.length})`),
-              h(
-                "div",
-                { class: "flist" },
-                ...g.items.slice(0, 40).map((f) =>
-                  h(
-                    "div",
-                    { class: "fitem", onclick: () => openDrawer(f.probe_id, col) },
-                    h("span", { class: "mono small" }, f.probe_id),
-                    h("span", { class: "small muted" }, f.turn ? `第 ${f.turn} 轮` : ""),
-                    h("div", { class: "small" }, f.message),
-                  ),
-                ),
-              ),
-            )
-          : null,
-      );
-    }),
-  );
-}
-
-function observations(d) {
-  const runs = d.runs.filter((r) => !r.skipped);
-  return h(
-    "div",
-    { class: "matrix-wrap" },
-    h(
-      "table",
-      { class: "plain" },
-      h("thead", {}, h("tr", {}, ...["探针", "目标 / 协议", "HTTP", "轮数", "工具调用", "结束", "推理字段", "归类", "流式语法", "耗时", "错误"].map((t) => h("th", {}, t)))),
-      h(
-        "tbody",
-        {},
-        ...runs.map((r) => {
-          const s = summarize(r);
-          return h(
-            "tr",
-            { class: "click", onclick: () => openDrawer(r.probe_id, cellKey(r)) },
-            h("td", { class: "mono" }, r.probe_id),
-            h("td", {}, `${r.target} / ${PROTO_SHORT[r.protocol]}`),
-            h("td", { class: "mono" }, s.statuses.join("→")),
-            h("td", { class: "mono" }, `${s.statuses.length}${s.samples > 1 ? `×${s.samples}` : ""}`),
-            h("td", { class: "mono" }, s.tool_calls.join("→")),
-            h("td", { class: "mono" }, s.finish ?? ""),
-            h("td", { class: "mono" }, s.reasoning ?? ""),
-            h("td", { class: "mono" }, s.outcome ?? ""),
-            h("td", { class: "mono small", style: "max-width:260px" }, s.grammar ?? ""),
-            h("td", { class: "mono" }, `${s.latency}ms`),
-            h("td", { class: "small", style: "max-width:320px" }, s.error ?? ""),
-          );
-        }),
-      ),
-    ),
-  );
-}
-
-function limitsView(d) {
-  const runs = d.runs.filter((r) => r.limit && !r.skipped);
-  const cols = [...new Set(runs.map((r) => `${r.target}/${r.protocol}`))];
-  const ids = [...new Set(runs.map((r) => r.probe_id))];
-  const palette = ["#2f5bea", "#0ca678", "#e8590c", "#ae3ec9", "#f59f00", "#1098ad"];
-  const colColor = Object.fromEntries(cols.map((c, i) => [c, palette[i % palette.length]]));
-  const probeTitle = (id) => (d.probes ?? []).find((p) => p.id === id)?.title ?? id;
-  const labelOf = (l) => (l.ignored ? "被忽略" : l.bounded === "at_least_max" ? `≥ ${l.value}` : l.bounded === "below_min" ? `< ${l.first_reject}` : l.bounded === "inconclusive" ? `不确定${l.value !== undefined ? `(${l.value})` : ""}` : String(l.value));
-
-  const cards = ids.map((id) => {
-    const rowRuns = cols.map((c) => ({ c, r: runs.find((x) => x.probe_id === id && `${x.target}/${x.protocol}` === c) })).filter((x) => x.r);
-    const sigs = new Set(rowRuns.map(({ r }) => `${r.limit.bounded}:${r.limit.ignored ? "ign" : ""}:${r.limit.value ?? ""}`));
-    const differs = sigs.size > 1;
-    const nums = rowRuns.map(({ r }) => (r.limit.ignored || r.limit.bounded === "inconclusive" || r.limit.bounded === "below_min" ? 0 : (r.limit.value ?? 0)));
-    const maxV = Math.max(1, ...nums);
-    return h(
-      "div",
-      { class: `lim-card ${differs ? "diff" : ""}` },
-      h("div", { class: "row" }, h("button", { class: "probe-btn", onclick: () => rowRuns[0] && openDrawer(id, rowRuns[0].c) }, id), differs ? h("span", { class: "sev S2" }, "差异") : h("span", { class: "chip" }, "一致")),
-      h("div", { class: "small muted", style: "margin:2px 0 6px" }, probeTitle(id)),
-      ...rowRuns.map(({ c, r }) => {
-        const l = r.limit;
-        const v = l.ignored || l.bounded === "inconclusive" || l.bounded === "below_min" ? 0 : (l.value ?? 0);
-        const pct = v > 0 ? Math.max(4, Math.round((Math.log10(v + 1) / Math.log10(maxV + 1)) * 100)) : 0;
-        return h(
-          "div",
-          { class: "lim-row", title: l.reject_message ?? "", style: "cursor:pointer", onclick: () => openDrawer(id, c) },
-          h("span", { class: "mono small muted" }, c),
-          h("div", { class: "lim-track" }, h("div", { class: "lim-fill", style: `width:${pct}%;background:${colColor[c]}` })),
-          h("span", { class: "mono small" }, labelOf(l)),
-        );
-      }),
-    );
-  });
-
-  const cell = (id, c) => {
-    const r = runs.find((x) => x.probe_id === id && `${x.target}/${x.protocol}` === c);
-    if (!r) return "·";
-    const l = r.limit;
-    return h("button", { class: "probe-btn", title: l.reject_message ?? "", onclick: () => openDrawer(id, c) }, labelOf(l));
-  };
-  return h(
-    "div",
-    {},
-    h("div", { class: "lim-grid" }, ...cards),
-    h("table", { class: "plain" }, h("thead", {}, h("tr", {}, h("th", {}, "边界"), ...cols.map((c) => h("th", {}, c)))), h("tbody", {}, ...ids.map((id) => h("tr", {}, h("td", {}, h("span", { class: "mono" }, id)), ...cols.map((c) => h("td", {}, cell(id, c))))))),
-    h("div", { class: "small muted", style: "margin-top:8px" }, "点击任意数值或边界 ID 可在抽屉中查看二分搜索收敛轨迹与拒绝原文；≥ = 搜索上限也没被拒；< = 搜索下限就被拒。"),
-  );
-}
-
-function renderAttrLayer(title, map, d) {
-  const entries = Object.entries(map ?? {});
-  if (!entries.length) return null;
-  const colFor = (target, probeId) => {
-    const r = d.runs.find((x) => x.target === target && x.probe_id === probeId) ?? d.runs.find((x) => x.target === target);
-    return r ? cellKey(r) : null;
-  };
-  return h(
-    "div",
-    { style: "margin-bottom:20px" },
-    h("h4", { style: "margin:0 0 10px" }, title),
-    ...entries.map(([t, a]) => {
-      const top5 = a.ranked.slice(0, 5);
-      const labelW = 180, barW = 220, hh = Math.max(1, top5.length) * 24 + 20;
-      const threshX = labelW + barW * 0.6;
-      const chart = svg(
-        "svg",
-        { viewBox: `0 0 ${labelW + barW + 130} ${hh}`, width: "100%", style: `max-width:${labelW + barW + 130}px;display:block;margin:6px 0` },
-        svg("line", { x1: threshX, y1: 10, x2: threshX, y2: hh - 2, stroke: "var(--s2)", "stroke-dasharray": "3 3" }),
-        svg("text", { x: threshX + 3, y: 10, "font-size": 10, fill: "var(--s2)" }, "60% 门槛"),
-        ...top5.flatMap((r, i) => {
-          const y = i * 24 + 16;
-          const sw = Math.max(2, r.support * barW);
-          const cw = Math.max(2, r.coverage * barW);
-          const color = r.excluded ? "var(--rej)" : r.id === a.best?.id ? "var(--ok)" : "var(--accent)";
-          return [
-            svg("text", { x: 2, y: y + 10, "font-size": 11, fill: "currentColor", class: "mono" }, r.id.length > 23 ? r.id.slice(0, 22) + "…" : r.id),
-            svg("rect", { x: labelW, y, width: barW, height: 11, rx: 2, fill: "var(--line)", opacity: 0.45 }),
-            svg("rect", { x: labelW, y, width: sw.toFixed(1), height: 7, rx: 2, fill: color, opacity: r.excluded ? 0.45 : 0.95 }),
-            svg("rect", { x: labelW, y: y + 8, width: cw.toFixed(1), height: 3, rx: 1, fill: "var(--inc)", opacity: 0.85 }),
-            svg("text", { x: labelW + barW + 6, y: y + 10, "font-size": 10.5, fill: "currentColor", class: "mono" }, `${(r.support * 100).toFixed(0)}% / 覆${(r.coverage * 100).toFixed(0)}%${r.excluded ? " 排除" : ""}`),
-          ];
-        }),
-      );
-      const verified = a.best ? a.best.matched.length - a.best.unverified_matched : 0;
-      const total = a.best?.matched.length ?? 0;
-      const probeBtns = (m) =>
-        (m.probes ?? []).slice(0, 3).map((pid) => {
-          const col = colFor(t, pid);
-          return col ? h("button", { class: "probe-btn", style: "margin-right:4px", onclick: () => openDrawer(pid, col) }, pid) : h("span", { class: "mono small" }, pid);
-        });
-      return h(
-        "div",
-        { class: "subcard", style: "margin-bottom:12px" },
-        h(
-          "div",
-          { class: "row", style: "margin-bottom:6px" },
-          h("b", {}, t),
-          a.best
-            ? h("span", { class: "chip", style: "color:var(--ok)" }, `${a.best.title} · 置信度 ${a.confidence} · ✔ ${verified}/${total}`)
-            : h("span", { class: "chip" }, a.closest ? `未达门槛（最接近 ${a.closest.id} ${(a.closest.support * 100).toFixed(0)}%）` : "没有档案得到支持"),
-        ),
-        ...a.notes.map((n) => h("div", { class: "small", style: "color:var(--s3)" }, `⚠ ${n}`)),
-        ...a.claim_issues.map((n) => h("div", { class: "small", style: "color:var(--s1)" }, `❗ ${n}`)),
-        ...(a.behavioral_hints ?? []).map((bh) => h("div", { class: "small", style: "color:var(--s2)" }, `🔍 剥头行为线索：疑似 ${bh.title}（${bh.signals.join(", ")}）`)),
-        chart,
-        h("table", { class: "plain" }, h("thead", {}, h("tr", {}, ...["档案", "来源", "得分", "支持度", "覆盖率", ""].map((x) => h("th", {}, x)))), h("tbody", {}, ...a.ranked.slice(0, 6).map((r) => h("tr", {}, h("td", {}, r.id), h("td", {}, r.family), h("td", { class: "mono" }, r.score.toFixed(1)), h("td", { class: "mono" }, `${(r.support * 100).toFixed(0)}%`), h("td", { class: "mono" }, `${(r.coverage * 100).toFixed(0)}%`), h("td", { class: "small" }, r.excluded ? `排除：${r.excluded}` : ""))))),
-        a.best
-          ? h(
-              "details",
-              { style: "margin-top:8px" },
-              h("summary", { class: "small" }, `证据与探针溯源：命中 ${a.best.matched.length} · 不符 ${a.best.mismatched.length}（✔ 实测规则 · ◌ 文档假设）`),
-              h(
-                "table",
-                { class: "plain" },
-                h("thead", {}, h("tr", {}, ...["", "信号", "规则", "观测值", "来源探针（点击查往返）", "说明"].map((x) => h("th", {}, x)))),
-                h(
-                  "tbody",
-                  {},
-                  ...a.best.matched.map((m) => h("tr", {}, h("td", {}, m.verified ? "✔" : "◌"), h("td", { class: "mono small" }, m.signal), h("td", { class: "small" }, `${m.op} ${JSON.stringify(m.value) ?? ""}`), h("td", { class: "small" }, JSON.stringify(m.observed).slice(0, 60)), h("td", {}, ...probeBtns(m)), h("td", { class: "small" }, m.why ?? ""))),
-                  ...a.best.mismatched.map((m) => h("tr", {}, h("td", {}, "✘"), h("td", { class: "mono small" }, m.signal), h("td", { class: "small" }, `${m.op} ${JSON.stringify(m.value) ?? ""}`), h("td", { class: "small" }, JSON.stringify(m.observed).slice(0, 60)), h("td", {}, ...probeBtns(m)), h("td", { class: "small" }, m.why ?? ""))),
-                ),
-              ),
-            )
-          : null,
-      );
-    }),
-  );
-}
-
-function attributionView(d) {
-  if (!d.attribution && !d.gateway) return h("div", { class: "empty" }, "没有来源归属：没有加载任何档案。");
-  return h("div", {}, renderAttrLayer("上游来源归属（模型 / 云部署面）", d.attribution, d), renderAttrLayer("中间层网关归属（LiteLLM / CLIProxyAPI / new-api …）", d.gateway, d));
-}
-
-function fingerprints(d) {
-  const entries = Object.entries(d.fingerprints ?? {}).filter(([, hs]) => hs.length);
-  if (!entries.length) return h("div", { class: "empty" }, "没有命中任何指纹规则。", h("div", { class: "small" }, "指纹是概率性信号，黑盒无法单独证明网关身份或模型替换。"));
-  return h(
-    "div",
-    {},
-    ...entries.map(([t, hs]) =>
-      h(
-        "div",
-        { style: "margin-bottom:14px" },
-        h("div", { style: "font-weight:700;margin-bottom:6px" }, t),
-        h("table", { class: "plain" }, h("tbody", {}, ...hs.map(({ hint, count }) => h("tr", {}, h("td", {}, hint.family), h("td", {}, h("span", { class: "chip" }, hint.strength === "strong" ? "强" : "弱")), h("td", { class: "small" }, hint.signal), h("td", { class: "mono" }, `×${count}`))))),
-      ),
-    ),
-    h("div", { class: "small muted" }, "指纹是概率性信号，黑盒无法单独证明网关身份或模型替换。"),
-  );
-}
 
 function saveAsBaseline(reportName, targets) {
   const sel = h("select", {}, ...targets.map((t) => h("option", { value: t }, t)));
@@ -1937,60 +1172,116 @@ function saveAsBaseline(reportName, targets) {
 
 // ---------- 详情抽屉 ----------
 
-function openDrawer(probeId, col) {
-  S.drawer = { probeId, col };
-  S.drawerTurn = 0;
-  S.drawerTab = "summary";
+async function openDrawer(probeId, col, turn, twin = false, sample, trial) {
+  const name = S.reportName;
+  const opener = S.drawer?.opener ?? document.activeElement;
+  const [target, protocol] = JSON.parse(col);
+  let drawer = S.drawer;
+  if (!drawer || drawer.probeId !== probeId || drawer.col !== col || drawer.name !== name || drawer.loading) {
+    drawer = S.drawer = { probeId, col, name, opener, loading: true };
+    renderDrawer();
+    $("#drawer").scrollTop = 0;
+    $("#drawer-close")?.focus({ preventScroll: true });
+    try {
+      const query = new URLSearchParams({ probe: probeId, target, protocol });
+      const evidence = await api(`/api/reports/${encodeURIComponent(name)}/evidence?${query}`);
+      if (S.drawer !== drawer || S.reportName !== name || S.tab !== "results") return;
+      Object.assign(drawer, evidence, { loading: false });
+    } catch (e) {
+      if (S.drawer === drawer) { closeDrawer(); toast(`读取用例证据失败。${e.message}`, true); }
+      return;
+    }
+  }
+  const entries = drawer.walkthrough?.turns ?? [];
+  const n = Number.isInteger(turn) && turn >= 1 ? turn : undefined;
+  const kind = Number.isInteger(trial) && trial > 0 ? "limit" : Number.isInteger(sample) && sample > 1 ? "sample" : twin ? "twin" : "main";
+  const ordinal = kind === "limit" ? trial : n ?? 1;
+  S.drawerTurn = n || kind !== "main" ? entries.findIndex(t => (t.kind ?? "main") === kind && t.turn === ordinal && (kind !== "sample" || t.sample === sample)) : 0;
+  if (kind === "main" && drawer.run?.limit && n === 1) S.drawerTurn = 0;
+  const series = kind === "sample" ? `采样 ${sample} 的` : kind === "twin" ? "孪生对照" : "主样例";
+  drawer.missing = S.drawerTurn < 0 && entries.length ? `${kind === "limit" ? `边界试验 ${ordinal}` : `${series}第 ${ordinal} 轮`}没有对应记录。` : "";
   renderDrawer();
+  $("#drawer").scrollTop = 0;
+  $("#drawer-close")?.focus({ preventScroll: true });
 }
 function closeDrawer() {
+  const opener = S.drawer?.opener;
   S.drawer = null;
   renderDrawer();
+  opener?.focus({ preventScroll: true });
 }
 
 function renderDrawer() {
   const dr = $("#drawer");
   const scrim = $("#scrim");
-  if (!S.drawer || !S.report) {
+  const visible = !!S.drawer && !!S.report;
+  $("#main").inert = visible;
+  $(".top").inert = visible;
+  if (!visible) {
     dr.hidden = true;
     scrim.hidden = true;
     dr.replaceChildren();
     return;
   }
-  const { probeId, col } = S.drawer;
-  const d = S.report;
-  const run = d.runs.find((r) => r.probe_id === probeId && cellKey(r) === col);
-  const probe = (d.probes ?? []).find((p) => p.id === probeId) ?? { id: probeId };
-  const fs = cellFindings(probeId, col);
-  const [target, protocol] = col.split("/");
+  const { probeId, col, run, review, walkthrough, loading, missing } = S.drawer;
+  const probe = S.drawer.probe ?? { id: probeId };
+  const fs = S.drawer.findings ?? [];
+  const [target, protocol] = JSON.parse(col);
+  const entries = walkthrough?.turns ?? [];
+  const current = entries[S.drawerTurn];
+  const selected = current?.kind === "twin" ? run?.twin : current && (!current.kind || current.kind === "main") && !run?.limit ? run?.turns?.[current.turn - 1] : undefined;
+  const endpoint = selected?.exchange && wireEndpoint(selected.exchange, probe);
 
   const head = h(
     "div",
     { class: "dhead" },
-    h("div", { class: "row" }, h("h2", { class: "grow" }, h("span", { class: "mono" }, probe.id), "  ", probe.title ?? ""), h("button", { class: "btn sm", onclick: closeDrawer }, "关闭 Esc")),
-    h("div", { class: "small muted" }, `${target} · ${PROTO[protocol] ?? protocol}${run?.model ? ` · 模型 ${run.model}` : ""}${run ? ` · run ${run.run_id}` : ""}`),
+    h("div", { class: "row" }, h("h2", { class: "grow", id: "drawer-title" }, h("span", { class: "mono" }, safeText(probeId)), "  ", safeText(probe.title)), h("button", { type: "button", class: "btn sm", id: "drawer-close", onclick: closeDrawer }, "关闭")),
+    h("div", { class: "small" }, safeText(target), " · ", protocolLink(protocol), run?.model ? ` · 模型 ${safeText(run.model)}` : ""),
+    h("div", { class: "row small" }, walkthrough ? h("strong", { class: "chip" }, walkthrough.verdict) : null, current?.label, selected?.exchange ? httpLabel(selected.exchange) : null),
   );
 
   const body = h("div", { class: "dbody" });
-  if (probe.description) body.append(h("div", { class: "small muted" }, probe.description));
-  if (!run) body.append(h("div", { class: "empty" }, "没有这次运行。"));
-  else if (run.skipped) body.append(h("div", { class: "notice" }, `跳过：${run.skipped}`));
+  const facts = (rows) => h("dl", { class: "kv" }, rows.filter(([, value]) => value).map(([label, value]) => [h("dt", {}, label), h("dd", {}, value)]));
+  if (walkthrough) body.append(facts([["测试目的", walkthrough.purpose], ["判定依据", walkthrough.policy], ["结果说明", walkthrough.reason], ["实际影响", walkthrough.impact], ["处理建议", walkthrough.next]]));
+  const source = review?.summary?.source;
+  if (typeof source === "string" && /^https:\/\/(?:developers\.openai\.com|platform\.openai\.com|platform\.claude\.com|docs\.anthropic\.com|ai\.google\.dev|aistudio\.google\.com)\//.test(source)) body.append(h("a", { class: "small", href: source, target: "_blank", rel: "noopener noreferrer" }, "该项的官方文档"));
+  if (loading) body.append(h("p", { role: "status" }, "正在读取用例证据…"));
+  else if (!run) body.append(h("div", { class: "empty" }, "没有这次运行。"));
+  else if (run.skipped) body.append(h("p", { class: "small muted" }, "此用例未执行，没有请求或响应。"));
   else {
-    body.append(h("h4", {}, `发现（${fs.length}）`));
-    if (!fs.length) body.append(h("div", { class: "notice ok" }, "没有发现偏差。"));
+    body.append(h("h4", {}, "逐轮对照"));
+    if (missing) body.append(h("p", { class: "notice" }, missing));
+    if (!entries.length) body.append(h("p", { class: "small muted" }, "记录中没有可逐轮核对的往返。"));
+    if (entries.length > 1 || missing) body.append(h("div", { class: "tabs", role: "group", "aria-label": "选择证据记录" }, entries.map((t, i) => h("button", { type: "button", class: S.drawerTurn === i ? "on" : "", "data-walk": i, "aria-pressed": String(S.drawerTurn === i), onclick: () => {
+      S.drawerTurn = i;
+      S.drawer.missing = "";
+      renderDrawer();
+      $(`[data-walk="${i}"]`, dr)?.focus({ preventScroll: true });
+    } }, t.label ?? `第 ${t.turn} 轮`))));
+    if (current) body.append(facts([["预期请求", current.expectedRequest], ["实际请求", current.actualRequest], ["预期响应", current.expectedResponse], ["实际响应", current.actualResponse], ["本轮说明", current.reason]]));
+    if (selected?.exchange) body.append(rawTurn(selected, probe, current.label, endpoint));
+    const appendix = h("details", { class: "technical-appendix" }, h("summary", {}, `技术附录 · 执行器记录（${fs.length} 条原始发现）`));
+    body.append(appendix);
+    if (probe.raw) appendix.append(h("p", { class: "small muted" }, "执行器重放了客户端的抓包样例。这里没有真实客户端的运行结果。"));
+    if (probe.agent || probe.followup) appendix.append(h("p", { class: "small muted" }, "本次工具结果和追加消息由探针产生。"));
+    if (fs.length) appendix.append(h("p", { class: "small muted" }, "原始发现保留了执行时的标签，不等同于复核后的用例判定。"));
+    for (const a of review?.observations ?? []) appendix.append(facts([[a.feature, a.actual], ["影响", a.impact], ["建议", a.next]]));
+    if (probe.request) appendix.append(h("details", {}, h("summary", {}, "内部探针模板（协议渲染前）"), jsonView(probe.request)));
+    if (probe.http) appendix.append(h("details", {}, h("summary", {}, "探针 HTTP 配置"), jsonView({ ...probe.http, headers: safeHeaders(probe.http.headers) })));
+    if (!fs.length) appendix.append(h("p", { class: "muted small" }, "没有判定记录。"));
     for (const f of fs) {
-      body.append(
+      appendix.append(
         h(
           "div",
           { class: "finding" },
-          h("div", { class: "row" }, f.label === "INCONCLUSIVE" ? h("span", { class: "sev INC" }, "?") : sevBadge(f.severity), labelChip(f.label), f.turn ? h("span", { class: "small muted" }, `第 ${f.turn} 轮`) : null),
-          h("div", { class: "msg" }, f.message),
+          h("div", { class: "row" }, f.label === "INCONCLUSIVE" ? h("span", { class: "sev INC" }, "?") : sevBadge(f.severity), labelChip(f.label), f.turn && !run.limit && !run.twin && !run.samples?.length ? h("button", { type: "button", class: "probe-btn", onclick: () => openDrawer(probeId, col, f.turn) }, `主样例第 ${f.turn} 轮`) : null),
+          h("div", { class: "msg" }, safeText(f.message)),
           f.evidence !== undefined ? h("details", {}, h("summary", {}, "证据"), jsonView(f.evidence)) : null,
         ),
       );
     }
-    for (const n of run.notes ?? []) body.append(h("div", { class: "notice" }, n === "agent_incomplete" ? "agent 没有在 max_turns 内结束" : n));
-    if (run.outcome) body.append(h("div", { class: "notice ok" }, "归类结果：", h("b", {}, run.outcome)));
+    for (const n of run.notes ?? []) appendix.append(h("div", { class: "notice" }, n === "agent_incomplete" ? "探针的模拟工具往返达到轮数上限。" : safeText(n)));
+    if (run.outcome) appendix.append(h("p", { class: "small muted" }, "归类 ", h("code", {}, safeText(run.outcome))));
     if (run.limit) {
       const l = run.limit;
       const ts = l.trials ?? [];
@@ -2017,95 +1308,124 @@ function renderDrawer() {
           ts.length > 1 ? svg("polyline", { fill: "none", stroke: "var(--accent)", "stroke-width": 1.5, points: pts }) : null,
           ...ts.map((tr, i) => {
             const c = tr.verdict === "ok" ? "var(--ok)" : tr.verdict === "reject" ? "var(--s1)" : "var(--inc)";
-            return svg("circle", { cx: xOf(i).toFixed(1), cy: yOf(tr.n).toFixed(1), r: 4, fill: c }, svg("title", {}, `#${i + 1} n=${tr.n} → HTTP ${tr.status} (${tr.verdict}) ${tr.message ?? ""}`));
+            return svg("circle", { cx: xOf(i).toFixed(1), cy: yOf(tr.n).toFixed(1), r: 4, fill: c }, svg("title", {}, `#${i + 1} n=${tr.n} → HTTP ${tr.status} (${tr.verdict}) ${safeText(tr.message)}`));
           }),
           svg("text", { x: 4, y: padT + 8, "font-size": 10, fill: "var(--muted)", class: "mono" }, String(maxN)),
           svg("text", { x: 4, y: padT + plotH, "font-size": 10, fill: "var(--muted)", class: "mono" }, "0"),
           svg("text", { x: padL, y: hh - 4, "font-size": 10, fill: "var(--muted)" }, `#1 → #${ts.length} 次试验`),
         ),
-        l.reject_message ? h("div", { class: "small muted", style: "margin-top:4px" }, "拒绝原文：", h("code", {}, l.reject_message)) : null,
+        l.reject_message ? h("div", { class: "small muted" }, "拒绝信息 ", h("code", {}, safeText(l.reject_message))) : null,
       );
-      body.append(limitTrace);
+      appendix.append(limitTrace);
+      for (const [i, t] of (run.turns ?? []).entries()) if (t.exchange) appendix.append(rawTurn(t, probe, `边界留存往返 ${i + 1}（未记录试验序号）`, wireEndpoint(t.exchange, probe)));
     }
 
     if (run.samples?.length) {
-      const turns0 = run.turns ?? [];
-      const all = [turns0.at(-1)?.ir, ...run.samples.map((s) => s.ir.at(-1))].filter(Boolean);
-      body.append(
+      const all = [run.turns?.at(-1)?.ir, ...run.samples.map(s => s.ir?.at(-1))];
+      appendix.append(
         h("h4", {}, `采样（${all.length} 次）`),
-        h("table", { class: "plain" }, h("thead", {}, h("tr", {}, ...["#", "HTTP", "工具调用", "推理 tokens", "推理字符", "输出 tokens", "文本长度", "结束"].map((x) => h("th", {}, x)))), h("tbody", {}, ...all.map((ir, i) => h("tr", {}, h("td", { class: "mono" }, i + 1), h("td", { class: "mono" }, ir.status), h("td", { class: "mono" }, ir.tool_calls.length), h("td", { class: "mono" }, ir.metrics?.reasoning ?? "—"), h("td", { class: "mono" }, ir.reasoning_chars), h("td", { class: "mono" }, ir.metrics?.output ?? "—"), h("td", { class: "mono" }, ir.text.length), h("td", { class: "mono" }, ir.finish_raw ?? "—"))))),
+        runTable(["采样", "HTTP", "工具调用", "推理 token", "推理字符", "输出 token", "文本长度", "结束信号"], all.map((ir, i) => [i + 1, ir?.status ?? "未记录", ir?.tool_calls?.length ?? "—", ir?.metrics?.reasoning ?? "—", ir?.reasoning_chars ?? "—", ir?.metrics?.output ?? "—", ir?.text?.length ?? "—", safeText(ir?.finish_raw) || "—"])),
       );
     }
 
-    // 轮次
-    const turns = run.turns ?? [];
-    body.append(h("h4", {}, "请求与响应"));
-    if (!turns.length) {
-      body.append(h("div", { class: "small muted" }, "当前结果文件为精简版（不含原始请求/响应体）。"));
-    } else {
-      body.append(h("div", { class: "tabs" }, ...turns.map((t, i) => h("button", { class: S.drawerTurn === i ? "on" : "", onclick: () => ((S.drawerTurn = i), renderDrawer()) }, `第 ${i + 1} 轮 · HTTP ${t.exchange.status || "ERR"} · ${Math.round(t.exchange.latency_ms)}ms`))));
-      const t = turns[S.drawerTurn];
-      if (t) body.append(turnView(t));
-    }
-
     if (run.mock?.length) {
-      body.append(h("h4", {}, `mock 上游日志（${run.mock.length}）`));
+      appendix.append(h("h4", {}, `受控模拟上游记录（${run.mock.length}）`));
       for (const e of run.mock) {
-        body.append(
+        appendix.append(
           h(
             "div",
             { class: "finding" },
-            h("div", { class: "row small" }, h("span", { class: "chip" }, `第 ${e.turn} 轮`), h("span", { class: "mono" }, `${PROTO_SHORT[e.protocol]} ${e.path}`), h("span", { class: "mono" }, `→ ${e.status}`), e.signature_check ? h("span", { class: "chip" }, `签名：${e.signature_check}`) : null, h("span", { class: "muted" }, `剧本 ${e.script}`)),
-            ...e.violations.map((v) => h("div", { class: `notice ${v.startsWith("error") ? "bad" : ""}` }, v)),
-            e.emitted?.length ? h("div", { class: "small", style: "margin-top:6px" }, "mock 吐出：", ...e.emitted.map((c) => h("code", { style: "margin-left:6px" }, `${c.name}(${c.args})`))) : null,
-            h("details", {}, h("summary", {}, "网关发给上游的请求体"), jsonView(e.body)),
-            h("details", {}, h("summary", {}, "请求头"), jsonView(e.headers)),
+            h("div", { class: "row small" }, h("span", { class: "chip" }, `第 ${e.turn} 轮`), protocolLink(e.protocol), h("code", {}, safeUrl(e.path) || safePath(e.path) || "路径未记录"), h("span", {}, `HTTP ${e.status}`), e.signature_check ? h("span", { class: "chip" }, `签名 ${safeText(e.signature_check)}`) : null),
+            ...(e.violations ?? []).map((v) => h("div", { class: `notice ${v.startsWith("error") ? "bad" : ""}` }, safeText(v))),
+            e.emitted?.length ? h("details", {}, h("summary", {}, "模拟上游返回的工具调用"), jsonView(e.emitted)) : null,
+            h("details", {}, h("summary", {}, "模拟上游收到的请求体（脱敏）"), jsonView(e.body)),
+            h("details", {}, h("summary", {}, "请求头（脱敏）"), jsonView(safeHeaders(e.headers))),
           ),
         );
       }
     }
   }
   dr.replaceChildren(head, body);
+  dr.setAttribute("role", "dialog");
+  dr.setAttribute("aria-modal", "true");
+  dr.onkeydown = (e) => {
+    if (e.key !== "Tab") return;
+    const controls = [...dr.querySelectorAll("button:not(:disabled), a[href], summary, select, input, [tabindex='0']")].filter(el => el.getClientRects().length);
+    const first = controls[0], last = controls.at(-1);
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+    if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+  };
+  dr.setAttribute("aria-labelledby", "drawer-title");
   dr.hidden = false;
   scrim.hidden = false;
 }
 
-function turnView(t) {
+function httpLabel(ex) {
+  return ex?.status > 0 ? `HTTP ${ex.status}` : ex?.status === 0 ? "无 HTTP 响应" : "状态未记录";
+}
+
+function nativeResponseError(ex, ir) {
+  return ex?.json?.error ?? ir.body?.error ?? (ex?.events && ir.error?.envelope !== "unknown" ? ir.error : undefined);
+}
+
+function rawTurn(t, probe, label, endpoint) {
+  const box = h("details", { class: "technical-appendix", ontoggle: () => {
+    if (!box.open || box.childElementCount > 1) return;
+    if (endpoint) box.append(h("code", { class: "run-url" }, endpoint));
+    box.append(turnView(t, probe));
+  } }, h("summary", {}, `${label ?? "本轮"} · 原始往返与解析记录`));
+  return box;
+}
+
+function turnView(t, probe, tab = "request") {
   const ex = t.exchange;
-  const ir = t.ir;
+  const ir = t.ir ?? {};
   const tabs = [
-    ["summary", "解析结果"],
-    ["request", "请求"],
-    ["response", ex.events ? `响应（${ex.events.length} 个事件）` : "响应"],
-    ...(ir.stream ? [["stream", `流式校验${ir.stream.violations.length ? `（${ir.stream.violations.length} 违规）` : ""}`]] : []),
+    ["request", "原生请求记录"], ["summary", "解析摘要（内部）"],
+    ["response", ex?.events ? `响应记录（${ex.events.length} 个事件）` : "响应记录"],
+    ...(ex && ir.stream ? [["stream", `流式检查（${ir.stream.violations?.length ?? 0} 项异常）`]] : []),
   ];
-  const bar = h("div", { class: "seg", style: "margin-bottom:10px" }, ...tabs.map(([k, l]) => h("button", { class: S.drawerTab === k ? "on" : "", onclick: () => ((S.drawerTab = k), renderDrawer()) }, l)));
+  const bar = h("div", { class: "seg", role: "group", "aria-label": "原始记录视图", style: "margin-bottom:10px;flex-wrap:wrap" }, ...tabs.map(([k, l]) => h("button", { type: "button", class: tab === k ? "on" : "", "data-record": k, "aria-pressed": String(tab === k), onclick: () => {
+    const next = turnView(t, probe, k);
+    bar.parentElement.replaceWith(next);
+    $(`[data-record="${k}"]`, next)?.focus({ preventScroll: true });
+  } }, l)));
   let content;
-  if (S.drawerTab === "request") {
+  if (tab === "request") {
+    const bodySent = hasWireBody(ex, probe);
+    const body = ex?.request_body;
+    const complete = body != null && !body.__omitted_bytes;
+    const canCopy = !!safeUrl(ex?.url) && (!bodySent || complete);
+    content = h("div", {},
+      h("p", { class: "small muted" }, "执行器记录的协议请求。查询参数与敏感值已隐藏。"),
+      ex?.request_headers ? h("details", {}, h("summary", {}, "请求头（脱敏）"), jsonView(safeHeaders(ex.request_headers))) : null,
+      bodySent ? complete ? jsonView(body) : h("p", {}, "记录未保存完整请求体。") : h("p", {}, "此请求不带请求体。"),
+      canCopy ? h("div", { class: "row report-toolbar" }, h("button", { class: "btn sm", onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(toCurl(ex, probe));
+          toast("已复制脱敏 curl。补齐查询参数和已隐藏值后再运行。");
+        } catch {
+          toast("无法写入剪贴板。", true);
+        }
+      } }, "复制脱敏 curl")) : null);
+  } else if (tab === "response") {
+    if (!ex) return h("div", {}, bar, h("p", {}, "记录未保存 HTTP 往返。"));
     content = h(
       "div",
       {},
-      h("div", { class: "mono small", style: "margin-bottom:8px" }, `POST ${ex.url}`),
-      h("details", {}, h("summary", {}, "请求头（已脱敏）"), jsonView(ex.request_headers)),
-      jsonView(ex.request_body),
-      h("div", { class: "row", style: "margin-top:8px" }, h("button", { class: "btn sm", onclick: () => navigator.clipboard.writeText(toCurl(ex)).then(() => toast("已复制 curl（key 用 $GWPROBE_KEY 占位）")) }, "复制 curl")),
-    );
-  } else if (S.drawerTab === "response") {
-    content = h(
-      "div",
-      {},
-      h("div", { class: "kv", style: "margin-bottom:8px" }, h("dt", {}, "状态"), h("dd", { class: "mono" }, ex.status || `网络错误 ${ex.error ?? ""}`), h("dt", {}, "首字节"), h("dd", { class: "mono" }, `${Math.round(ex.ttfb_ms)}ms`), h("dt", {}, "总耗时"), h("dd", { class: "mono" }, `${Math.round(ex.latency_ms)}ms`)),
-      h("details", {}, h("summary", {}, "响应头"), jsonView(ex.headers)),
+      h("dl", { class: "kv" }, h("dt", {}, "HTTP 状态"), h("dd", { class: "mono" }, httpLabel(ex)), h("dt", {}, "首字节"), h("dd", { class: "mono" }, ex.ttfb_ms > 0 ? `${Math.round(ex.ttfb_ms)}ms` : "—"), h("dt", {}, "总耗时"), h("dd", { class: "mono" }, Number.isFinite(ex.latency_ms) ? `${Math.round(ex.latency_ms)}ms` : "—")),
+      ex.error ? h("p", { class: "notice" }, "执行器错误 ", safeText(ex.error)) : null,
+      ex.headers ? h("details", {}, h("summary", {}, "响应头（脱敏）"), jsonView(safeHeaders(ex.headers))) : null,
       ex.events
         ? h(
             "table",
             { class: "plain" },
             h("thead", {}, h("tr", {}, h("th", {}, "t"), h("th", {}, "event"), h("th", {}, "data"))),
-            h("tbody", {}, ...ex.events.map((e) => h("tr", {}, h("td", { class: "mono" }, `${e.t}ms`), h("td", { class: "mono" }, e.event ?? ""), h("td", {}, e.data === "[DONE]" ? h("code", {}, "[DONE]") : jsonView(e.data))))),
+            h("tbody", {}, ex.events.map((e) => h("tr", {}, h("td", { class: "mono" }, `${e.t}ms`), h("td", { class: "mono" }, safeText(e.event)), h("td", {}, e.data === "[DONE]" ? h("code", {}, "[DONE]") : jsonView(e.data))))),
           )
-        : jsonView(ex.json ?? ex.raw),
+        : ex.json !== undefined || ex.raw ? jsonView(ex.json ?? ex.raw) : h("p", {}, "未保存响应体。"),
     );
-  } else if (S.drawerTab === "stream" && ir.stream) {
+  } else if (tab === "stream" && ir.stream) {
     const timing = ir.stream.timing;
     const evs = ex.events ?? [];
     const timeline = evs.length
@@ -2126,7 +1446,7 @@ function turnView(t) {
               svg("line", { x1: padL, y1: padT + plotH, x2: padL + plotW, y2: padT + plotH, stroke: "var(--line)" }),
               svg("line", { x1: xOf(ex.ttfb_ms).toFixed(1), y1: padT, x2: xOf(ex.ttfb_ms).toFixed(1), y2: padT + plotH, stroke: "#0ca678", "stroke-dasharray": "3 3" }),
               svg("polyline", { fill: "none", stroke: "var(--accent)", "stroke-width": 1.6, points: evs.map((e, i) => `${xOf(e.t).toFixed(1)},${yOf(i).toFixed(1)}`).join(" ") }),
-              ...evs.map((e, i) => svg("circle", { cx: xOf(e.t).toFixed(1), cy: yOf(i).toFixed(1), r: 2.5, fill: e.data === "[DONE]" ? "var(--ok)" : "var(--accent)" }, svg("title", {}, `#${i + 1} t=${e.t}ms ${e.event ?? ""}`))),
+              ...evs.map((e, i) => svg("circle", { cx: xOf(e.t).toFixed(1), cy: yOf(i).toFixed(1), r: 2.5, fill: e.data === "[DONE]" ? "var(--ok)" : "var(--accent)" }, svg("title", {}, `#${i + 1} t=${e.t}ms ${safeText(e.event)}`))),
               svg("text", { x: padL, y: hh - 4, "font-size": 10, fill: "var(--muted)", class: "mono" }, "0ms"),
               svg("text", { x: padL + plotW - 42, y: hh - 4, "font-size": 10, fill: "var(--muted)", class: "mono" }, `${maxT}ms`),
             ),
@@ -2141,40 +1461,40 @@ function turnView(t) {
       {},
       timeline,
       h("div", { class: "small muted", style: "margin-bottom:6px" }, "事件语法串（连续相同事件折叠为 +）"),
-      h("div", { class: "grammar" }, ...ir.stream.grammar.split(" ").map((g) => h("span", {}, g))),
-      h("h4", {}, "违规"),
-      ir.stream.violations.length ? ir.stream.violations.map((v) => h("div", { class: "notice bad" }, v)) : h("div", { class: "notice ok" }, "无"),
+      h("div", { class: "grammar" }, safeText(ir.stream.grammar).split(" ").map((g) => h("span", {}, g))),
+      h("h4", {}, "异常"),
+      ir.stream.violations?.length ? ir.stream.violations.map((v) => h("div", { class: "notice bad" }, safeText(v))) : h("div", { class: "small muted" }, "无"),
       h("h4", {}, "警告"),
-      ir.stream.warnings.length ? ir.stream.warnings.map((v) => h("div", { class: "notice" }, v)) : h("div", { class: "small muted" }, "无"),
+      ir.stream.warnings?.length ? ir.stream.warnings.map((v) => h("div", { class: "notice" }, safeText(v))) : h("div", { class: "small muted" }, "无"),
     );
   } else {
     content = h(
       "div",
       {},
+      h("p", { class: "small muted" }, "gwprobe 将响应归一化为内部字段，供跨协议比较。原生字段可在响应记录中查看。"),
       h(
         "dl",
         { class: "kv" },
-        h("dt", {}, "成功"),
-        h("dd", {}, ir.ok ? "是" : "否"),
-        h("dt", {}, "结束"),
-        h("dd", { class: "mono" }, ir.finish_raw ? `${ir.finish_raw} → ${ir.finish}` : "—"),
-        h("dt", {}, "推理"),
-        h("dd", { class: "mono" }, ir.reasoning_field ? `${ir.reasoning_field}${ir.reasoning_present ? "" : "（空）"}` : "—"),
-        ir.error ? [h("dt", {}, "错误"), h("dd", {}, `[${ir.error.envelope} 信封] ${ir.error.type ?? ""} ${ir.error.message ?? ""}`)] : null,
+        h("dt", {}, "HTTP 状态"), h("dd", { class: "mono" }, httpLabel(ex)),
+        h("dt", {}, "解析结果"), h("dd", {}, ir.ok === true ? "已解析" : ir.ok === false ? "未成功" : "未记录"),
+        h("dt", {}, "结束原因"), h("dd", { class: "mono" }, ir.finish_raw ? `${safeText(ir.finish_raw)} → ${safeText(ir.finish)}` : "—"),
+        h("dt", {}, "推理字段"), h("dd", { class: "mono" }, ir.reasoning_field ? `${safeText(ir.reasoning_field)}${ir.reasoning_present ? "" : "（空）"}` : "—"),
+        ir.error && ex?.status > 0 ? [h("dt", {}, ex.status >= 400 || nativeResponseError(ex, ir) ? "响应错误" : "解析记录"), h("dd", {}, safeText([ir.error.type, ir.error.code, ir.error.message].filter(Boolean).join(" · ")))] : null,
+        ex?.error ? [h("dt", {}, "执行器错误"), h("dd", {}, safeText(ex.error))] : null,
       ),
-      ir.text ? [h("h4", {}, "文本"), h("pre", { class: "code" }, ir.text)] : null,
-      ir.tool_calls.length
+      ir.tool_calls?.length
         ? [
             h("h4", {}, `工具调用（${ir.tool_calls.length}）`),
             h(
               "table",
               { class: "plain" },
               h("thead", {}, h("tr", {}, ...["id", "name", "参数类型", "参数", "合法"].map((x) => h("th", {}, x)))),
-              h("tbody", {}, ...ir.tool_calls.map((tc) => h("tr", {}, h("td", { class: "mono small" }, tc.id ?? "—", tc.item_id ? h("div", { class: "muted" }, tc.item_id) : null), h("td", { class: "mono" }, tc.name ?? "—"), h("td", { class: "mono" }, tc.arguments_type), h("td", {}, jsonView(tc.arguments_raw)), h("td", {}, tc.arguments_valid ? "✓" : "✗")))),
+              h("tbody", {}, ir.tool_calls.map((tc) => h("tr", {}, h("td", { class: "mono small" }, safeText(tc.id) || "—", tc.item_id ? h("div", { class: "muted" }, safeText(tc.item_id)) : null), h("td", { class: "mono" }, safeText(tc.name) || "—"), h("td", { class: "mono" }, safeText(tc.arguments_type)), h("td", {}, jsonView(tc.arguments_raw)), h("td", {}, tc.arguments_valid ? "✓" : "✗")))),
             ),
           ]
         : null,
       ir.usage ? [h("h4", {}, "usage"), jsonView(ir.usage)] : null,
+      ex?.events && ir.body !== undefined ? h("details", {}, h("summary", {}, "从流式事件重建的原生响应体（脱敏）"), jsonView(ir.body)) : null,
     );
   }
   return h("div", {}, bar, content);
@@ -2192,25 +1512,26 @@ async function loadHistory() {
 }
 
 function viewHistory() {
-  const reports = S.reports.length
+  const docker = S.reports.filter((r) => r.agent_eval);
+  const probeReports = S.reports.filter((r) => !r.agent_eval);
+  const reports = probeReports.length
     ? h(
         "table",
         { class: "plain" },
-        h("thead", {}, h("tr", {}, ...["时间", "目标", "基线", "运行", "S1", "S2", "S3", "S4", "待定", ""].map((t) => h("th", {}, t)))),
+        h("thead", {}, h("tr", {}, ...["时间", "目标", "基线", "运行数", ""].map((t) => h("th", {}, t)))),
         h(
           "tbody",
           {},
-          ...S.reports.map((r) =>
+          ...probeReports.map((r) =>
             h(
               "tr",
-              { class: "click", onclick: () => openReport(r.name) },
+              {},
               h("td", {}, new Date(r.started).toLocaleString(), r.cancelled ? h("span", { class: "chip", style: "margin-left:6px" }, "已取消") : null),
-              h("td", {}, r.targets.join(" + ")),
-              h("td", { class: "small" }, r.baseline ?? "—"),
+              h("td", {}, (r.targets ?? []).map(safeText).join("、")),
+              h("td", { class: "small" }, safeText(r.baseline) || "—"),
               h("td", { class: "mono" }, r.runs),
-              ...SEV.map((s) => h("td", {}, r.counts[s] ? h("span", { class: `sev ${s}` }, r.counts[s]) : h("span", { class: "muted" }, "0"))),
-              h("td", { class: "muted" }, r.counts.inconclusive),
-              h("td", {}, h("button", { class: "btn sm", onclick: (e) => (e.stopPropagation(), saveAsBaseline(r.name, r.targets)) }, "存为基线")),
+              h("td", {}, h("div", { class: "row" }, h("button", { class: "btn sm", onclick: () => openReport(r.name) }, "打开报告"),
+                r.targets?.length ? h("button", { class: "btn sm", onclick: () => saveAsBaseline(r.name, r.targets) }, "存为基线") : null)),
             ),
           ),
         ),
@@ -2219,7 +1540,11 @@ function viewHistory() {
   const baselines = S.baselines.length
     ? h("table", { class: "plain" }, h("thead", {}, h("tr", {}, ...["名称", "目标", "创建时间", "条数", "来源"].map((t) => h("th", {}, t)))), h("tbody", {}, ...S.baselines.map((b) => h("tr", {}, h("td", { class: "mono" }, b.name), h("td", {}, b.target), h("td", {}, b.created ? new Date(b.created).toLocaleString() : ""), h("td", { class: "mono" }, b.runs), h("td", { class: "small muted" }, b.from_report ?? "")))))
     : h("div", { class: "small muted" }, "还没有基线快照。在上面的某次结果上点「存为基线」。");
-  return h("div", {}, card("历史结果", reports, h("button", { class: "btn sm", onclick: loadHistory }, "刷新")), card("基线快照", baselines));
+  return h("div", {}, card("历史结果", reports, h("button", { class: "btn sm", onclick: loadHistory }, "刷新")),
+    docker.length ? card("真实 CLI 历史", docker.map(({ agent_eval: r, name }) => h("div", { class: "row", style: "margin-bottom:8px" },
+      h("button", { class: "btn sm", onclick: () => openReport(name) }, S.config.agent_eval_agents[r.agent]?.title ?? r.agent),
+      h("span", {}, `${r.status === "passed" ? "任务通过" : "任务未通过"} · ${safeText(r.target)} · ${cliScenario(r.scenario)?.title ?? safeText(r.scenario)} · ${new Date(r.started).toLocaleString()}`)))) : null,
+    card("基线快照", baselines));
 }
 
 // ---------- 目标页 ----------
@@ -2354,6 +1679,7 @@ function render() {
   const main = $("#main");
   const v = S.tab === "results" ? viewResults() : S.tab === "history" ? viewHistory() : S.tab === "targets" ? viewTargets() : viewRun();
   main.replaceChildren(v);
+  window.gwprobeExplore?.mount(main);
   renderDrawer();
 }
 
@@ -2372,13 +1698,15 @@ $("#scrim").addEventListener("click", closeDrawer);
     if (current?.status === "running") attachJob(current.id, current.kind);
     if (S.reportName) {
       try {
-        S.report = await api(`/api/reports/${encodeURIComponent(S.reportName)}`);
+        S.report = await api(`/api/reports/${encodeURIComponent(S.reportName)}/overview`);
       } catch {
         S.reportName = null;
       }
     }
-    render();
-    if (S.tab === "history") loadHistory();
+    if (!activateReview()) {
+      render();
+      if (S.tab === "history") loadHistory();
+    }
   } catch (e) {
     $("#main").replaceChildren(h("div", { class: "empty" }, h("b", {}, "连接控制台后端失败"), e.message));
   }

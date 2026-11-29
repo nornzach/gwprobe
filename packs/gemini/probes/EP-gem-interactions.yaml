@@ -1,7 +1,8 @@
 id: EP-gem-interactions
 group: EP
-title: POST /v1beta/interactions 是否存在
+title: Interactions POST 只观察路由拒绝
 capability: gemini.interactions_api
+description: 不带鉴权且省略 model、agent 与 input，避免创建交互或触发计费。拒绝状态不能证明交互功能可用。
 cost: zero
 oracle: [shape]
 protocols: [gemini_generate]
@@ -11,6 +12,7 @@ request:
 http:
   method: POST
   path: /v1beta/interactions
-  body: { model: "{model}", input: hello }
+  no_auth: true
+  body: {}
 signals:
   - { id: ep.gem-interactions.status, from: status }

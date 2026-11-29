@@ -8,7 +8,7 @@
 //   UP_OPENAI     OpenAI 协议的上游 base URL（Codex / opencode / pi 用，不含 /v1），默认 https://api.deepseek.com
 //   UP_KEY        上游 key（只给抓包代理；Agent 进程拿到的是占位 key）
 //   MODEL_ANTHROPIC / MODEL_OPENAI  模型名，默认 deepseek-flash
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,7 @@ const { values: A } = parseArgs({
     timeout: { type: "string", default: "300" },
     port: { type: "string", default: "19100" },
     repeat: { type: "string", default: "1" },
+    "summary-json": { type: "boolean", default: false },
   },
 });
 
@@ -74,7 +75,7 @@ const AGENTS = {
       mkdirSync(codexHome, { recursive: true });
       writeFileSync(
         join(codexHome, "config.toml"),
-        `model = "${MODEL.openai}"\nmodel_provider = "tap"\n\n[model_providers.tap]\nname = "tap"\nbase_url = "${tap}/v1"\nenv_key = "TAP_KEY"\nwire_api = "responses"\n`,
+        `model = ${JSON.stringify(MODEL.openai)}\nmodel_provider = "tap"\n\n[model_providers.tap]\nname = "tap"\nbase_url = "${tap}/v1"\nenv_key = "TAP_KEY"\nwire_api = "responses"\n`,
       );
       const args = ["exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--ephemeral", "--json", "-C", ws];
       if (level !== "default") args.push("-c", `model_reasoning_effort="${level}"`);
@@ -107,7 +108,14 @@ const AGENTS = {
       const args = ["run", "--auto", "-m", `tap/${MODEL.openai}`, "--format", "json", "--dir", ws];
       if (level !== "default") args.push("--variant", level);
       args.push(prompt);
-      return { cmd: "opencode", args, env: { XDG_CACHE_HOME: "/home/node/.cache", XDG_DATA_HOME: "/home/node/.local/share" } };
+      return {
+        cmd: "opencode", args, env: {
+          XDG_CACHE_HOME: join(home, ".cache"),
+          XDG_DATA_HOME: join(home, ".local", "share"),
+          OPENCODE_DISABLE_AUTOUPDATE: "1",
+          OPENCODE_DISABLE_MODELS_FETCH: "1",
+        },
+      };
     },
   },
   pi: {
@@ -230,7 +238,8 @@ async function runOne(agentName, scenarioId, level, rep) {
   } catch (e) {
     check = { pass: false, detail: `check error: ${e.message}` };
   }
-  writeFileSync(join(runDir, "workspace.json"), JSON.stringify(snapshot(ws), null, 2));
+  const workspace = snapshot(ws);
+  writeFileSync(join(runDir, "workspace.json"), JSON.stringify(workspace, null, 2));
   const meta = {
     id,
     label: A.label,
@@ -250,6 +259,18 @@ async function runOne(agentName, scenarioId, level, rep) {
   };
   writeFileSync(join(runDir, "meta.json"), JSON.stringify(meta, null, 2));
   console.error(`${check.pass ? "PASS" : "FAIL"}  ${id}  exit=${r.code}${r.timedOut ? " TIMEOUT" : ""}  ${Math.round(duration / 1000)}s  tap=${meta.tap_records}  ${check.detail}`);
+  if (A["summary-json"]) {
+    const requests = [];
+    if (existsSync(tapFile)) for (const line of readFileSync(tapFile, "utf8").split("\n")) {
+      if (!line) continue;
+      const { method, path, status } = JSON.parse(line);
+      requests.push({ method, path, status });
+    }
+    const version = execFileSync(launch.cmd, ["--version"], { cwd: ws, env, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const { upstream: _relay, ...result } = meta;
+    const diagnostic = r.code !== 0 || !check.pass ? (r.err.trim() || r.out.trim()).slice(-2000) : undefined;
+    console.log(JSON.stringify({ ...result, version, workspace, requests, diagnostic }));
+  }
   return meta;
 }
 

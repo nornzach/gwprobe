@@ -62,11 +62,12 @@ async function runScenario(probe: Probe, target: Target, protocol: Protocol, mod
     const last = [...req.messages].reverse().find((m) => m.role === "user");
     if (last) last.content += `\n${mockMarker(probe.mock_script, runId)}`;
   }
-  let body = probe.raw ? deepMerge({}, probe.raw.body) : adapter.render(req, model);
+  let body = probe.raw ? clone(probe.raw.body) : adapter.render(req, model);
   if (probe.raw) body.model = model;
   else attachToWire(protocol, body, req.attachments);
   const extra = probe.extra?.[protocol];
-  if (extra) body = deepMerge(body, extra);
+  if (extra) body = deepMerge(body, extra, true);
+  for (const field of probe.omit?.[protocol] ?? []) delete body[field];
   if (target.upstream_mock && probe.mock_script && !JSON.stringify(body).includes(mockMarker(probe.mock_script, runId))) injectMarkerIntoWire(body, mockMarker(probe.mock_script, runId));
   const rawHeaders = probe.raw?.headers ? Object.fromEntries(Object.entries(probe.raw.headers).filter(([k, v]) => v !== "***" && !/^(host|content-length|connection|accept-encoding|x-stainless-|authorization|x-api-key)/i.test(k))) : undefined;
   const sendOpts = { invalidAuth: probe.auth === "invalid", headers: { ...(rawHeaders ?? {}), ...(probe.headers?.[protocol] ?? {}) }, path: probe.path?.[protocol] ?? (probe.raw?.path ? `+${probe.raw.path.includes("?") ? "?" + probe.raw.path.split("?")[1] : ""}` : undefined) };
@@ -94,7 +95,7 @@ async function runScenario(probe: Probe, target: Target, protocol: Protocol, mod
     let mutate = agent.mutate;
     for (const t of ir.tool_calls) if (t.name) called.push(t.name);
     while (turns.length < maxTurns && ir.ok) {
-      if (ir.tool_calls.length) {
+      if (ir.tool_calls.length || (protocol === "anthropic_messages" && ir.finish === "pause")) {
         const next = adapter.nextTurn(cur, ir, resolver, { mutate, reverse: agent.reverse_results, chain: agent.chain, reasoning_replay: agent.reasoning_replay, tool_result_name: agent.tool_result_name, tool_output: agent.tool_output });
         if (mutate && !next.applied) notes.push(`mutation "${mutate}" not applicable: turn ${turns.length} carried no signature`);
         mutate = undefined;
@@ -109,7 +110,7 @@ async function runScenario(probe: Probe, target: Target, protocol: Protocol, mod
       for (const t of ir.tool_calls) if (t.name) called.push(t.name);
     }
     if (probe.followup && !probe.agent && turns.length < 2 && ir.ok && !ir.tool_calls.length) notes.push("followup skipped: turn 1 produced no tool calls");
-    if (probe.agent && ir.ok && (ir.tool_calls.length > 0 || thenQ.length > 0) && turns.length >= maxTurns) {
+    if (probe.agent && ir.ok && (ir.tool_calls.length > 0 || ir.finish === "pause" || thenQ.length > 0) && turns.length >= maxTurns) {
       incomplete = true;
       notes.push("agent_incomplete");
     }
@@ -134,6 +135,7 @@ function classify(probe: Probe, samples: ResponseIR[][]): string | undefined {
   for (const s of samples) {
     const ir = s.at(-1);
     if (!ir?.ok) continue;
+    if (ir.finish === "refusal" || ir.finish === "content_filter" || ir.finish === "length") return ir.finish;
     const p = tryJson(ir.text.trim());
     if (!p.ok) return "violated";
     if (validate(p.value, schema).length) return "violated";
@@ -223,6 +225,13 @@ async function runLimit(probe: Probe, target: Target, protocol: Protocol, model:
   return { turns, sent: pick.map((x) => slim(x.sc.sent.at(-1)!)), limit };
 }
 
+export function probeSkipReason(probe: Probe, target: Target, protocol: Protocol): string | undefined {
+  if (!target.protocols.includes(protocol)) return "protocol not enabled on target";
+  if (!target.models[protocol]) return `no model configured for ${protocol}`;
+  if (probe.real_only && target.upstream_mock) return "real-only probe (the mock upstream cannot produce this behaviour)";
+  if (probe.mock_only && !target.upstream_mock) return "mock-only probe (target has no mock upstream)";
+}
+
 export async function runProbe(probe: Probe, target: Target, protocol: Protocol): Promise<ProbeRun> {
   const run: ProbeRun = {
     run_id: randHex(6),
@@ -234,14 +243,12 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
     sent_bodies: [],
     notes: [],
   };
-  if (!target.protocols.includes(protocol)) return { ...run, skipped: "protocol not enabled on target" };
-  if (!run.model) return { ...run, skipped: `no model configured for ${protocol}` };
-  if (probe.real_only && target.upstream_mock) return { ...run, skipped: "real-only probe (the mock upstream cannot produce this behaviour)" };
-  if (probe.mock_only && !target.upstream_mock) return { ...run, skipped: "mock-only probe (target has no mock upstream)" };
+  const skipped = probeSkipReason(probe, target, protocol);
+  if (skipped) return { ...run, skipped };
 
   if (probe.http || probe.limit) {
     if (probe.http) {
-      const r = await runHttp(probe, target, protocol, run.model);
+      const r = await runHttp(probe, target, protocol, run.model!);
       run.turns = r.turns;
       run.sent_bodies = r.sent;
     } else {

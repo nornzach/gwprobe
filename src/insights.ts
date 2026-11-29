@@ -1,10 +1,12 @@
 // 结果分析、可信度评估、根因聚类、证据分级与 Agent 就绪度评分（同时供 report.md / report.html / Web UI 使用）。
 import { createHash } from "node:crypto";
 import { toCurl } from "./executor.ts";
+import { assessProbe, effectiveFindings, reviewProbe, type ProbeReview } from "./probe_assessment.ts";
+import { generationProbe } from "./probe_policy.ts";
 import type { AttributionSummary } from "./profiles.ts";
 import type { ReportData } from "./report.ts";
 import { normalizeMessage } from "./signals.ts";
-import type { EvidenceTier, Finding, LimitResult, ProbeRun, Protocol, Severity } from "./types.ts";
+import type { EvidenceTier, Finding, LimitResult, Obj, ProbeRun, Protocol, ResponseIR, Severity } from "./types.ts";
 import { truncate } from "./util.ts";
 
 const SEV_ORDER: Severity[] = ["S1", "S2", "S3", "S4"];
@@ -21,29 +23,9 @@ export function wilsonCI(successes: number, n: number, z = 1.96): [number, numbe
 
 export function classifyEvidenceTier(f: Finding): EvidenceTier {
   if (f.evidence_tier) return f.evidence_tier;
-  if (
-    f.label === "REQUEST_REWRITE" ||
-    f.label === "RESPONSE_REWRITE" ||
-    f.label === "UPSTREAM_INVALID" ||
-    f.label === "SIGNATURE_FORGED" ||
-    f.label === "STREAM_GRAMMAR" ||
-    f.label === "STREAM_BUFFERED" ||
-    f.label === "USAGE_ARITH" ||
-    f.label === "ID_SHAPE" ||
-    f.label === "ACCEPT_FLIP" ||
-    f.label === "REJECT_FLIP" ||
-    f.label === "LIMIT_DIFF"
-  ) {
-    return "deterministic";
-  }
-  if (/baseline/i.test(f.message)) return "baseline_diff";
-  if (
-    f.label === "TYPE_CHANGED" ||
-    /error envelope|http \d+ response|stream|json|schema|usage chunk/i.test(f.message)
-  ) {
-    return "deterministic";
-  }
-  return "behavioral";
+  if (/\bbaseline\b/i.test(f.message)) return "baseline_diff";
+  // A legacy label records what the probe claimed, not whether it had a comparator.
+  return /^(?:duplicate tool call id|tool_call\[\d+\] (?:arguments is|has no)|error response fields:|total_tokens \d+ ≠)/.test(f.message) ? "deterministic" : "behavioral";
 }
 
 export interface EvidenceTierStats {
@@ -112,8 +94,16 @@ export interface TargetColumnStats {
   total_runs: number;
   executed: number;
   skipped: number;
+  verdicts: Record<ProbeReview["verdict"], number>;
+  scored_runs: number;
   passed: number;
   rejected_ok: number;
+  rejected_unverified: number;
+  /** A generation result needs positive evidence. Error probes and auxiliary endpoints cannot establish it. */
+  access: "verified" | "failed" | "unverified" | "untested";
+  generated: number;
+  http_statuses: Record<number, number>;
+  failed_path?: string;
   s1: number;
   s2: number;
   s3: number;
@@ -129,6 +119,9 @@ export interface TargetColumnStats {
   pass_rate_ci: [number, number];
   multi_sample_runs: number;
   flaky_runs: number;
+  /** Timed successful generation exchanges. Extra IR-only samples carry no latency. */
+  latency_samples: number;
+  ttfb_samples: number;
   p50_ms: number;
   p95_ms: number;
   p50_ttfb_ms: number;
@@ -144,6 +137,8 @@ export interface AgentReadiness {
   status: "ready" | "degraded" | "blocked" | "untested";
   tested_probes: number;
   agent_specific_probes: number;
+  generated_replays: number;
+  rejected_replays: number;
   s1: number;
   s2: number;
   s3: number;
@@ -186,30 +181,6 @@ export interface LimitComparisonRow {
   cells: Record<string, LimitComparisonCell>;
 }
 
-function rootKeyMessage(f: Finding): string {
-  let m = normalizeMessage(f.message);
-  // 去掉探针专属前缀（如 "LIM-stop-seqs: ..."）以便精准表达
-  if (m.startsWith(`${f.probe_id}: `)) m = m.slice(f.probe_id.length + 2);
-  // 将形状差分里细微的字段枚举合并到稳定前缀，避免同一转换路径因个别可选字段差异拆出几十组
-  if (m.startsWith("fields missing vs baseline: ")) {
-    const body = m.slice("fields missing vs baseline: ".length);
-    const roots = [...new Set(body.split(/,\s*/).map((p) => p.replace(/…$/, "").trim().split(".").slice(0, 2).join(".")).filter(Boolean))];
-    return `fields missing vs baseline (${roots.slice(0, 3).join(", ")})`;
-  }
-  if (m.startsWith("extra fields vs baseline: ")) {
-    const body = m.slice("extra fields vs baseline: ".length);
-    const roots = [...new Set(body.split(/,\s*/).map((p) => p.replace(/…$/, "").trim().split(".").slice(0, 2).join(".")).filter(Boolean))];
-    return `extra fields vs baseline (${roots.slice(0, 3).join(", ")})`;
-  }
-  if (m.startsWith("same-protocol passthrough changed ")) {
-    return "same-protocol passthrough modified request fields";
-  }
-  // 把具体字符串/字符数泛化以便同类错误聚合
-  return m
-    .replace(/expected success, got HTTP (\d+) ([^:]*): .*/, "expected success, got HTTP $1 $2")
-    .replace(/tool call ids lack the official ([^\s]+) prefix.*/, "tool call ids lack the official $1 prefix")
-    .replace(/final text is \d+ chars, expected ≤ \d+.*/, "final text exceeded max_chars limit");
-}
 
 function exchangeDigest(ex: ReportData["runs"][number]["turns"][number]["exchange"] | undefined): string | undefined {
   if (!ex) return undefined;
@@ -219,15 +190,29 @@ function exchangeDigest(ex: ReportData["runs"][number]["turns"][number]["exchang
     .slice(0, 12);
 }
 
+function findingIndex(data: ReportData) {
+  const index = new Map<string, Finding[]>();
+  for (const f of data.findings) {
+    const key = `${f.probe_id}|${f.target}/${f.protocol}`;
+    (index.get(key) ?? index.set(key, []).get(key)!).push(f);
+  }
+  return index;
+}
+
+export function* confirmedFindings(data: ReportData) {
+  const index = findingIndex(data), probes = new Map((data.probes ?? []).map(p => [p.id, p]));
+  for (const r of data.runs) if (!r.skipped) yield* effectiveFindings(probes.get(r.probe_id), r, index.get(`${r.probe_id}|${r.target}/${r.protocol}`) ?? []);
+}
+
 /** 将零散发现按根因聚类，默认只聚 S1–S4 真实发现 */
 export function clusterFindings(data: ReportData): RootCauseGroup[] {
-  const real = data.findings.filter((f) => f.label !== "INCONCLUSIVE");
+  const real = confirmedFindings(data);
   const runMap = new Map<string, ProbeRun>();
   for (const r of data.runs) runMap.set(`${r.probe_id}|${r.target}|${r.protocol}`, r);
 
   const groups = new Map<string, RootCauseGroup>();
   for (const f of real) {
-    const norm = rootKeyMessage(f);
+    const norm = normalizeMessage(f.message);
     const tier = classifyEvidenceTier(f);
     const key = `${f.target}|${f.protocol}|${f.severity}|${f.label}|${norm}`;
     const run = runMap.get(`${f.probe_id}|${f.target}|${f.protocol}`);
@@ -271,8 +256,7 @@ export function clusterFindings(data: ReportData): RootCauseGroup[] {
 export function buildEvidenceBreakdown(data: ReportData): EvidenceBreakdown {
   const empty = (): EvidenceTierStats => ({ total: 0, s1: 0, s2: 0, s3: 0, s4: 0 });
   const out: EvidenceBreakdown = { deterministic: empty(), baseline_diff: empty(), behavioral: empty() };
-  for (const f of data.findings) {
-    if (f.label === "INCONCLUSIVE") continue;
+  for (const f of confirmedFindings(data)) {
     const bucket = out[classifyEvidenceTier(f)];
     bucket.total++;
     if (f.severity === "S1") bucket.s1++;
@@ -295,7 +279,7 @@ function isRunFlaky(r: ProbeRun): boolean {
   return false;
 }
 
-export function buildAuditLedger(data: ReportData): AuditLedger {
+export function buildAuditLedger(data: Pick<ReportData, "runs" | "started" | "finished" | "meta">): AuditLedger {
   const seenBatch = new Set<string>();
   let http_requests = 0;
   let input_tokens = 0;
@@ -305,6 +289,11 @@ export function buildAuditLedger(data: ReportData): AuditLedger {
   let multi_sample_runs = 0;
   let flaky_runs = 0;
   let inferredSaved = 0;
+  function addUsage(ir: ResponseIR) {
+    input_tokens += ir.metrics?.input ?? 0;
+    output_tokens += ir.metrics?.output ?? 0;
+    cached_tokens += ir.metrics?.cached ?? 0;
+  }
 
   for (const r of data.runs) {
     if (r.skipped) continue;
@@ -321,19 +310,19 @@ export function buildAuditLedger(data: ReportData): AuditLedger {
       }
       seenBatch.add(bk);
     }
-    const turns = r.turns ?? [];
-    http_requests += turns.length + (r.samples ?? []).reduce((a, s) => a + s.ir.length, 0);
-    for (const t of turns) {
-      input_tokens += t.ir.metrics?.input ?? 0;
-      output_tokens += t.ir.metrics?.output ?? 0;
-      cached_tokens += t.ir.metrics?.cached ?? 0;
+    const countRounds = !r.limit;
+    if (r.limit) for (const trial of r.limit.trials ?? []) if (Number.isInteger(trial.status)) http_requests++;
+    for (const t of r.turns ?? []) {
+      if (countRounds && Number.isInteger(t.exchange?.status)) http_requests++;
+      addUsage(t.ir);
     }
-    for (const s of r.samples ?? []) {
-      for (const ir of s.ir) {
-        input_tokens += ir.metrics?.input ?? 0;
-        output_tokens += ir.metrics?.output ?? 0;
-        cached_tokens += ir.metrics?.cached ?? 0;
-      }
+    if (r.twin) {
+      if (countRounds && Number.isInteger(r.twin.exchange?.status)) http_requests++;
+      addUsage(r.twin.ir);
+    }
+    for (const { ir } of r.samples ?? []) for (const sample of ir) {
+      if (countRounds && Number.isInteger(sample.status)) http_requests++;
+      addUsage(sample);
     }
   }
   const m = data.meta;
@@ -341,10 +330,10 @@ export function buildAuditLedger(data: ReportData): AuditLedger {
   return {
     execution_mode: m?.execution_mode ?? (inferredSaved > 0 ? "group_test" : "atomic"),
     probes_digest: m?.probes_digest,
-    http_requests: m?.http_requests ?? http_requests,
-    input_tokens: m?.input_tokens ?? input_tokens,
-    output_tokens: m?.output_tokens ?? output_tokens,
-    cached_tokens: m?.cached_tokens ?? cached_tokens,
+    http_requests,
+    input_tokens,
+    output_tokens,
+    cached_tokens,
     duration_ms: Number.isFinite(dur) ? dur : 0,
     group_test_saved_requests: m?.group_test_saved_requests ?? inferredSaved,
     samples_max: m?.samples_max ?? samples_max,
@@ -355,29 +344,63 @@ export function buildAuditLedger(data: ReportData): AuditLedger {
 
 function quantile(sorted: number[], q: number): number {
   if (!sorted.length) return 0;
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * q)));
+  const idx = Math.max(0, Math.ceil(sorted.length * q) - 1);
   return Math.round(sorted[idx]!);
+}
+
+
+export function generatedResponse(ir: ResponseIR): boolean {
+  if (!ir.ok || ir.status < 200 || ir.status >= 300) return false;
+  if (ir.text || ir.tool_calls?.length || ir.reasoning_present || ir.server_tools?.length) return true;
+  const body = ir.body;
+  if (ir.protocol === "openai_chat" && Array.isArray(body?.choices)) {
+    return body.choices.some((choice: Obj) => typeof choice?.message?.audio?.data === "string" && choice.message.audio.data.length > 0);
+  }
+  if (ir.protocol === "openai_responses" && Array.isArray(body?.output)) {
+    return body.output.some((item: Obj) => item?.type === "image_generation_call" && typeof item.result === "string" && item.result.length > 0);
+  }
+  if (ir.protocol === "gemini_generate" && Array.isArray(body?.candidates)) {
+    return body.candidates.some((candidate: Obj) => Array.isArray(candidate?.content?.parts) && candidate.content.parts.some((part: Obj) =>
+      (typeof part?.inlineData?.data === "string" && part.inlineData.data.length > 0) || (typeof part?.fileData?.fileUri === "string" && part.fileData.fileUri.length > 0)));
+  }
+  return false;
+}
+
+export const ACCESS_LABEL = {
+  verified: "已收到生成响应",
+  failed: "接入失败",
+  unverified: "生成未验证",
+  untested: "未执行",
+} satisfies Record<TargetColumnStats["access"], string>;
+
+export function accessEvidence(stats: TargetColumnStats): string {
+  const statuses = Object.entries(stats.http_statuses).sort((a, b) => b[1] - a[1]);
+  const observed = statuses.map(([code, n]) => `${code === "0" ? "网络错误" : `HTTP ${code}`} ×${n}`);
+  return [`${stats.generated} 项有生成结果`, ...observed].join(" · ");
 }
 
 /** 按 target/protocol 列统计通过率、严重度分布、延迟与流式节奏 */
 export function buildTargetStats(data: ReportData): TargetColumnStats[] {
+  const probes = new Map((data.probes ?? []).map((p) => [p.id, p]));
   const cols = new Map<string, ProbeRun[]>();
   for (const r of data.runs) {
     const k = `${r.target}/${r.protocol}`;
     (cols.get(k) ?? cols.set(k, []).get(k)!).push(r);
   }
-  const findingsByCell = new Map<string, Finding[]>();
-  for (const f of data.findings) {
-    const k = `${f.probe_id}|${f.target}/${f.protocol}`;
-    (findingsByCell.get(k) ?? findingsByCell.set(k, []).get(k)!).push(f);
-  }
+  const findingsByCell = findingIndex(data);
 
   const out: TargetColumnStats[] = [];
   for (const [k, runs] of cols) {
-    const [target, protocol] = k.split("/") as [string, Protocol];
+    const { target, protocol } = runs[0];
     const exec = runs.filter((r) => !r.skipped);
+    const verdicts: TargetColumnStats["verdicts"] = { pass: 0, difference: 0, expected: 0, optional: 0, observation: 0, setup: 0, unverified: 0, access: 0, skipped: runs.length - exec.length };
     let passed = 0;
     let rejected_ok = 0;
+    let rejected_unverified = 0;
+    let generated = 0;
+    let generationFailed = false;
+    let failed_path: string | undefined;
+    const http_statuses: Record<number, number> = {};
     let network_errors = 0;
     let s1 = 0;
     let s2 = 0;
@@ -396,6 +419,7 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
     let multi_sample_runs = 0;
     let flaky_runs = 0;
     const spanRatios: number[] = [];
+    const observedBatches = new Set<string>();
 
     for (const r of exec) {
       if (r.samples?.length) {
@@ -403,42 +427,68 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
         if (isRunFlaky(r)) flaky_runs++;
       }
       const fs = findingsByCell.get(`${r.probe_id}|${k}`) ?? [];
-      const real = fs.filter((f) => f.label !== "INCONCLUSIVE");
-      const inc = fs.filter((f) => f.label === "INCONCLUSIVE");
+      const p = probes.get(r.probe_id), assessments = assessProbe(p, r, fs);
+      const { verdict } = reviewProbe(p, r, fs, assessments);
+      const real = effectiveFindings(p, r, fs, assessments);
+      verdicts[verdict]++;
       for (const f of real) {
         if (f.severity === "S1") s1++;
         else if (f.severity === "S2") s2++;
         else if (f.severity === "S3") s3++;
         else s4++;
       }
-      if (fs.some((f) => f.label === "STREAM_BUFFERED")) buffered_streams++;
-      inconclusive += inc.length;
+      if (verdict === "unverified") inconclusive++;
 
       const turns = r.turns ?? [];
-      const hasNetErr = turns.some((t) => t.exchange.status === 0);
-      if (hasNetErr) {
-        network_errors++;
-      } else if (real.length) {
-        if (real.some((f) => f.severity === "S1")) runs_s1++;
-        else if (real.some((f) => f.severity === "S2")) runs_s2++;
-        else if (real.some((f) => f.severity === "S3")) runs_s3++;
-        else runs_s4++;
-      } else if (inc.length) {
-        runs_inconclusive++;
-      } else {
-        const rejected = turns.some((t) => !t.ir.ok);
-        if (rejected) rejected_ok++;
-        else passed++;
-      }
-
-      const lat = turns.reduce((n, t) => n + t.exchange.latency_ms, 0);
-      if (turns.length && lat > 0) latencies.push(lat);
-      if (turns[0]?.exchange.ttfb_ms) ttfbs.push(turns[0].exchange.ttfb_ms);
-      for (const t of turns) {
-        if (t.ir.stream?.timing) {
-          stream_runs++;
-          spanRatios.push(t.ir.stream.timing.span_ratio);
+      const generation = generationProbe(p, r);
+      const sharedBatch = r.batch && !r.batch.bisected ? r.batch.id : undefined;
+      const countExchange = !sharedBatch || !observedBatches.has(sharedBatch);
+      if (sharedBatch) observedBatches.add(sharedBatch);
+      let hasNetErr = false;
+      let hasGeneration = false;
+      let timedStream = false;
+      const observe = (ir: ResponseIR, status: number, exchange?: ProbeRun["turns"][number]["exchange"]) => {
+        if (countExchange && !r.limit && Number.isInteger(status)) http_statuses[status] = (http_statuses[status] ?? 0) + 1;
+        if (generation && generatedResponse(ir)) {
+          hasGeneration = true;
+          if (countExchange && !r.limit && exchange) {
+            if (Number.isFinite(exchange.latency_ms) && exchange.latency_ms > 0) latencies.push(exchange.latency_ms);
+            if (Number.isFinite(exchange.ttfb_ms) && exchange.ttfb_ms > 0) ttfbs.push(exchange.ttfb_ms);
+            if (ir.stream?.timing && Number.isFinite(ir.stream.timing.span_ratio)) {
+              spanRatios.push(ir.stream.timing.span_ratio);
+              timedStream = true;
+            }
+          }
         }
+        if (status === 0) hasNetErr = true;
+        if (generation && verdict === "access") {
+          generationFailed = true;
+          if (!failed_path && exchange?.url && URL.canParse(exchange.url)) failed_path = new URL(exchange.url).pathname;
+        }
+      };
+      for (const trial of r.limit?.trials ?? []) http_statuses[trial.status] = (http_statuses[trial.status] ?? 0) + 1;
+      for (let i = 0; i < turns.length; i++) {
+        const { ir, exchange } = turns[i]!;
+        observe(ir, exchange.status, exchange);
+      }
+      for (const { ir } of r.samples ?? []) for (const sample of ir) observe(sample, sample.status);
+      if (r.twin) observe(r.twin.ir, r.twin.exchange.status, r.twin.exchange);
+      if (hasGeneration) generated++;
+
+      if (verdict === "pass") passed++;
+      else if (verdict === "expected") rejected_ok++;
+      else if (verdict === "difference") {
+        if (real.some(f => f.severity === "S1")) runs_s1++;
+        else if (real.some(f => f.severity === "S2")) runs_s2++;
+        else if (real.some(f => f.severity === "S3")) runs_s3++;
+        else runs_s4++;
+      } else if (hasNetErr) network_errors++;
+      else if (verdict === "access") rejected_unverified++;
+      else runs_inconclusive++;
+
+      if (timedStream) {
+        stream_runs++;
+        if (fs.some((f) => f.label === "STREAM_BUFFERED")) buffered_streams++;
       }
     }
 
@@ -446,6 +496,9 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
     ttfbs.sort((a, b) => a - b);
     const executed = exec.length;
     const okCount = passed + rejected_ok;
+    const scored_runs = okCount + verdicts.difference;
+    const only404 = !rejected_ok && Object.keys(http_statuses).length === 1 && !!http_statuses[404];
+    const access = generated ? "verified" : generationFailed || only404 ? "failed" : executed ? "unverified" : "untested";
     out.push({
       key: k,
       target,
@@ -453,9 +506,16 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
       model: exec.find((r) => r.model)?.model ?? data.meta?.target_models?.[target]?.[protocol],
       total_runs: runs.length,
       executed,
+      verdicts,
+      scored_runs,
       skipped: runs.length - executed,
       passed,
       rejected_ok,
+      rejected_unverified,
+      access,
+      generated,
+      http_statuses,
+      failed_path,
       s1,
       s2,
       s3,
@@ -467,10 +527,12 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
       runs_s4,
       runs_inconclusive,
       network_errors,
-      pass_rate: executed ? okCount / executed : 0,
-      pass_rate_ci: wilsonCI(okCount, executed),
+      pass_rate: scored_runs ? okCount / scored_runs : 0,
+      pass_rate_ci: wilsonCI(okCount, scored_runs),
       multi_sample_runs,
       flaky_runs,
+      latency_samples: latencies.length,
+      ttfb_samples: ttfbs.length,
       p50_ms: quantile(latencies, 0.5),
       p95_ms: quantile(latencies, 0.95),
       p50_ttfb_ms: quantile(ttfbs, 0.5),
@@ -482,48 +544,63 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
   return out;
 }
 
-const AGENT_DEFS: { agent: AgentReadiness["agent"]; protocol: Protocol; prefix: string }[] = [
-  { agent: "Claude Code", protocol: "anthropic_messages", prefix: "K-CC" },
-  { agent: "Codex CLI", protocol: "openai_responses", prefix: "K-CX" },
-  { agent: "opencode", protocol: "openai_chat", prefix: "K-OC" },
-  { agent: "pi", protocol: "openai_chat", prefix: "K-PI" },
+const AGENT_DEFS: { agent: AgentReadiness["agent"]; protocol: Protocol; replay: RegExp }[] = [
+  { agent: "Claude Code", protocol: "anthropic_messages", replay: /^(?:K-CC1-replay$|KR-claude-|G7-replay-claude-code$)/ },
+  { agent: "Codex CLI", protocol: "openai_responses", replay: /^(?:K-CX1-replay$|KR-codex-|G8-replay-codex$)/ },
+  { agent: "opencode", protocol: "openai_chat", replay: /^(?:K-OC1-replay$|KR-opencode-)/ },
+  { agent: "pi", protocol: "openai_chat", replay: /^(?:K-PI1-replay$|KR-pi-)/ },
 ];
 
-/** 评估每个目标对四大 Coding Agent 的就绪度 */
-export function buildAgentReadiness(data: ReportData): AgentReadiness[] {
-  const clustered = clusterFindings(data);
+export function replayAgent(id: string, protocol: Protocol): AgentReadiness["agent"] | undefined {
+  return AGENT_DEFS.find((def) => def.protocol === protocol && def.replay.test(id))?.agent;
+}
+
+/** 仅统计具名客户端的请求回放。真实 CLI 执行有独立的任务结果。 */
+export function buildAgentReadiness(data: ReportData, stats = buildTargetStats(data)): AgentReadiness[] {
+  const probes = new Map((data.probes ?? []).map((p) => [p.id, p]));
+  const index = findingIndex(data);
   const out: AgentReadiness[] = [];
   for (const target of data.targets) {
     for (const def of AGENT_DEFS) {
-      const runs = data.runs.filter((r) => !r.skipped && r.target === target && r.protocol === def.protocol);
-      const agentRuns = runs.filter((r) => r.probe_id.startsWith(def.prefix));
-      const relevantIds = new Set(
-        runs
-          .filter((r) => r.probe_id.startsWith(def.prefix) || /^([A-G]|M|P|R|T)\d|^KR-/.test(r.probe_id))
-          .map((r) => r.probe_id),
-      );
-      if (!relevantIds.size) {
-        out.push({ target, agent: def.agent, protocol: def.protocol, status: "untested", tested_probes: 0, agent_specific_probes: 0, s1: 0, s2: 0, s3: 0, top_blockers: [] });
-        continue;
+      const runs = data.runs.filter((r) => !r.skipped && r.target === target && replayAgent(r.probe_id, r.protocol) === def.agent);
+      const relevantIds = new Set(runs.map((r) => r.probe_id));
+      let generated_replays = 0;
+      let rejected_replays = 0;
+      const blockers: string[] = [];
+      const fs: Finding[] = [];
+      let differences = 0;
+      for (const run of runs) {
+        const probe = probes.get(run.probe_id);
+        const saved = index.get(`${run.probe_id}|${target}/${run.protocol}`) ?? [], rows = assessProbe(probe, run, saved);
+        const review = reviewProbe(probe, run, saved, rows);
+        if (!generationProbe(probe, run)) continue;
+        if (review.verdict === "pass") generated_replays++;
+        if (review.verdict === "difference") { differences++; fs.push(...effectiveFindings(probe, run, saved, rows)); }
+        const rejectedAt = run.turns.findIndex((t) => !t.ir.ok);
+        if (rejectedAt < 0) continue;
+        rejected_replays++;
+        if (blockers.length < 3) {
+          const status = run.turns[rejectedAt].exchange.status;
+          blockers.push(`${review.summary.feature}，第 ${rejectedAt + 1} 轮${status ? `收到 HTTP ${status}` : "连接失败"}`);
+        }
       }
-      const fs = data.findings.filter(
-        (f) => f.label !== "INCONCLUSIVE" && f.target === target && f.protocol === def.protocol && relevantIds.has(f.probe_id),
-      );
       const s1 = fs.filter((f) => f.severity === "S1").length;
       const s2 = fs.filter((f) => f.severity === "S2").length;
       const s3 = fs.filter((f) => f.severity === "S3").length;
-      const status: AgentReadiness["status"] = s1 > 0 ? "blocked" : s2 > 0 ? "degraded" : "ready";
-      const blockers = clustered
-        .filter((g) => g.target === target && g.protocol === def.protocol && (g.severity === "S1" || g.severity === "S2") && g.items.some((i) => relevantIds.has(i.probe_id)))
-        .slice(0, 3)
-        .map((g) => `[${g.severity}] ${g.headline} (×${g.count})`);
+      const access = stats.find((s) => s.target === target && s.protocol === def.protocol);
+      let status: AgentReadiness["status"] = "untested";
+      if (rejected_replays && access?.access === "failed") status = "blocked";
+      else if (differences) status = "degraded";
+      else if (generated_replays && generated_replays === runs.length) status = "ready";
       out.push({
         target,
         agent: def.agent,
         protocol: def.protocol,
         status,
         tested_probes: relevantIds.size,
-        agent_specific_probes: agentRuns.length,
+        generated_replays,
+        rejected_replays,
+        agent_specific_probes: relevantIds.size,
         s1,
         s2,
         s3,
@@ -538,8 +615,9 @@ export function buildAgentReadiness(data: ReportData): AgentReadiness[] {
 export function buildCredibility(data: ReportData): CredibilitySummary {
   const executed = data.runs.filter((r) => !r.skipped);
   const netErr = executed.filter((r) => (r.turns ?? []).some((t) => t.exchange.status === 0)).length;
-  const inc = data.findings.filter((f) => f.label === "INCONCLUSIVE").length;
-  const valid = Math.max(0, executed.length - netErr);
+  const stats = buildTargetStats(data);
+  const inc = stats.reduce((sum, s) => sum + s.verdicts.unverified, 0);
+  const valid = executed.filter(r => (r.turns?.some(t => t.exchange?.status > 0) || r.limit?.trials?.some(t => t.status > 0)) && !r.turns?.some(t => t.exchange?.status === 0)).length;
   const modes = data.meta?.oracle_modes ?? ["静态不变量", ...(data.baseline ? ["基线差分"] : []), ...(data.runs.some((r) => r.limit) ? ["边界二分搜索"] : [])];
 
   const attribution_verified: CredibilitySummary["attribution_verified"] = {};
@@ -553,7 +631,7 @@ export function buildCredibility(data: ReportData): CredibilitySummary {
   const warnings: string[] = [];
   if (!data.baseline) warnings.push("未启用直连基线：只校验了静态协议不变量与探针自身期望，无法检出静默字段增删。");
   if (executed.length && inc / executed.length > 0.15) {
-    warnings.push(`待定项占比偏高（${inc}/${executed.length}）：存在较多限流/超时/跳过，建议降低并发后重跑受影响探针。`);
+    warnings.push(`有 ${inc}/${executed.length} 项执行后证据仍不足。查看对应案例，分别补齐响应、模型适用条件或对照。`);
   }
   if (netErr > 0) warnings.push(`有 ${netErr} 次运行遇到网络连接错误（HTTP status=0）。`);
   for (const [t, v] of Object.entries(attribution_verified)) {
@@ -574,7 +652,7 @@ export function buildCredibility(data: ReportData): CredibilitySummary {
       category: "construct",
       severity: "info",
       title: "双路基线构造对照已就绪",
-      detail: `所有差分结论均以 ${data.baseline} 实际响应为对照，静态语法不变量与真实上游差异相互印证。`,
+      detail: `本次配置了 ${data.baseline} 作为直连对照。只有实际取得两侧记录的场景才能作比较。`,
     });
   }
   if (ledger.samples_max <= 1) {
@@ -582,7 +660,7 @@ export function buildCredibility(data: ReportData): CredibilitySummary {
       category: "statistical",
       severity: "info",
       title: "单次采样统计说明",
-      detail: "Tier-1 确定性协议/流式错误（0% 采样噪声）可一次实锤；模型侧行为判定受限于单次采样温度随机性，敏感结论建议配合 --samples 3 复测。",
+      detail: "一次往返可以核对该轮的字段类型，不能估计重复请求的稳定性。模型选择和输出内容需要更多样本。",
     });
   } else {
     validity.push({
@@ -597,7 +675,7 @@ export function buildCredibility(data: ReportData): CredibilitySummary {
     if (netErr > 0) parts.push(`${netErr} 次网络错`);
     if (executed.length && inc / executed.length > 0.15) parts.push(`待定项 ${inc}/${executed.length}`);
     if (ledger.execution_mode === "group_test") {
-      parts.push(`SM Schema 启用先合后拆分组探测（节省 ${ledger.group_test_saved_requests} 次 HTTP 请求，失败组已自动二分还原原子状态）`);
+      parts.push(`结构化输出采用分组探测，节省 ${ledger.group_test_saved_requests} 次请求。合并请求通过的成员不是独立采样。`);
     }
     validity.push({
       category: "internal",
@@ -647,7 +725,7 @@ export function buildLimitsComparison(data: ReportData): LimitComparisonRow[] {
     const col = `${r.target}/${r.protocol}`;
     const p = probeMap.get(r.probe_id);
     const display = l.ignored
-      ? "被忽略"
+      ? "未证实生效"
       : l.bounded === "at_least_max"
         ? `≥ ${l.value}`
         : l.bounded === "below_min"

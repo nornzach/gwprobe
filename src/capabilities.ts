@@ -69,18 +69,21 @@ const asList = (x: string | string[] | undefined): string[] => (x === undefined 
 export interface CoverageRow {
   capability: Capability;
   probes: string[];
-  /** accept_only：只有 spec-gen 生成的"接受度"探针，没有验证语义的手写探针 */
+  /** accept_only：仅请求存在、成功/失败或 HTTP 状态；covered 至少有一个行为/内容断言。 */
   state: "covered" | "accept_only" | "uncovered" | "not_testable";
 }
 
 export function capabilityCoverage(caps: Capability[], probes: Probe[]): CoverageRow[] {
   return caps.map((c) => {
     const ids = new Set<string>();
+    let semantic = false;
     for (const p of probes) {
-      if (asList(p.capability).includes(c.id) || (c.probes ?? []).some((pat) => matchesProbe(pat, p.id))) ids.add(p.id);
+      if (!asList(p.capability).includes(c.id) && !(c.probes ?? []).some((pat) => matchesProbe(pat, p.id))) continue;
+      ids.add(p.id);
+      const checks = [p.expect, p.expect_first, p.expect_each, ...Object.values(p.expect_by_protocol ?? {})];
+      semantic ||= !!(p.limit || p.classify || p.twin || p.compare || checks.some((e) => e && Object.keys(e).some((k) => k !== "ok" && k !== "status")));
     }
     const known = [...ids];
-    const semantic = known.some((id) => !id.startsWith("AUTO-"));
     return { capability: c, probes: known, state: c.not_testable ? "not_testable" : semantic ? "covered" : known.length ? "accept_only" : "uncovered" };
   });
 }

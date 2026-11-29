@@ -221,29 +221,34 @@ const identsOf = (s: string): string[] => [...new Set([...s.matchAll(/\b([A-Z][A
 // dirs 按顺序解析，后者覆盖前者（beta 目录里有同名的 MessageCreateParamsBase）
 export function extractAnthropic(dirs: string[], roots: string[], vendor: Leaf["vendor"] = "anthropic"): Leaf[] {
   const index = new Map<string, PyType>();
-  for (const d of dirs) for (const f of listPy(d)) parsePyFile(readFileSync(f, "utf8"), index);
+  const scopes = new Map<PyType, Map<string, PyType>>();
+  for (const d of dirs) for (const f of listPy(d)) {
+    const local = new Map<string, PyType>();
+    parsePyFile(readFileSync(f, "utf8"), local);
+    for (const [name, type] of local) { scopes.set(type, local); index.set(name, type); }
+  }
   const w: Walker = { leaves: new Map(), vendor };
-  const seen = new Set<string>();
-  const visitExpr = (expr: string, owner: string, field: string, surface: string) => {
-    for (const v of literalsOf(expr)) addLeaf(w, surface, owner, v, "enum", field);
-    for (const id of identsOf(expr)) visitType(id, surface, owner, field);
-  };
-  const visitType = (name: string, surface: string, parentOwner?: string, parentField?: string) => {
-    const t = index.get(name);
+  const seen = new Map<string, Set<PyType>>();
+  const visitType = (name: string, surface: string, scope = index, parentOwner?: string, parentField?: string) => {
+    const t = scope.get(name) ?? index.get(name);
     if (!t) return;
-    const key = `${surface}|${name}`;
-    if (seen.has(key)) return;
-    seen.add(key);
+    const key = t.kind === "alias" ? `${surface}|${parentOwner}.${parentField}` : surface;
+    const visited = seen.get(key) ?? new Set<PyType>();
+    if (visited.has(t)) return;
+    visited.add(t);
+    seen.set(key, visited);
+    const local = scopes.get(t);
     if (t.kind === "alias") {
       // 别名（联合或字面量集合）：字面量挂到引用它的字段上，类成员继续展开
       for (const v of literalsOf(t.expr)) addLeaf(w, surface, parentOwner ?? name, v, "enum", parentField ?? "(self)");
-      for (const id of identsOf(t.expr)) visitType(id, surface, parentOwner, parentField);
+      for (const id of identsOf(t.expr)) visitType(id, surface, local, parentOwner, parentField);
       return;
     }
-    for (const base of t.bases ?? []) visitType(base, surface);
+    for (const base of t.bases ?? []) visitType(base, surface, local);
     for (const f of t.fields) {
       addLeaf(w, surface, name, f.name, "field");
-      visitExpr(f.ann, name, f.name, surface);
+      for (const v of literalsOf(f.ann)) addLeaf(w, surface, name, v, "enum", f.name);
+      for (const id of identsOf(f.ann)) visitType(id, surface, local, name, f.name);
     }
   };
   for (const r of roots) visitType(r, r);
@@ -330,7 +335,7 @@ export function coverage(leaves: Leaf[], corpus: string, exactKeys: Set<string> 
       memo.set(k, nm);
     }
     const mode = exact ? "exact" : nm ? "name" : "none";
-    return { vendor: l.vendor, owner: l.owner, name: l.name, kind: l.kind, field: l.field, surfaces: l.surfaces, covered: exact || nm, mode };
+    return { vendor: l.vendor, owner: l.owner, name: l.name, kind: l.kind, field: l.field, surfaces: l.surfaces, covered: exact, mode };
   });
 }
 
@@ -354,7 +359,7 @@ export function ignored(rules: IgnoreRule[], r: CoverageRow): string | undefined
 }
 
 /** 核心请求面：网关/中转最常见的端点。其余（微调、助手、向量库、实时……）归为 extended */
-const CORE_SURFACE = /(\/chat\/completions|\/responses|\/embeddings|\/completions|\/moderations|\/images|\/audio|\/batches|\/files|\/conversations|\/models|generateContent|streamGenerateContent|countTokens|embedContent|batchEmbedContents|cachedContents|batches|messages|count_tokens)/i;
+const CORE_SURFACE = /(CompletionCreateParamsBase|ResponseCreateParamsBase|\/chat\/completions|\/responses|\/embeddings|\/completions|\/moderations|\/images|\/audio|\/batches|\/files|\/conversations|\/models|generateContent|streamGenerateContent|countTokens|embedContent|batchEmbedContents|cachedContents|batches|messages|count_tokens)/i;
 
 export const leafKey = (r: Pick<CoverageRow, "vendor" | "owner" | "name" | "kind" | "field">) => `${r.vendor}|${r.owner}.${r.kind === "enum" ? `${r.field}=${r.name}` : r.name}`;
 
@@ -363,6 +368,7 @@ export interface SpecDiff {
   totals: Record<string, { fields: number; fields_covered: number; fields_exact: number; enums: number; enums_covered: number; enums_exact: number }>;
   uncovered: (CoverageRow & { tier: "core" | "extended"; key: string })[];
   ignored: number;
+  excluded: (CoverageRow & { key: string; reason: string })[];
 }
 
 /** 结构性噪音：不是行为面的叶子，默认排除（spec_ignore.yaml 之外的内置规则）。
@@ -374,19 +380,18 @@ export const NOISE_RULES: IgnoreRule[] = [
   { vendor: "gemini", owner: "*", name: "UNSPECIFIED", reason: "proto 枚举零值占位的另一种写法（裸词）" },
   { vendor: "gemini", owner: "GenerateContentResponse*", reason: "响应侧结构，不属于请求面" },
   { vendor: "gemini", owner: "ModelStatus*", reason: "响应侧/模型管理结构，非 generate 请求面" },
-  { vendor: "gemini", owner: "SearchTypes", reason: "searchTypes 的子结构：接受度已被 googleSearch 工具探针覆盖，细分类型属服务端行为非字段接受度" },
-  { vendor: "gemini", owner: "GoogleSearch", name: "searchTypes", reason: "同上：字段接受度由工具探针承担" },
 ];
 
 export function specDiff(rows: CoverageRow[], rules: IgnoreRule[]): SpecDiff {
   const totals: SpecDiff["totals"] = {};
   const uncovered: SpecDiff["uncovered"] = [];
-  let ign = 0;
+  const exclusions = [...rules, ...NOISE_RULES];
+  const excluded: SpecDiff["excluded"] = [];
   for (const r of rows) {
     const t = (totals[r.vendor] ??= { fields: 0, fields_covered: 0, fields_exact: 0, enums: 0, enums_covered: 0, enums_exact: 0 });
-    const reason = ignored([...rules, ...NOISE_RULES], r);
+    const reason = ignored(exclusions, r);
     if (reason) {
-      ign++;
+      excluded.push({ ...r, key: leafKey(r), reason });
       continue;
     }
     if (r.kind === "field") {
@@ -400,13 +405,13 @@ export function specDiff(rows: CoverageRow[], rules: IgnoreRule[]): SpecDiff {
     }
     if (!r.covered) uncovered.push({ ...r, tier: r.surfaces.some((s) => CORE_SURFACE.test(s)) ? "core" : "extended", key: leafKey(r) });
   }
-  return { generated: new Date().toISOString(), totals, uncovered, ignored: ign };
+  return { generated: new Date().toISOString(), totals, uncovered, ignored: excluded.length, excluded };
 }
 
 export function renderSpecDiff(d: SpecDiff, opts: { tier?: "core" | "all"; maxPerOwner?: number } = {}): string {
-  const L: string[] = ["# 请求面覆盖审计（官方 spec → 现有探针）", "", `生成时间 ${d.generated}。exact = 探针显式 covers 该叶子键（确定覆盖）；name = 只有名字出现过（弱证据，不证明测得充分）；未覆盖才是确定的缺口。`, "", "| 厂商 | 字段 | 已覆盖(exact) | 枚举值 | 已覆盖(exact) |", "|---|---|---|---|---|"];
-  for (const [v, t] of Object.entries(d.totals)) L.push(`| ${v} | ${t.fields} | ${t.fields_covered} (${((100 * t.fields_covered) / Math.max(1, t.fields)).toFixed(0)}%)，其中 exact ${t.fields_exact} | ${t.enums} | ${t.enums_covered} (${((100 * t.enums_covered) / Math.max(1, t.enums)).toFixed(0)}%)，其中 exact ${t.enums_exact} |`);
-  L.push("", `已按 spec_ignore.yaml 与内置噪音规则（model 名单枚举、响应侧结构）排除 ${d.ignored} 个叶子。`);
+  const L: string[] = ["# 请求面覆盖审计（官方 spec → 现有探针）", "", `生成时间 ${d.generated}。exact 仅表示探针声明了字段或枚举键。仅有文本命中的 name 行保留为缺口。接受度和行为需看运行证据。`, "", "| 厂商 | 字段声明 / 字段 | 枚举声明 / 枚举 |", "|---|---|---|"];
+  for (const [v, t] of Object.entries(d.totals)) L.push(`| ${v} | ${t.fields_exact} / ${t.fields} | ${t.enums_exact} / ${t.enums} |`);
+  L.push("", `已排除 ${d.ignored} 个叶子；逐项键和理由写入 spec-diff.json 的 excluded。`);
   const max = opts.maxPerOwner ?? 16;
   for (const vendor of Object.keys(d.totals)) {
     for (const tier of opts.tier === "all" ? (["core", "extended"] as const) : (["core"] as const)) {

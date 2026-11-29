@@ -8,6 +8,7 @@
 import { inspectImages } from "./images.ts";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { webCitations } from "../citations.ts";
 import { ADAPTERS, type RequestSummary } from "../protocols/index.ts";
 import { sampleFromSchema } from "../schema_rules.ts";
 import type { MockJournalEntry, Obj, Protocol } from "../types.ts";
@@ -92,6 +93,7 @@ function checkSignature(protocol: Protocol, body: Obj, issued: Set<string> | und
 const SEARCH_RE = SERVER_TOOL_RE;
 
 function resolve(protocol: Protocol, spec: ScriptTurn, s: RequestSummary, body: Obj, stream: boolean, cachedTokens: number): Resolved {
+  let text = spec.text;
   let calls = spec.calls ?? [];
   const hasTools = s.tools.length > 0 || s.raw_tool_types.length > 0;
   const forced = s.tool_choice?.startsWith("name:") ? s.tool_choice.slice(5) : undefined;
@@ -100,12 +102,14 @@ function resolve(protocol: Protocol, spec: ScriptTurn, s: RequestSummary, body: 
     if (forced) {
       const schema = s.tools.find((t) => t.name === forced)?.schema;
       calls = calls.length ? calls.map((c) => ({ ...c, name: forced })) : [{ name: forced, args: sampleFromSchema(schema) }];
-    } else if (s.tool_choice === "required" && !calls.length && s.tools.length) {
-      calls = [{ tool: 0, args: sampleFromSchema(s.tools[0].schema) }];
+    } else {
+      const allowed = s.tool_allowed_names;
+      if (allowed) calls = calls.filter((c) => allowed.includes(c.name ?? s.tools[c.tool ?? 0]?.name));
+      const choice = s.tools.find((t) => !allowed || allowed.includes(t.name));
+      if (s.tool_choice === "required" && !calls.length && choice) calls = [{ name: choice.name, args: sampleFromSchema(choice.schema) }];
     }
     if (s.parallel_single) calls = calls.slice(0, 1);
   }
-  let text = spec.text;
   if (!calls.length && !text && spec.calls?.length) text = "(mock) A tool call was planned, but no tool is available.";
   const resolvedCalls: ResolvedCall[] = calls.map((c) => {
     const custom = c.custom !== undefined;
@@ -130,7 +134,7 @@ function resolve(protocol: Protocol, spec: ScriptTurn, s: RequestSummary, body: 
     thinking = n ? "t".repeat(n) : undefined;
   } else if (thinking && s.reasoning?.off) thinking = undefined;
   // 服务端搜索：只有请求里确实带了搜索工具才会执行
-  const search = spec.search && s.raw_tool_types.some((t) => SEARCH_RE.test(t)) ? spec.search : undefined;
+  const search = (spec.search || spec.search_error) && s.raw_tool_types.some((t) => SEARCH_RE.test(t)) ? spec.search ?? { queries: ["another search"], sources: [] } : undefined;
   const finish: Resolved["finish"] = spec.finish === "pause" ? "pause" : spec.finish === "length" ? "length" : resolvedCalls.length ? "tool" : "stop";
 
   const outLen = (text?.length ?? 0) + resolvedCalls.reduce((n, c) => n + c.args_str.length, 0);
@@ -144,10 +148,18 @@ function resolve(protocol: Protocol, spec: ScriptTurn, s: RequestSummary, body: 
     background: protocol === "openai_responses" && body.background === true,
     thoughts: protocol === "gemini_generate" && gc.thinkingConfig?.includeThoughts === true,
     safety: protocol === "gemini_generate" && Array.isArray(body.safetySettings) && body.safetySettings.length > 0,
+    candidates: Math.min(8, (protocol === "openai_chat" ? body.n : protocol === "gemini_generate" ? gc.candidateCount : undefined) || 1),
+    web_sources: Array.isArray(body.include) && body.include.includes("web_search_call.action.sources"),
+    server_invocations: protocol === "gemini_generate" && body.toolConfig?.includeServerSideToolInvocations === true,
+    service_tier: protocol === "gemini_generate" && typeof body.serviceTier === "string" ? body.serviceTier : undefined,
+    url_context: protocol === "gemini_generate" && s.raw_tool_types.includes("urlContext"),
+    web_fetch: protocol === "anthropic_messages" && s.raw_tool_types.some((t) => /^web_fetch/.test(t)),
   };
   return {
     feat,
     text,
+    refusal: spec.refusal,
+    search_error: spec.search_error,
     thinking,
     signature: thinking ? `mocksig_${randHex(16)}` : undefined,
     calls: resolvedCalls,
@@ -180,6 +192,7 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
   const lastInput = new Map<string, number>();
   /** Responses 的已发出响应：id → 累计的工具结果数（previous_response_id 续写时还原上下文） */
   const responses = new Map<string, { toolResults: number; script: string; run: string; tokens: number }>();
+  const replayContent = new Map<string, Obj[]>();
   const log = (...a: unknown[]) => opts.log && console.error("[mock]", ...a);
 
   const json = (res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
@@ -291,7 +304,11 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
         summary.tool_result_count += prev.toolResults;
         summary.has_tool_results = summary.tool_result_count > 0;
       }
-      const spec = (SCRIPTS[script] ?? SCRIPTS.text_only)({ summary, turn: entry.turn });
+      const keepContent = script === "pause_turn" || script === "mixed_tool_answer";
+      const keyForReplay = `${protocol}:${run}`;
+      const previousContent = replayContent.get(keyForReplay);
+      replayContent.delete(keyForReplay);
+      const spec = (SCRIPTS[script] ?? SCRIPTS.text_only)({ summary, turn: entry.turn, protocol, body, previousContent });
       if (spec.error) {
         if (spec.error.html) {
           entry.status = spec.error.status;
@@ -329,6 +346,7 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
       entry.emitted = r.calls.map((c) => ({ name: c.name, args: c.args_str }));
       entry.status = 200;
       log(protocol, run, script, stream ? "stream" : "json", `${r.calls.length} call(s)`);
+      if (r.search && r.text && !r.search_error && !r.feat?.url_context && !r.feat?.web_fetch) entry.web_links = webCitations(protocol, renderJson(protocol, r, model)).links;
       if (stream) {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
         const payload = renderSse(protocol, r, model, body.stream_options?.include_usage === true);
@@ -343,7 +361,9 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
           res.end(payload);
         }
       } else {
-        json(res, 200, renderJson(protocol, r, model));
+        const output = renderJson(protocol, r, model);
+        if (keepContent && entry.turn === 1) replayContent.set(keyForReplay, protocol === "gemini_generate" ? output.candidates[0].content.parts : output.content);
+        json(res, 200, output);
       }
     } catch (e) {
       json(res, 500, { error: { message: `mock crashed: ${String(e)}`, type: "server_error" } });

@@ -2,8 +2,8 @@ id: G3-parallel-reverse-results
 group: G 多轮 Agent
 title: 并行调用后工具结果乱序回传
 description: >
-  模型一轮发出两个并行调用，客户端把结果按相反顺序回传。结果必须靠 id 归因（Gemini 靠位置，可能 400）；
-  网关若按顺序而不是 id 配对，会把 Paris 和 Tokyo 的天气张冠李戴。
+  两个结果乱序返回时要按调用 ID 配对。没有 ID 的旧 Gemini 形态保持结果原顺序。
+  最终回答必须把每个城市与该城市的实际读数对应起来。
 protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
 oracle: [shape, baseline_diff]
 cost: low
@@ -12,7 +12,7 @@ request:
   max_tokens: 1500
   messages:
     - role: user
-      content: "Get the current weather for Paris and for Tokyo. Call get_weather once per city, in parallel in a single turn, then summarise both."
+      content: "Call get_weather once each for Paris and Tokyo in a single parallel turn. Then give each city's temperature_c in the form City: temperature. Use the exact values from the tool."
   tools:
     - name: get_weather
       description: Get the current weather for a city.
@@ -31,4 +31,4 @@ expect_first: { ok: true, tool_calls_min: 2 }
 expect:
   ok: true
   agent_done: true
-  text_matches: ["Paris", "Tokyo"]
+  text_matches: ['Paris\s*:\s*24\b', 'Tokyo\s*:\s*21\b']

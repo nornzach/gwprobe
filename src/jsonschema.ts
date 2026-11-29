@@ -1,6 +1,6 @@
 // 迷你 JSON Schema 校验器：只覆盖 schema 关键字矩阵探针会用到的关键字。
 // 目的是判断"模型输出是否满足 schema"，从而区分约束被执行（enforced）还是被忽略（violated）。
-import type { Obj } from "./types.ts";
+import type { Obj, Protocol } from "./types.ts";
 import { isObj } from "./util.ts";
 
 const FORMATS: Record<string, RegExp> = {
@@ -35,7 +35,7 @@ export function validate(value: unknown, schema: unknown, root: Obj = schema as 
   }
   const t = typeOf(value);
   if (s.type !== undefined) {
-    const types: string[] = Array.isArray(s.type) ? s.type : [s.type];
+    const types = (Array.isArray(s.type) ? s.type : [s.type]).map((type: string) => type.toLowerCase());
     const ok = types.some((x) => x === t || (x === "number" && t === "integer"));
     if (!ok) errs.push(`${path}: type ${t} is not ${types.join("|")}`);
   }
@@ -67,9 +67,9 @@ export function validate(value: unknown, schema: unknown, root: Obj = schema as 
   }
   if (isObj(value)) {
     const props: Obj = isObj(s.properties) ? s.properties : {};
-    for (const k of Array.isArray(s.required) ? s.required : []) if (!(k in value)) errs.push(`${path}: missing required "${k}"`);
+    for (const k of Array.isArray(s.required) ? s.required : []) if (!Object.hasOwn(value, k)) errs.push(`${path}: missing required "${k}"`);
     for (const [k, v] of Object.entries(value)) {
-      if (k in props) errs.push(...validate(v, props[k], root, `${path}.${k}`, depth + 1));
+      if (Object.hasOwn(props, k)) errs.push(...validate(v, props[k], root, `${path}.${k}`, depth + 1));
       else if (s.additionalProperties === false) errs.push(`${path}: additional property "${k}"`);
       else if (isObj(s.additionalProperties)) errs.push(...validate(v, s.additionalProperties, root, `${path}.${k}`, depth + 1));
     }
@@ -78,8 +78,11 @@ export function validate(value: unknown, schema: unknown, root: Obj = schema as 
     if (typeof s.maxProperties === "number" && n > s.maxProperties) errs.push(`${path}: ${n} properties > maxProperties ${s.maxProperties}`);
     if (isObj(s.dependentRequired)) {
       for (const [k, deps] of Object.entries(s.dependentRequired)) {
-        if (k in value) for (const d of deps as string[]) if (!(d in value)) errs.push(`${path}: "${k}" requires "${d}"`);
+        if (Object.hasOwn(value, k) && Array.isArray(deps)) for (const d of deps) if (!Object.hasOwn(value, d)) errs.push(`${path}: "${k}" requires "${d}"`);
       }
+    }
+    if (isObj(s.dependentSchemas)) for (const [key, sub] of Object.entries(s.dependentSchemas)) {
+      if (Object.hasOwn(value, key)) errs.push(...validate(value, sub, root, path, depth + 1));
     }
   }
   if (Array.isArray(s.allOf)) for (const sub of s.allOf) errs.push(...validate(value, sub, root, path, depth + 1));
@@ -95,4 +98,31 @@ export function validate(value: unknown, schema: unknown, root: Obj = schema as 
     if (!ok && s.else !== undefined) errs.push(...validate(value, s.else, root, path, depth + 1));
   }
   return errs;
+}
+
+/** Validate the vendor's serialized property order, including integer-shaped keys that JSON.parse reorders. */
+export function checkKeyOrder(text: string, schema: Obj, protocol: Protocol): string[] {
+  // Prefix member names before parsing. String values, including escaped quotes and colons, stay intact.
+  const ordered = JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"(\s*:)?/gs, (token, colon) => colon ? `"#${token.slice(1)}` : token));
+  const errors: string[] = [];
+  const visit = (value: unknown, node: unknown, path: string, depth: number): void => {
+    if (!isObj(node) || depth > 40) return;
+    if (typeof node.$ref === "string") visit(value, resolveRef(node.$ref, schema), path, depth + 1);
+    if (Array.isArray(value)) {
+      value.forEach((v, i) => visit(v, node.prefixItems?.[i] ?? node.items, `${path}[${i}]`, depth + 1));
+    } else if (isObj(value) && isObj(node.properties)) {
+      const keys = Object.keys(node.properties);
+      let expected = keys;
+      if (protocol === "gemini_generate" && Array.isArray(node.propertyOrdering)) expected = [...new Set<string>([...node.propertyOrdering, ...keys])];
+      if (protocol === "anthropic_messages" && Array.isArray(node.required)) {
+        const required = new Set(node.required);
+        expected = [...keys.filter((k) => required.has(k)), ...keys.filter((k) => !required.has(k))];
+      }
+      const actual = Object.keys(value).map((k) => k.slice(1)).filter((k) => Object.hasOwn(node.properties, k));
+      if (actual.join("\0") !== expected.filter((k) => Object.hasOwn(value, `#${k}`)).join("\0")) errors.push(`${path}: property order differs from schema`);
+      for (const key of actual) visit(value[`#${key}`], node.properties[key], `${path}.${key}`, depth + 1);
+    }
+  };
+  visit(ordered, schema, "$", 0);
+  return errors;
 }
