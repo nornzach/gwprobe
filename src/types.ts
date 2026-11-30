@@ -39,6 +39,15 @@ export type Label =
   | "LIMIT_DIFF"
   | "INCONCLUSIVE";
 
+export type FindingCode =
+  | "MODEL_SPOOF_TOKENIZER"
+  | "ATTRIBUTION_MISMATCH"
+  | "JOURNAL_UNAVAILABLE"
+  | "TOOL_FINISH_MISMATCH"
+  | "REASONING_TOKENS_ZERO"
+  | "STREAM_DELTA_BLOCK_MISMATCH"
+  | (string & {});
+
 // ---------- 探针定义 ----------
 
 export interface SemanticTool {
@@ -374,7 +383,7 @@ export interface Target {
   paths?: Partial<Record<Protocol, string>>;
   anthropic_version?: string;
   /** 该目标的上游是 gwprobe mock：注入剧本标记并在事后拉取 mock 日志 */
-  upstream_mock?: { journal_url: string };
+  upstream_mock?: { journal_url?: string };
   timeout_ms?: number;
   /** 这个目标"声称"自己是什么：来源（family）与模型家族。归属判定会与证据对照 */
   claims?: { family?: string; model_family?: string };
@@ -585,6 +594,7 @@ export interface Finding {
   protocol: Protocol;
   label: Label;
   severity: Severity;
+  code?: FindingCode;
   message: string;
   turn?: number;
   evidence?: unknown;

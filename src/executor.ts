@@ -5,6 +5,9 @@ import type { Exchange, Obj, ResponseIR, SseEvent, StreamTiming, Target } from "
 import { INVALID_KEY, isObj, joinUrl, redactHeaders, tryJson } from "./util.ts";
 import { errorIR } from "./protocols/common.ts";
 
+export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const MAX_SSE_EVENTS = 50_000;
+
 export interface SendOptions {
   invalidAuth?: boolean;
   headers?: Record<string, string>;
@@ -16,6 +19,8 @@ export interface SendOptions {
   noBody?: boolean;
   /** 完全不带鉴权头（测未鉴权行为） */
   noAuth?: boolean;
+  /** 外部取消信号 */
+  signal?: AbortSignal;
 }
 
 export async function send(target: Target, adapter: Adapter, body: Obj, opts: SendOptions = {}): Promise<Exchange> {
@@ -40,10 +45,14 @@ export async function send(target: Target, adapter: Adapter, body: Obj, opts: Se
   delete wire.__stream;
   const base = { method: opts.method ?? "POST", url, request_headers: redactHeaders(headers), request_body: wire };
   const t0 = performance.now();
+  if (opts.signal?.aborted) {
+    return { ...base, status: 0, headers: {}, raw: "", latency_ms: 0, ttfb_ms: 0, error: "aborted" };
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), target.timeout_ms ?? 120_000);
+  const fetchSignal = opts.signal ? AbortSignal.any([ctrl.signal, opts.signal]) : ctrl.signal;
   try {
-    const res = await fetch(url, { method: base.method, headers, body: opts.noBody ? undefined : JSON.stringify(wire), signal: ctrl.signal });
+    const res = await fetch(url, { method: base.method, headers, body: opts.noBody ? undefined : JSON.stringify(wire), signal: fetchSignal });
     const ttfb = performance.now() - t0;
     const respHeaders = redactHeaders(Object.fromEntries(res.headers.entries()));
     const ct = res.headers.get("content-type") ?? "";
@@ -52,17 +61,62 @@ export async function send(target: Target, adapter: Adapter, body: Obj, opts: Se
       const dec = new TextDecoder();
       const events: SseEvent[] = [];
       let raw = "";
-      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-        const s = dec.decode(chunk, { stream: true });
-        raw += s;
-        events.push(...parser.push(s));
+      let totalBytes = 0;
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => {});
+            return { ...base, status: 0, headers: respHeaders, raw: "", latency_ms: performance.now() - t0, ttfb_ms: ttfb, error: `SSE response exceeded ${MAX_RESPONSE_BYTES} byte limit` };
+          }
+          const s = dec.decode(value, { stream: true });
+          raw += s;
+          events.push(...parser.push(s));
+          if (events.length > MAX_SSE_EVENTS) {
+            await reader.cancel().catch(() => {});
+            return { ...base, status: 0, headers: respHeaders, raw: "", latency_ms: performance.now() - t0, ttfb_ms: ttfb, error: `SSE response exceeded ${MAX_SSE_EVENTS} event limit` };
+          }
+        }
+      } finally {
+        reader.releaseLock();
       }
       const tail = dec.decode();
       raw += tail;
       events.push(...parser.push(tail), ...parser.end());
+      if (events.length > MAX_SSE_EVENTS) {
+        return { ...base, status: 0, headers: respHeaders, raw: "", latency_ms: performance.now() - t0, ttfb_ms: ttfb, error: `SSE response exceeded ${MAX_SSE_EVENTS} event limit` };
+      }
       return { ...base, status: res.status, headers: respHeaders, raw, events, latency_ms: performance.now() - t0, ttfb_ms: ttfb, sse_meta: parser.meta };
     }
-    const raw = await res.text();
+    let raw = "";
+    if (res.body) {
+      const dec = new TextDecoder();
+      const reader = res.body.getReader();
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => {});
+            return { ...base, status: 0, headers: respHeaders, raw: "", latency_ms: performance.now() - t0, ttfb_ms: ttfb, error: `response exceeded ${MAX_RESPONSE_BYTES} byte limit` };
+          }
+          raw += dec.decode(value, { stream: true });
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      raw += dec.decode();
+    } else {
+      raw = await res.text();
+      if (Buffer.byteLength(raw) > MAX_RESPONSE_BYTES) {
+        return { ...base, status: 0, headers: respHeaders, raw: "", latency_ms: performance.now() - t0, ttfb_ms: ttfb, error: `response exceeded ${MAX_RESPONSE_BYTES} byte limit` };
+      }
+    }
     const j = tryJson(raw);
     return {
       ...base,

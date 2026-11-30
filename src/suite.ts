@@ -103,7 +103,7 @@ export async function runSuite(o: SuiteOptions): Promise<ReportData> {
       atomicPlan,
       limit,
       async ({ probe, protocol }) => {
-        const run = await runProbe(probe, liveBaseline, protocol);
+        const run = await runProbe(probe, liveBaseline, protocol, o.signal);
         baseline!.set(runKey(probe.id, protocol), run);
         emit({ type: "run", phase: "baseline", index: ++index, total, run, findings: [] });
       },
@@ -121,10 +121,12 @@ export async function runSuite(o: SuiteOptions): Promise<ReportData> {
   const gateway: NonNullable<ReportData["gateway"]> = {};
   const probeById = new Map(o.probes.map((p) => [p.id, p]));
   for (const name of o.targetNames) {
+    if (o.signal?.aborted) break;
     emit({ type: "phase", phase: "target", target: name });
     const targetRuns: ProbeRun[] = [];
     if (groupEligible.length) {
       for (const proto of o.protocols) {
+        if (o.signal?.aborted) break;
         const ps = groupEligible.filter((p) => p.protocols.includes(proto));
         if (!ps.length) continue;
         const { runs: gRuns, savedRequests } = await runSchemaGroupBatch(ps, o.targets[name]!, proto);
@@ -142,7 +144,7 @@ export async function runSuite(o: SuiteOptions): Promise<ReportData> {
       atomicPlan,
       limit,
       async ({ probe, protocol }) => {
-        const run = await runProbe(probe, o.targets[name], protocol);
+        const run = await runProbe(probe, o.targets[name], protocol, o.signal);
         const fs = evaluate(probe, run, baseline ? (baseline.get(runKey(probe.id, protocol)) ?? null) : undefined);
         targetRuns.push(run);
         findings.push(...fs);
@@ -210,7 +212,9 @@ export function checkModelSpoofing(
       const digits = ev.value;
       // 这段文本最多几十个 token，差值落在 [0, 80] 之外只能是后端的隐藏开销在两次请求间波动（实测 new-api 出现过 -1020 / +1055），不是分词器信号
       if (digits < 0 || digits > 80) continue;
-      const probeId = ev.probes[0] ?? "ID-tok-anchor-digits";
+      const probeId = exec.some((r) => r.probe_id === ev.probes[0] && r.protocol === proto)
+        ? ev.probes[0]!
+        : (exec.find((r) => r.protocol === proto)?.probe_id ?? ev.probes[0] ?? "ID-tok-anchor-digits");
       if (claimedModelFamily === "openai" && digits >= 30) {
         out.push({
           probe_id: probeId,
@@ -218,6 +222,7 @@ export function checkModelSpoofing(
           protocol: proto,
           label: "USAGE_ARITH",
           severity: "S2",
+          code: "MODEL_SPOOF_TOKENIZER",
           evidence_tier: "deterministic",
           message: `suspected model spoofing: claimed ${claimedModelFamily} (3-digit BPE, expected digits delta ~12–16), but measured anchor.tok_delta.digits = ${digits} (matches 1-digit tokenizer: DeepSeek/Qwen/Gemini/Claude)`,
           evidence: { claimed: claimedModelFamily, anchor_digits_delta: digits },
@@ -229,6 +234,7 @@ export function checkModelSpoofing(
           protocol: proto,
           label: "USAGE_ARITH",
           severity: "S2",
+          code: "MODEL_SPOOF_TOKENIZER",
           evidence_tier: "deterministic",
           message: `suspected model spoofing: claimed ${claimedModelFamily} (1-digit tokenizer, expected digits delta ≥34), but measured anchor.tok_delta.digits = ${digits} (matches 3-digit BPE such as OpenAI)`,
           evidence: { claimed: claimedModelFamily, anchor_digits_delta: digits },
@@ -239,12 +245,15 @@ export function checkModelSpoofing(
   if (attr?.claim_issues.length && (attr.confidence === "high" || attr.confidence === "medium")) {
     const first = exec[0];
     if (first) {
+      const matchedId = attr.best?.matched[0]?.probes[0];
+      const probeId = matchedId && exec.some((r) => r.probe_id === matchedId && r.protocol === first.protocol) ? matchedId : first.probe_id;
       out.push({
-        probe_id: attr.best?.matched[0]?.probes[0] ?? first.probe_id,
+        probe_id: probeId,
         target: targetName,
         protocol: first.protocol,
         label: "RESPONSE_REWRITE",
         severity: "S2",
+        code: "ATTRIBUTION_MISMATCH",
         evidence_tier: "behavioral",
         message: `attribution mismatch (${attr.confidence} confidence): ${attr.claim_issues.join("; ")}`,
         evidence: { claim_issues: attr.claim_issues, best: attr.best?.id, confidence: attr.confidence },
@@ -281,7 +290,7 @@ function buildMeta(o: SuiteOptions, runs: ProbeRun[], started: string, finished:
   const oracleModes = ["静态不变量"];
   if (o.baseline && "target" in o.baseline) oracleModes.push("实时直连基线差分");
   else if (o.baseline && "dir" in o.baseline) oracleModes.push("基线快照差分");
-  if (o.targetNames.some((n) => !!o.targets[n]?.upstream_mock)) oracleModes.push("Mock 上游抓包校验");
+  if (o.targetNames.some((n) => !!o.targets[n]?.upstream_mock?.journal_url)) oracleModes.push("Mock 上游抓包校验");
   if (o.probes.some((p) => !!p.limit)) oracleModes.push("边界二分搜索");
   if (o.probes.some((p) => p.oracle.includes("timing"))) oracleModes.push("流式时序检测");
   if (o.groupTest) oracleModes.push("先合后拆分组探测");

@@ -1,6 +1,6 @@
 # 评测镜像：真实 Agent + 抓包代理
 
-目的：不靠文档和猜测，让**真实的** Claude Code、Codex CLI、opencode、pi 在容器里干活，抓下它们真正发出的线上请求，
+目的：不靠文档和猜测，让**真实的** Claude Code、Codex CLI、opencode、pi、Gemini CLI 在容器里干活，抓下它们真正发出的线上请求，
 再把请求经过不同网关（LiteLLM / CLIProxyAPI / new-api）送到同一个上游（DeepSeek），对照网关真正发往上游的请求。
 所有结论都来自抓包和"任务产物是否正确"的文件判定。
 
@@ -13,7 +13,7 @@
 
 | 镜像 | 内容 |
 |---|---|
-| `gwprobe-agents-base` | node:24 + 四个 Agent，版本钉死（Claude Code 2.1.332、Codex 0.172.0、opencode 1.19.6、pi 1.6.1），`/etc/agent-versions.txt` 记录实际版本 |
+| `gwprobe-agents-base` | node:24 + 五个 Agent，版本钉死（Claude Code、Codex、opencode、pi、Gemini CLI），`/etc/agent-versions.txt` 记录实际版本 |
 | `gwprobe-eval` | 叠加抓包代理 `tap.ts`、场景 `scenarios.mjs`、编排 `run_eval.mjs`；以非 root 用户 `node` 运行 |
 
 ```bash

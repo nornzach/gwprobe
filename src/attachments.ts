@@ -29,7 +29,9 @@ export const ATTACH_RENDERERS: Record<Protocol, AttachRenderer> = {
     const m = body.messages[i];
     const text = typeof m.content === "string" ? [{ type: "text", text: m.content }] : (m.content ?? []);
     const parts = atts.map((a) =>
-      a.kind === "image" ? { type: "image_url", image_url: { url: a.url ?? dataUri(a) } } : { type: "file", file: { filename: a.name ?? "doc.pdf", file_data: dataUri(a) } },
+      a.kind === "image"
+        ? { type: "image_url", image_url: { url: a.url ?? dataUri(a) } }
+        : { type: "file", file: { filename: a.name ?? "doc.pdf", ...(a.data ? { file_data: dataUri(a) } : { file_url: a.url }) } },
     );
     m.content = [...text, ...parts];
   },
@@ -40,7 +42,9 @@ export const ATTACH_RENDERERS: Record<Protocol, AttachRenderer> = {
     const m = input[i];
     const text = typeof m.content === "string" ? [{ type: "input_text", text: m.content }] : (m.content ?? []);
     const parts = atts.map((a) =>
-      a.kind === "image" ? { type: "input_image", image_url: a.url ?? dataUri(a) } : { type: "input_file", filename: a.name ?? "doc.pdf", file_data: dataUri(a) },
+      a.kind === "image"
+        ? { type: "input_image", image_url: a.url ?? dataUri(a) }
+        : { type: "input_file", ...(a.data ? { filename: a.name ?? "doc.pdf", file_data: dataUri(a) } : { file_url: a.url }) },
     );
     m.content = [...text, ...parts];
   },

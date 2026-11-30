@@ -151,7 +151,10 @@ function parseTap(path) {
   return recs.map((r) => {
     const proto = protoOf(r.path);
     const b = isObj(r.request_body) ? r.request_body : {};
-    return { id: r.id, proto, method: r.method, path: r.path, status: r.status, stream: b.stream === true || /streamGenerateContent/.test(r.path ?? ""), model: b.model, body_keys: Object.keys(b), thinking: thinkingFields(b), tools: toolNames(b), main: toolNames(b).length > 0, max_tokens: b.max_tokens ?? b.max_completion_tokens ?? b.max_output_tokens ?? b.generationConfig?.maxOutputTokens, header_names: Object.keys(r.request_headers ?? {}), headers: r.request_headers ?? {}, roles: Array.isArray(b.messages) ? b.messages.map((m) => m.role) : Array.isArray(b.input) ? b.input.map((m) => m.role ?? m.type) : Array.isArray(b.contents) ? b.contents.map((c) => c.role ?? "user") : [], system: b.system !== undefined ? (typeof b.system === "string" ? "string" : `array[${b.system.length}]`) : undefined, resp: responseFacts(r, proto), latency_ms: r.latency_ms };
+    const sysVal = b.system ?? b.instructions ?? b.systemInstruction ?? (Array.isArray(b.messages) ? b.messages.find((m) => m.role === "system" || m.role === "developer")?.content : undefined);
+    const system = sysVal !== undefined ? (typeof sysVal === "string" ? "string" : Array.isArray(sysVal) ? `array[${sysVal.length}]` : "object") : undefined;
+    const model = b.model ?? /\/models\/([^/:]+):/.exec(r.path ?? "")?.[1];
+    return { id: r.id, proto, method: r.method, path: r.path, status: r.status, stream: b.stream === true || /streamGenerateContent/.test(r.path ?? ""), model, body_keys: Object.keys(b), thinking: thinkingFields(b), tools: toolNames(b), main: toolNames(b).length > 0, max_tokens: b.max_tokens ?? b.max_completion_tokens ?? b.max_output_tokens ?? b.generationConfig?.maxOutputTokens, header_names: Object.keys(r.request_headers ?? {}), headers: r.request_headers ?? {}, roles: Array.isArray(b.messages) ? b.messages.map((m) => m.role) : Array.isArray(b.input) ? b.input.map((m) => m.role ?? m.type) : Array.isArray(b.contents) ? b.contents.map((c) => c.role ?? "user") : [], system, resp: responseFacts(r, proto), latency_ms: r.latency_ms };
   });
 }
 

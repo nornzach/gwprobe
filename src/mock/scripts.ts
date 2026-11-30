@@ -61,6 +61,10 @@ export function autoThinkingLength(s: RequestSummary): number {
 /** 会被 mock 当成"服务端执行了一次工具"的原生工具类型（web_search / web_fetch / code_execution / urlContext …） */
 export const SERVER_TOOL_RE = /^(web_search|web_fetch|code_execution|code_interpreter|googleSearch|google_search|codeExecution|urlContext)/;
 
+export function registerScript(name: string, fn: (c: ScriptCtx) => ScriptTurn): void {
+  SCRIPTS[name] = fn;
+}
+
 export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
   text_only: () => ({ text: "Hello from the gwprobe mock upstream." }),
 

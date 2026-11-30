@@ -13,7 +13,10 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 import { registerGenerator } from "./gen.ts";
+import { registerScript } from "./mock/scripts.ts";
+import { registerOracleCheck } from "./oracle.ts";
 import { registerOp } from "./profiles.ts";
+import { registerSignalExtractor } from "./signals.ts";
 import { isObj } from "./util.ts";
 
 export interface Pack {
@@ -30,6 +33,9 @@ export interface Pack {
 export interface PluginApi {
   registerGenerator: typeof registerGenerator;
   registerOp: typeof registerOp;
+  registerScript: typeof registerScript;
+  registerSignalExtractor: typeof registerSignalExtractor;
+  registerOracleCheck: typeof registerOracleCheck;
 }
 
 const isDir = (p: string) => existsSync(p) && statSync(p).isDirectory();
@@ -72,14 +78,19 @@ export function discoverPacks(roots: string[]): Pack[] {
   return out;
 }
 
-/** 在加载探针之前调用：插件可能注册生成器 */
+const loadedPlugins = new Set<string>();
+
+/** 在加载探针之前调用（幂等）：插件可注册生成器、比较算子、mock 剧本、信号抽取器与预言机检查 */
 export async function loadPlugins(packs: Pack[]): Promise<void> {
-  const api: PluginApi = { registerGenerator, registerOp };
+  const api: PluginApi = { registerGenerator, registerOp, registerScript, registerSignalExtractor, registerOracleCheck };
   for (const p of packs) {
     if (!p.plugin) continue;
-    const mod = await import(pathToFileURL(p.plugin).href);
+    const abs = resolve(p.plugin);
+    if (loadedPlugins.has(abs)) continue;
+    const mod = await import(pathToFileURL(abs).href);
     if (typeof mod.default !== "function") throw new Error(`${p.plugin}: default export must be a function (api) => void`);
     await mod.default(api);
+    loadedPlugins.add(abs);
   }
 }
 

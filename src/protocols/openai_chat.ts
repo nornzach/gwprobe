@@ -114,7 +114,7 @@ export const openaiChat: Adapter = {
     const w: string[] = [];
     const toks: string[] = [];
     type Call = { id?: string; name?: string; args: string; custom: boolean; sig?: string };
-    const choicesByIndex = new Map<number, { message: Obj; calls: Map<number, Call>; finish?: string; logprobs?: Obj }>();
+    const choicesByIndex = new Map<number, { message: Obj; calls: Map<number, Call>; legacyFn?: { name?: string; args: string }; finish?: string; logprobs?: Obj }>();
     let done = false;
     let usage: Obj | undefined;
     let usageChunks = 0;
@@ -253,6 +253,22 @@ export const openaiChat: Adapter = {
             v.push(`tool_call[${tc.index}] arguments delta is ${typeof a}, expected string`);
           }
         }
+        if (isObj(d.function_call)) {
+          if (!state.legacyFn) {
+            state.legacyFn = { args: "" };
+            toks.push("Sfc");
+          }
+          if (typeof d.function_call.name === "string") {
+            if (state.legacyFn.name && state.legacyFn.name !== d.function_call.name) v.push("function_call name changed mid-stream");
+            state.legacyFn.name ??= d.function_call.name;
+          }
+          if (typeof d.function_call.arguments === "string") {
+            if (d.function_call.arguments.length) toks.push("Afc");
+            state.legacyFn.args += d.function_call.arguments;
+          } else if (d.function_call.arguments !== undefined && d.function_call.arguments !== null) {
+            v.push(`function_call arguments delta is ${typeof d.function_call.arguments}, expected string`);
+          }
+        }
         if (chc.finish_reason) {
           state.finish = chc.finish_reason;
           toks.push("F");
@@ -264,7 +280,7 @@ export const openaiChat: Adapter = {
     if (!done) v.push("missing [DONE] sentinel");
     if (!choicesByIndex.size) v.push("no finish_reason in stream");
     if (usageChunks > 1) v.push(`${usageChunks} usage chunks (expected at most 1)`);
-    const choices = [...choicesByIndex].sort(([a], [b]) => a - b).map(([index, { message, calls, finish, logprobs }]) => {
+    const choices = [...choicesByIndex].sort(([a], [b]) => a - b).map(([index, { message, calls, legacyFn, finish, logprobs }]) => {
       if (!finish) v.push(`no finish_reason for choice[${index}]`);
       if (calls.size) message.tool_calls = [...calls].sort(([a], [b]) => a - b).map(([i, c], position) => {
         if (i !== position) v.push(`tool_call indices not contiguous from 0 in choice[${index}]`);
@@ -272,6 +288,11 @@ export const openaiChat: Adapter = {
         if (c.args !== "" && !tryJson(c.args).ok && finish !== "length") v.push(`tool_call[${i}] concatenated arguments are not valid JSON`);
         return { id: c.id, type: "function", function: { name: c.name, arguments: c.args }, ...(c.sig ? { extra_content: { google: { thought_signature: c.sig } } } : {}) };
       });
+      else if (legacyFn) {
+        if (!legacyFn.name) v.push("function_call delta has no name");
+        if (legacyFn.args !== "" && !tryJson(legacyFn.args).ok && finish !== "length") v.push("function_call concatenated arguments are not valid JSON");
+        message.function_call = { name: legacyFn.name, arguments: legacyFn.args };
+      }
       return { index, message, finish_reason: finish ?? null, ...(logprobs && { logprobs }) };
     });
     const body = { ...head, object: "chat.completion", choices, usage, ...(streamError && { error: streamError }) };
@@ -316,7 +337,8 @@ export const openaiChat: Adapter = {
         }
       }
     }
-    if (Array.isArray(msg.tool_calls)) {
+    const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+    if (hasToolCalls) {
       m.tool_calls = msg.tool_calls;
       for (const tc of m.tool_calls) {
         const g = tc.extra_content?.google;
@@ -325,11 +347,16 @@ export const openaiChat: Adapter = {
         if (opts.mutate === "drop_signature") delete tc.extra_content;
         applied = !!opts.mutate;
       }
+    } else if (isObj(msg.function_call)) {
+      m.function_call = clone(msg.function_call);
     }
     body.messages = [...(body.messages ?? []), m];
     const results = ir.tool_calls.map((call) => {
       const r = resolve(call);
       const content = r.is_error && !isObj(r.content) ? JSON.stringify({ error: resultText(r) }) : resultText(r);
+      if (!hasToolCalls && isObj(msg.function_call)) {
+        return { role: "function", name: call.name || msg.function_call.name, content };
+      }
       return { role: "tool", tool_call_id: call.id, ...(opts.tool_result_name ? { name: call.name } : {}), content };
     });
     if (opts.reverse) results.reverse();

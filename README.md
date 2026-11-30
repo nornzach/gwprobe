@@ -34,7 +34,7 @@ OpenRouter、LiteLLM、new-api / one-api、CLIProxyAPI、sub2api，以及 vLLM /
 git clone https://github.com/nornzach/gwprobe && cd gwprobe
 npm install
 npm test                       # 单元 + 端到端：自检零发现，坏网关的各种改写全部被检出
-npm run recall                 # 慢（1–2 分钟）：58 个上游 issue 缺陷逐个复现，断言全部被检出、干净网关零发现
+npm run recall                 # 慢（约 2.5 分钟）：58 个上游 issue 缺陷逐个复现，断言全部被检出、干净网关零发现
 node src/cli.ts selfcheck      # 起一个临时 mock 上游，所有探针自比，任何发现都是检测器自己的误报
 node src/cli.ts list           # 列出探针
 npm run ui                     # Web 控制台 http://127.0.0.1:7788（只监听本机）

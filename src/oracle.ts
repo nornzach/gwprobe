@@ -14,6 +14,7 @@ import type {
   Exchange,
   Expect,
   Finding,
+  FindingCode,
   Label,
   MockJournalEntry,
   Obj,
@@ -26,7 +27,14 @@ import type {
 import { flattenLeaves, getPath, getPathAll, idClass, isObj, mean, shapeOf, stableStringify, truncate, tryJson } from "./util.ts";
 import { requestIssues } from "./wire_contracts.ts";
 
-type Add = (label: Label, severity: Severity, message: string, extra?: { turn?: number; evidence?: unknown; tier?: EvidenceTier }) => void;
+type Add = (label: Label, severity: Severity, message: string, extra?: { turn?: number; evidence?: unknown; tier?: EvidenceTier; code?: FindingCode }) => void;
+export type OracleCheck = (probe: Probe, run: ProbeRun, baseline?: ProbeRun | null) => Finding[];
+const CUSTOM_ORACLE_CHECKS: Record<string, OracleCheck> = {};
+
+/** 注册自定义预言机检查（可供 packs 的 plugin.mjs 使用） */
+export function registerOracleCheck(name: string, fn: OracleCheck): void {
+  CUSTOM_ORACLE_CHECKS[name] = fn;
+}
 
 const SEV: Severity[] = ["S1", "S2", "S3", "S4"];
 const capS3 = (s: Severity): Severity => (s === "S1" || s === "S2" ? "S3" : s);
@@ -111,7 +119,10 @@ export function evaluate(probe: Probe, run: ProbeRun, baseline?: ProbeRun | null
     if (baseline && baseline.outcome && baseline.outcome !== run.outcome) addBase("ENUM_REMAPPED", "S3", `outcome "${run.outcome}", baseline "${baseline.outcome}"`);
   }
   if (probe.oracle.includes("timing")) timingChecks(run, baseline, addBehav);
-  if (run.mock) mockChecks(probe, run, addDet);
+  if (run.mock || run.journal_error) mockChecks(probe, run, addDet);
+  for (const fn of Object.values(CUSTOM_ORACLE_CHECKS)) {
+    for (const f of fn(probe, run, baseline) ?? []) if (f) findings.push(f);
+  }
   // tolerate：探针明确接受的标签（例如观察性探针里上游本来就会拒绝某些取值）
   return dedupe(findings.filter((f) => !probe.tolerate?.includes(f.label)));
 }
@@ -198,6 +209,10 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
   if (ir.finish_raw === "error") {
     add("SEMANTIC_DEGRADED", "S2", "response terminated with finish_reason=error", { turn });
   }
+  if (ir.tool_calls.length > 0 && ((protocol === "openai_chat" && ir.finish_raw === "stop") || (protocol === "anthropic_messages" && ir.finish_raw === "end_turn"))) {
+    const expected = protocol === "openai_chat" ? "tool_calls" : "tool_use";
+    add("ENUM_REMAPPED", "S2", `response returned ${ir.tool_calls.length} tool call(s) but finish reason is "${ir.finish_raw}" instead of ${expected}`, { turn, code: "TOOL_FINISH_MISMATCH" });
+  }
   const wire = ARGUMENTS_WIRE_TYPE[protocol];
   const ids = new Set<string>();
   ir.tool_calls.forEach((tc, i) => {
@@ -232,7 +247,7 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
   // 推理内容明明返回了，usage 却报 0 个推理 token：计费字段被清零或没有透传（OpenRouter docs#296 同类）
   const rt = ir.usage?.completion_tokens_details?.reasoning_tokens ?? ir.usage?.output_tokens_details?.reasoning_tokens;
   if (typeof rt === "number" && rt === 0 && ir.reasoning_present && (ir.reasoning_chars ?? 0) >= 40) {
-    add("USAGE_ARITH", "S3", `${ir.reasoning_chars} chars of reasoning were returned but usage reports reasoning_tokens=0 (reasoning is billed/reported as zero)`, { turn });
+    add("USAGE_ARITH", "S3", `${ir.reasoning_chars} chars of reasoning were returned but usage reports reasoning_tokens=0 (reasoning is billed/reported as zero)`, { turn, code: "REASONING_TOKENS_ZERO" });
   }
 }
 
@@ -691,6 +706,10 @@ function shapeDiff(a: unknown, b: unknown, turn: number, add: Add) {
 // ---------- 3. mock 上游日志 ----------
 
 function mockChecks(probe: Probe, run: ProbeRun, add: Add) {
+  if (run.journal_error) {
+    add("INCONCLUSIVE", "S4", `mock journal unavailable: ${run.journal_error}`, { tier: "deterministic", code: "JOURNAL_UNAVAILABLE", evidence: { journal_error: run.journal_error } });
+    return;
+  }
   const entries = run.mock ?? [];
   const shouldFail = probe.oracle.includes("should_fail");
   if (!entries.length && probe.mock_script && run.turns[0]?.ir.ok) {

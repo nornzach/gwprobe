@@ -24,7 +24,22 @@ export function verdictOf(o: TrialOutcome, rejectStatus: number[]): LimitTrial["
   return rejectStatus.includes(o.status) ? "reject" : "inconclusive";
 }
 
-export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise<TrialOutcome>): Promise<LimitResult> {
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise<TrialOutcome>, signal?: AbortSignal): Promise<LimitResult> {
   const name = spec.var ?? "n";
   const growth = Math.max(1.5, spec.growth ?? 2);
   const maxTrials = spec.max_trials ?? 24;
@@ -37,6 +52,7 @@ export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise
 
   let ignored = false;
   const probe = async (n: number): Promise<LimitTrial["verdict"]> => {
+    if (signal?.aborted) return "inconclusive";
     const hit = cache.get(n);
     if (hit) return hit;
     let o = await trial(n);
@@ -48,7 +64,9 @@ export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise
     let v = verdictOf(o, rejectStatus);
     // 限流 / 连接被重置 / 超时：退避后最多再试两次。大请求体并发时偶发的网络错误不能被当成"边界"
     for (let attempt = 1; v === "inconclusive" && attempt <= 2; attempt++) {
-      await new Promise((r) => setTimeout(r, spec.retry_delay_ms ?? 400 * attempt));
+      if (signal?.aborted) break;
+      await sleepAbortable(spec.retry_delay_ms ?? 400 * attempt, signal);
+      if (signal?.aborted) break;
       o = await trial(n);
       v = verdictOf(o, rejectStatus);
     }
@@ -63,7 +81,7 @@ export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise
     return v;
   };
   const done = (r: Omit<LimitResult, "var" | "trials">): LimitResult => ({ var: name, trials, reject_message: rejectMessage, reject_status: rejectStatusSeen, ...(ignored ? { ignored: true } : {}), ...r });
-  const room = () => trials.length < maxTrials;
+  const room = () => trials.length < maxTrials && !signal?.aborted;
 
   let lo: number | undefined;
   let hi: number | undefined;

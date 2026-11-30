@@ -47,7 +47,8 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Gateway) as gateway:
         ["node", "/eval/run_eval.mjs", "--summary-json", "--agents", job["agent"], "--scenarios", job["scenario"], "--levels", level, "--timeout", "180", "--label", "desktop"],
         user="node", group="node", env=env, capture_output=True, text=True,
     )
-    if result.returncode or not result.stdout.strip():
-        print("GWPROBE_ERROR " + json.dumps(result.stderr[-2000:]), flush=True)
+    stdout = result.stdout.strip()
+    if stdout.startswith("{"):
+        print("GWPROBE_RESULT " + stdout, flush=True)
     else:
-        print("GWPROBE_RESULT " + result.stdout.strip(), flush=True)
+        print("GWPROBE_ERROR " + json.dumps(result.stderr[-2000:]), flush=True)

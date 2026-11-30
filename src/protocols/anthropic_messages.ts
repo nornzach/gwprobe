@@ -182,11 +182,22 @@ export const anthropicMessages: Adapter = {
             v.push(`content_block_delta for unopened block ${i}`);
             break;
           }
-          if (dt === "text_delta") b.text = (b.text ?? "") + (d.delta.text ?? "");
-          else if (dt === "input_json_delta") partial.set(i, (partial.get(i) ?? "") + (d.delta.partial_json ?? ""));
-          else if (dt === "thinking_delta") b.thinking = (b.thinking ?? "") + (d.delta.thinking ?? "");
-          else if (dt === "signature_delta") b.signature = (b.signature ?? "") + (d.delta.signature ?? "");
-          else if (dt === "citations_delta") (b.citations ??= []).push(d.delta.citation);
+          if (dt === "text_delta") {
+            if (b.type !== "text") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
+            b.text = (b.text ?? "") + (d.delta.text ?? "");
+          } else if (dt === "input_json_delta") {
+            if (b.type !== "tool_use" && b.type !== "server_tool_use") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
+            partial.set(i, (partial.get(i) ?? "") + (d.delta.partial_json ?? ""));
+          } else if (dt === "thinking_delta") {
+            if (b.type !== "thinking") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
+            b.thinking = (b.thinking ?? "") + (d.delta.thinking ?? "");
+          } else if (dt === "signature_delta") {
+            if (b.type !== "thinking") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
+            b.signature = (b.signature ?? "") + (d.delta.signature ?? "");
+          } else if (dt === "citations_delta") {
+            if (b.type !== "text") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
+            (b.citations ??= []).push(d.delta.citation);
+          }
           break;
         }
         case "content_block_stop": {

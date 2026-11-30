@@ -20,20 +20,32 @@ export class SseParser {
   push(chunk: string): SseEvent[] {
     this.buf += chunk;
     const out: SseEvent[] = [];
-    let idx: number;
-    while ((idx = this.buf.indexOf("\n")) >= 0) {
-      let line = this.buf.slice(0, idx);
-      this.buf = this.buf.slice(idx + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      this.line(line, out);
+    let pos = 0;
+    while (pos < this.buf.length) {
+      const n = this.buf.indexOf("\n", pos);
+      const r = this.buf.indexOf("\r", pos);
+      if (n < 0 && r < 0) break;
+      const idx = n >= 0 && r >= 0 ? Math.min(n, r) : Math.max(n, r);
+      if (this.buf[idx] === "\r") {
+        // Wait for the next chunk when \r sits at the end of the buffer, in case \n follows.
+        if (idx + 1 >= this.buf.length) break;
+        const line = this.buf.slice(pos, idx);
+        pos = this.buf[idx + 1] === "\n" ? idx + 2 : idx + 1;
+        this.line(line, out);
+      } else {
+        const line = this.buf.slice(pos, idx);
+        pos = idx + 1;
+        this.line(line, out);
+      }
     }
+    this.buf = this.buf.slice(pos);
     return out;
   }
 
   end(): SseEvent[] {
     const out: SseEvent[] = [];
     if (this.buf.length) {
-      this.line(this.buf.replace(/\r$/, ""), out);
+      this.line(this.buf === "\r" ? "" : this.buf.replace(/\r$/, ""), out);
       this.buf = "";
     }
     this.dispatch(out);

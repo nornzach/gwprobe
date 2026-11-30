@@ -3,6 +3,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_recall:
+        description: "Run slow recall suite (npm run recall)"
+        type: boolean
+        default: true
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -17,3 +23,5 @@ jobs:
       - run: npm test
       # 检测器自检：mock 对 mock，任何发现都是检测器自己的误报
       - run: node src/cli.ts selfcheck --max-cost high
+      - if: github.event_name == 'workflow_dispatch' && inputs.run_recall
+        run: npm run recall

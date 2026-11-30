@@ -233,6 +233,15 @@ async function runDocker(evalDir: string, target: Target, agent: EvalAgent, scen
     return { output: stdout.trim(), relayPath: gateway.path };
   } catch (error) {
     signal.throwIfAborted();
+    if (isObj(error) && typeof error.stdout === "string") {
+      const out = error.stdout.trim();
+      try {
+        const parsed = JSON.parse(out);
+        if (parsed?.agent === agent && parsed?.scenario === scenario && typeof parsed?.check?.pass === "boolean" && Array.isArray(parsed?.requests)) {
+          return { output: out, relayPath: gateway.path };
+        }
+      } catch {}
+    }
     throw new Error(isObj(error) && "code" in error ? "容器执行失败。请检查 Docker 日志和网关连通性" : String(error));
   } finally {
     gateway.close();

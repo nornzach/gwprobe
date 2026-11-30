@@ -58,14 +58,27 @@ const GRADE_RANK: Record<CompatibilityGrade, number> = {
   failed: 4,
 };
 
-const SEV_RANK: Record<Severity, number> = { S4: 2, S3: 3, S2: 4, S1: 5 };
+const SEV_RANK: Record<Severity, number> = { S4: 3, S3: 4, S2: 5, S1: 6 };
 
 function verdictRank(verdict: ProbeReview["verdict"] | undefined, sev?: Severity): number {
-  if (!verdict) return -1;
-  if (verdict === "pass" || verdict === "expected") return 0;
-  if (verdict === "optional" || verdict === "unverified") return 1;
-  if (verdict === "difference") return sev ? SEV_RANK[sev] : 3;
-  return 6; // access
+  switch (verdict) {
+    case undefined:
+    case "skipped":
+      return -1;
+    case "pass":
+    case "expected":
+      return 0;
+    case "observation":
+    case "optional":
+    case "unverified":
+      return 1;
+    case "setup":
+      return 2;
+    case "difference":
+      return sev ? SEV_RANK[sev] : 4;
+    case "access":
+      return 7;
+  }
 }
 
 function worstOf(fs: Finding[]): Severity | undefined {
@@ -214,7 +227,15 @@ export function diffReports(before: ReportData, after: ReportData): ReportDiff {
         after_severity: a.severity,
         summary: a.summary.slice(0, 160),
       });
-    } else if (ra < rb && (b.verdict === "difference" || b.verdict === "access")) {
+    } else if (
+      ra < rb
+      && (
+        b.verdict === "difference"
+        || b.verdict === "access"
+        || ((b.verdict === "observation" || b.verdict === "unverified" || b.verdict === "setup")
+          && (a.verdict === "pass" || a.verdict === "expected"))
+      )
+    ) {
       fixed_probes.push({
         route: a.route,
         probe_id: a.probe_id,

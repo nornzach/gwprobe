@@ -201,9 +201,11 @@ async function cmdMock() {
 async function cmdSelfcheck() {
   const data = await runSelfcheck(selectProbes(), protocolFilter(), progress);
   finish(data, values.out ?? join("out", `selfcheck-${stamp()}`));
-  const real = data.findings.filter((f) => f.label !== "INCONCLUSIVE");
-  err(real.length ? `\n自检失败：${real.length} 条假阳性` : "\n自检通过：零发现");
-  if (real.length) process.exitCode = 1;
+  const confirmed = [...confirmedFindings(data)];
+  const rawReal = data.findings.filter((f) => f.label !== "INCONCLUSIVE");
+  const bad = confirmed.length > 0 || rawReal.length > 0;
+  err(bad ? `\n自检失败：${confirmed.length} 条确认差异，${rawReal.length} 条原始非 INCONCLUSIVE 发现` : "\n自检通过：零发现");
+  if (bad) process.exitCode = 1;
 }
 
 async function cmdUi() {

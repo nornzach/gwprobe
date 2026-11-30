@@ -1,7 +1,9 @@
 // Web 控制台后端：写操作保护、目标保存（key 不回显）、自检任务全流程。
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -315,16 +317,30 @@ test("stored reports gate compatibility on generation and keep expected rejectio
   }
 });
 
-test("ui app.js passes syntax check and is served cleanly", async () => {
-  const appJsPath = fileURLToPath(new URL("../src/ui/app.js", import.meta.url));
-  execFileSync(process.execPath, ["--check", appJsPath], { stdio: "pipe" });
-  const r = await fetch(`${ui.url}/app.js`);
-  assert.equal(r.status, 200);
-  const ct = r.headers.get("content-type") ?? "";
-  assert.ok(ct.includes("javascript"), `unexpected content-type: ${ct}`);
-  const body = await r.text();
-  assert.equal(body, readFileSync(appJsPath, "utf8"));
-  assert.ok(body.length > 0);
+test("ui app.js, ui_utils.js, and ui_targets.js pass syntax check and are served cleanly", async () => {
+  for (const name of ["app.js", "ui_utils.js", "ui_targets.js"]) {
+    const filePath = fileURLToPath(new URL(`../src/ui/${name}`, import.meta.url));
+    execFileSync(process.execPath, ["--check", filePath], { stdio: "pipe" });
+    const r = await fetch(`${ui.url}/${name}`);
+    assert.equal(r.status, 200);
+    const ct = r.headers.get("content-type") ?? "";
+    assert.ok(ct.includes("javascript"), `${name} unexpected content-type: ${ct}`);
+    const body = await r.text();
+    assert.equal(body, readFileSync(filePath, "utf8"));
+    assert.ok(body.length > 0);
+  }
+});
+
+test("listReports reads meta.json index without parsing results.json when meta.json is present", async () => {
+  const reportDir = join(dir, "out", "indexed-report");
+  mkdirSync(reportDir, { recursive: true });
+  writeFileSync(join(reportDir, "meta.json"), JSON.stringify({ started: "2099-01-01T00:00:00Z", finished: "2099-01-01T00:00:01Z", targets: ["meta-target"], runs: 42 }));
+  writeFileSync(join(reportDir, "results.json"), "{invalid-json-not-read-by-list");
+  const list = (await (await fetch(`${ui.url}/api/reports`)).json()) as any[];
+  const hit = list.find((x) => x.name === "indexed-report");
+  assert.ok(hit);
+  assert.deepEqual(hit.targets, ["meta-target"]);
+  assert.equal(hit.runs, 42);
 });
 
 test("ui enforces Origin check, body size cap, and security headers", async () => {
@@ -341,4 +357,45 @@ test("ui enforces Origin check, body size cap, and security headers", async () =
     body: JSON.stringify({ base_url: "http://127.0.0.1:9", padding: "x".repeat(2 * 1024 * 1024 + 64) }),
   });
   assert.equal(huge.status, 413);
+});
+
+test("ui rejects SAFE_NAME path traversal on baseline/report endpoints and bounds probe-models upstream response", async () => {
+  const rBaselineTraversal = await fetch(`${ui.url}/api/reports/valid-report/baseline`, {
+    method: "POST",
+    headers: H,
+    body: JSON.stringify({ target: "gw", name: ".." }),
+  });
+  assert.equal(rBaselineTraversal.status, 400);
+  assert.equal(existsSync(join(dir, "index.json")), false);
+
+  const rDotTraversal = await fetch(`${ui.url}/api/reports/.hidden`, { headers: H });
+  assert.equal(rDotTraversal.status, 400);
+
+  const rJobBaseline = await fetch(`${ui.url}/api/jobs`, {
+    method: "POST",
+    headers: H,
+    body: JSON.stringify({ kind: "run", targets: ["demo"], protocols: ["openai_chat"], probes: ["M1-models"], baseline_dir: ".." }),
+  });
+  assert.equal(rJobBaseline.status, 400);
+
+  const bigModelServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(`{"data":[{"id":"${"a".repeat(2 * 1024 * 1024 + 1024)}"}]}`);
+  });
+  await new Promise<void>((ok) => bigModelServer.listen(0, "127.0.0.1", ok));
+  const port = (bigModelServer.address() as AddressInfo).port;
+  try {
+    const res = await fetch(`${ui.url}/api/probe-models`, {
+      method: "POST",
+      headers: H,
+      body: JSON.stringify({ base_url: `http://127.0.0.1:${port}`, protocol: "openai_chat" }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as any;
+    assert.equal(body.ok, false);
+    assert.match(body.error, /2 MiB/);
+  } finally {
+    bigModelServer.close();
+    bigModelServer.closeAllConnections();
+  }
 });

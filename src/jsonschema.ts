@@ -26,7 +26,8 @@ function resolveRef(ref: string, root: Obj): Obj | undefined {
 export function validate(value: unknown, schema: unknown, root: Obj = schema as Obj, path = "$", depth = 0): string[] {
   if (schema === true || schema === undefined) return [];
   if (schema === false) return [`${path}: schema is false`];
-  if (!isObj(schema) || depth > 40) return [];
+  if (!isObj(schema)) return [`${path}: invalid schema (expected object)`];
+  if (depth > 40) return [`${path}: schema nesting depth exceeded limit (40)`];
   const errs: string[] = [];
   const s = schema;
   if (typeof s.$ref === "string") {

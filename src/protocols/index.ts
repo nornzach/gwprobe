@@ -1,3 +1,4 @@
+import { mapProtocols } from "../protocol_registry.ts";
 import type { Protocol } from "../types.ts";
 import { anthropicMessages } from "./anthropic_messages.ts";
 import type { Adapter } from "./common.ts";
@@ -13,20 +14,10 @@ export const ADAPTERS: Record<Protocol, Adapter> = {
 };
 
 /** 每个入站协议"应该"返回的错误信封 */
-export const EXPECTED_ENVELOPE: Record<Protocol, string> = {
-  openai_chat: "openai",
-  anthropic_messages: "anthropic",
-  openai_responses: "openai",
-  gemini_generate: "google",
-};
+export const EXPECTED_ENVELOPE: Record<Protocol, string> = mapProtocols((_, m) => m.envelope);
 
 /** wire 上工具参数的规定类型 */
-export const ARGUMENTS_WIRE_TYPE: Record<Protocol, string> = {
-  openai_chat: "string",
-  anthropic_messages: "object",
-  openai_responses: "string",
-  gemini_generate: "object",
-};
+export const ARGUMENTS_WIRE_TYPE: Record<Protocol, string> = mapProtocols((_, m) => m.argumentsWireType);
 
 /** 请求体里是否要求流式（Gemini 的流式不在 body 里，用内部标记 __stream） */
 export function wantsStream(body: Record<string, any>): boolean {

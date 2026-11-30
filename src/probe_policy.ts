@@ -1,6 +1,7 @@
 import { walkSchema } from "./schema_rules.ts";
 import type { Expect, Obj, Probe, ProbeRun, Protocol } from "./types.ts";
 import { isObj } from "./util.ts";
+import { PARAM_LIMITS, PROTOCOL_EFFORTS } from "./wire_catalog.ts";
 import { errorIssues } from "./wire_contracts.ts";
 
 export const schemaDoc = (q: Protocol) => q === "anthropic_messages" ? "https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations" : q === "gemini_generate" ? "https://ai.google.dev/gemini-api/docs/structured-output#json-schema" : "https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas";
@@ -102,8 +103,8 @@ export function inputRule(p: Probe | undefined, q: Protocol, b: Obj, headers?: R
   }
   const effort = q === "anthropic_messages" ? b.output_config?.effort : q === "openai_chat" ? b.reasoning_effort : q === "openai_responses" ? b.reasoning?.effort : undefined;
   if (effort != null) {
-    const allowed = q === "anthropic_messages" ? ["low", "medium", "high", "xhigh", "max"] : ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-    if (!allowed.includes(effort)) return { scope: "outside", detail: `实发推理强度不在原生枚举 ${allowed.join("、")} 中。模型还可以只支持其中一部分。`, source: q === "anthropic_messages" ? "https://platform.claude.com/docs/en/build-with-claude/effort" : "https://developers.openai.com/api/docs/guides/reasoning" };
+    const allowed = q === "anthropic_messages" ? PROTOCOL_EFFORTS.anthropic_messages : PROTOCOL_EFFORTS.openai_chat;
+    if (!(allowed as readonly string[]).includes(effort)) return { scope: "outside", detail: `实发推理强度不在原生枚举 ${allowed.join("、")} 中。模型还可以只支持其中一部分。`, source: q === "anthropic_messages" ? "https://platform.claude.com/docs/en/build-with-claude/effort" : "https://developers.openai.com/api/docs/guides/reasoning" };
   }
   if (q === "openai_responses") {
     const unknown = Object.hasOwn(b, "client_metadata") ? "client_metadata" : isObj(b.stream_options) && Object.hasOwn(b.stream_options, "summary_delivery") ? "stream_options.summary_delivery" : isObj(b.stream_options) && Object.hasOwn(b.stream_options, "include_usage") ? "stream_options.include_usage" : undefined;
@@ -120,33 +121,33 @@ export function inputRule(p: Probe | undefined, q: Protocol, b: Obj, headers?: R
   }
   const temp = q === "gemini_generate" ? gc?.temperature : b.temperature;
   if (typeof temp === "number" && Number.isFinite(temp)) {
-    const maxTemp = q === "anthropic_messages" ? 1 : 2;
+    const maxTemp = PARAM_LIMITS.temperatureMax[q];
     if (temp < 0 || temp > maxTemp) return { scope: "outside", detail: `实发 temperature=${temp} 超出该协议原生范围 [0, ${maxTemp}]。按规范应拒绝，放行属于宽松或参数被改写。`, source: toolDoc(q) };
   }
   const topP = q === "gemini_generate" ? gc?.topP : b.top_p;
-  if (typeof topP === "number" && Number.isFinite(topP) && (topP < 0 || topP > 1)) {
+  if (typeof topP === "number" && Number.isFinite(topP) && (topP < PARAM_LIMITS.topP[0] || topP > PARAM_LIMITS.topP[1])) {
     return { scope: "outside", detail: `实发 top_p=${topP} 超出原生范围 [0, 1]。按规范应拒绝。`, source: toolDoc(q) };
   }
   const topK = q === "gemini_generate" ? gc?.topK : b.top_k;
-  if ((q === "anthropic_messages" || q === "gemini_generate") && typeof topK === "number" && Number.isFinite(topK) && (!Number.isInteger(topK) || topK < 1)) {
+  if ((q === "anthropic_messages" || q === "gemini_generate") && typeof topK === "number" && Number.isFinite(topK) && (!Number.isInteger(topK) || topK < PARAM_LIMITS.topKMin)) {
     return { scope: "outside", detail: `实发 top_k=${topK} 不是有效的正整数（需 ≥ 1）。按规范应拒绝。`, source: toolDoc(q) };
   }
   const pp = q === "gemini_generate" ? gc?.presencePenalty : b.presence_penalty;
-  if ((q === "openai_chat" || q === "gemini_generate") && typeof pp === "number" && Number.isFinite(pp) && (pp < -2 || pp > 2)) {
+  if ((q === "openai_chat" || q === "gemini_generate") && typeof pp === "number" && Number.isFinite(pp) && (pp < PARAM_LIMITS.penalty[0] || pp > PARAM_LIMITS.penalty[1])) {
     return { scope: "outside", detail: `实发 presence_penalty=${pp} 超出原生范围 [-2, 2]。按规范应拒绝。`, source: toolDoc(q) };
   }
   const fp = q === "gemini_generate" ? gc?.frequencyPenalty : b.frequency_penalty;
-  if ((q === "openai_chat" || q === "gemini_generate") && typeof fp === "number" && Number.isFinite(fp) && (fp < -2 || fp > 2)) {
+  if ((q === "openai_chat" || q === "gemini_generate") && typeof fp === "number" && Number.isFinite(fp) && (fp < PARAM_LIMITS.penalty[0] || fp > PARAM_LIMITS.penalty[1])) {
     return { scope: "outside", detail: `实发 frequency_penalty=${fp} 超出原生范围 [-2, 2]。按规范应拒绝。`, source: toolDoc(q) };
   }
-  if (q === "openai_chat" && Array.isArray(b.stop) && b.stop.length > 4) {
-    return { scope: "outside", detail: `OpenAI Chat 的 stop 数组最多 4 个序列，本例实发 ${b.stop.length} 个。按规范应拒绝。`, source: "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create" };
+  if (q === "openai_chat" && Array.isArray(b.stop) && b.stop.length > PARAM_LIMITS.stopMax.openai_chat) {
+    return { scope: "outside", detail: `OpenAI Chat 的 stop 数组最多 ${PARAM_LIMITS.stopMax.openai_chat} 个序列，本例实发 ${b.stop.length} 个。按规范应拒绝。`, source: "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create" };
   }
-  if (q === "gemini_generate" && Array.isArray(gc?.stopSequences) && gc.stopSequences.length > 5) {
-    return { scope: "outside", detail: `Gemini 的 stopSequences 最多 5 个序列，本例实发 ${gc.stopSequences.length} 个。按规范应拒绝。`, source: "https://ai.google.dev/api-reference/generate-content/generate-content" };
+  if (q === "gemini_generate" && Array.isArray(gc?.stopSequences) && gc.stopSequences.length > PARAM_LIMITS.stopMax.gemini_generate) {
+    return { scope: "outside", detail: `Gemini 的 stopSequences 最多 ${PARAM_LIMITS.stopMax.gemini_generate} 个序列，本例实发 ${gc.stopSequences.length} 个。按规范应拒绝。`, source: "https://ai.google.dev/api-reference/generate-content/generate-content" };
   }
-  if (q === "anthropic_messages" && (JSON.stringify([b.system, b.tools, b.messages]).match(/"cache_control"/g) ?? []).length > 4) {
-    return { scope: "outside", detail: "Anthropic Messages 单次请求最多允许 4 个 cache_control 断点，超出应返回 HTTP 400。", source: "https://platform.claude.com/docs/en/build-with-claude/prompt-caching" };
+  if (q === "anthropic_messages" && (JSON.stringify([b.system, b.tools, b.messages]).match(/"cache_control"/g) ?? []).length > PARAM_LIMITS.cacheControlMax) {
+    return { scope: "outside", detail: `Anthropic Messages 单次请求最多允许 ${PARAM_LIMITS.cacheControlMax} 个 cache_control 断点，超出应返回 HTTP 400。`, source: "https://platform.claude.com/docs/en/build-with-claude/prompt-caching" };
   }
   return undefined;
 }

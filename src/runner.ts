@@ -51,7 +51,7 @@ function injectMarkerIntoWire(body: Obj, marker: string): void {
   }
 }
 
-async function runScenario(probe: Probe, target: Target, protocol: Protocol, model: string, runId: string, flipStream = false): Promise<ScenarioResult> {
+async function runScenario(probe: Probe, target: Target, protocol: Protocol, model: string, runId: string, flipStream = false, signal?: AbortSignal): Promise<ScenarioResult> {
   const adapter = ADAPTERS[protocol];
   const notes: string[] = [];
   const called: string[] = [];
@@ -70,7 +70,7 @@ async function runScenario(probe: Probe, target: Target, protocol: Protocol, mod
   for (const field of probe.omit?.[protocol] ?? []) delete body[field];
   if (target.upstream_mock && probe.mock_script && !JSON.stringify(body).includes(mockMarker(probe.mock_script, runId))) injectMarkerIntoWire(body, mockMarker(probe.mock_script, runId));
   const rawHeaders = probe.raw?.headers ? Object.fromEntries(Object.entries(probe.raw.headers).filter(([k, v]) => v !== "***" && !/^(host|content-length|connection|accept-encoding|x-stainless-|authorization|x-api-key)/i.test(k))) : undefined;
-  const sendOpts = { invalidAuth: probe.auth === "invalid", headers: { ...(rawHeaders ?? {}), ...(probe.headers?.[protocol] ?? {}) }, path: probe.path?.[protocol] ?? (probe.raw?.path ? `+${probe.raw.path.includes("?") ? "?" + probe.raw.path.split("?")[1] : ""}` : undefined) };
+  const sendOpts = { invalidAuth: probe.auth === "invalid", headers: { ...(rawHeaders ?? {}), ...(probe.headers?.[protocol] ?? {}) }, path: probe.path?.[protocol] ?? (probe.raw?.path ? `+${probe.raw.path.includes("?") ? "?" + probe.raw.path.split("?")[1] : ""}` : undefined), signal };
 
   const turns: Turn[] = [];
   const sent: Obj[] = [];
@@ -94,7 +94,7 @@ async function runScenario(probe: Probe, target: Target, protocol: Protocol, mod
     let cur = body;
     let mutate = agent.mutate;
     for (const t of ir.tool_calls) if (t.name) called.push(t.name);
-    while (turns.length < maxTurns && ir.ok) {
+    while (turns.length < maxTurns && ir.ok && !signal?.aborted) {
       if (ir.tool_calls.length || (protocol === "anthropic_messages" && ir.finish === "pause")) {
         const next = adapter.nextTurn(cur, ir, resolver, { mutate, reverse: agent.reverse_results, chain: agent.chain, reasoning_replay: agent.reasoning_replay, tool_result_name: agent.tool_result_name, tool_output: agent.tool_output });
         if (mutate && !next.applied) notes.push(`mutation "${mutate}" not applicable: turn ${turns.length} carried no signature`);
@@ -151,7 +151,7 @@ export function materialize(probe: Probe, vars: Obj): Probe {
 }
 
 /** 通用 HTTP 探针：一次往返，不假设是"生成"请求 */
-async function runHttp(probe: Probe, target: Target, protocol: Protocol, model: string): Promise<{ turns: Turn[]; sent: Obj[] }> {
+async function runHttp(probe: Probe, target: Target, protocol: Protocol, model: string, signal?: AbortSignal): Promise<{ turns: Turn[]; sent: Obj[] }> {
   const h = probe.http!;
   const adapter = ADAPTERS[protocol];
   const method = h.method ?? "GET";
@@ -163,6 +163,7 @@ async function runHttp(probe: Probe, target: Target, protocol: Protocol, model: 
     noBody: !h.body || method === "GET" || method === "DELETE" || method === "OPTIONS",
     noAuth: h.no_auth,
     invalidAuth: probe.auth === "invalid",
+    signal,
   });
   return { turns: [{ exchange: ex, ir: genericIR(adapter, ex) }], sent: [body] };
 }
@@ -196,16 +197,16 @@ function verifies(kind: NonNullable<Probe["limit"]>["verify"], ir: ResponseIR, p
 }
 
 /** 边界搜索：每次试验展开一个具体探针并执行；证据只保留"最大通过"与"最小被拒"两次往返 */
-async function runLimit(probe: Probe, target: Target, protocol: Protocol, model: string, runId: string): Promise<{ turns: Turn[]; sent: Obj[]; limit: LimitResult }> {
+async function runLimit(probe: Probe, target: Target, protocol: Protocol, model: string, runId: string, signal?: AbortSignal): Promise<{ turns: Turn[]; sent: Obj[]; limit: LimitResult }> {
   const spec = probe.limit!;
   const vname = spec.var ?? "n";
   let ok: { n: number; sc: ScenarioResult } | undefined;
   let bad: { n: number; sc: ScenarioResult } | undefined;
   const limit = await searchLimit(spec, async (n) => {
     const concrete = materialize(probe, { [vname]: n });
-    let sc = await runScenario(concrete, target, protocol, model, runId);
+    let sc = await runScenario(concrete, target, protocol, model, runId, false, signal);
     // 模型偶尔会"选择不调用工具"：verify 没过时再试一次，两次都没过才算功能被忽略
-    if (spec.verify && sc.turns.at(-1)?.ir.ok && !verifies(spec.verify, sc.turns.at(-1)!.ir, concrete)) sc = await runScenario(concrete, target, protocol, model, runId);
+    if (!signal?.aborted && spec.verify && sc.turns.at(-1)?.ir.ok && !verifies(spec.verify, sc.turns.at(-1)!.ir, concrete)) sc = await runScenario(concrete, target, protocol, model, runId, false, signal);
     const t = sc.turns.at(-1);
     if (!t) return { status: 0, ok: false, message: "no response" };
     const message = t.ir.error?.message ?? t.exchange.error ?? (t.ir.ok ? undefined : t.exchange.raw.slice(0, 300));
@@ -219,7 +220,7 @@ async function runLimit(probe: Probe, target: Target, protocol: Protocol, model:
       if (!bad || n < bad.n) bad = { n, sc };
     }
     return { status: t.ir.status, ok: t.ir.ok, message };
-  });
+  }, signal);
   const pick = [ok, bad].filter((x): x is { n: number; sc: ScenarioResult } => !!x);
   // 证据里的请求体也可能很大（几千个工具、噪声图）：只留占位，复现靠探针本身
   const turns = pick.map((x) => {
@@ -236,7 +237,7 @@ export function probeSkipReason(probe: Probe, target: Target, protocol: Protocol
   if (probe.mock_only && !target.upstream_mock) return "mock-only probe (target has no mock upstream)";
 }
 
-export async function runProbe(probe: Probe, target: Target, protocol: Protocol): Promise<ProbeRun> {
+export async function runProbe(probe: Probe, target: Target, protocol: Protocol, signal?: AbortSignal): Promise<ProbeRun> {
   const run: ProbeRun = {
     run_id: randHex(6),
     probe_id: probe.id,
@@ -249,21 +250,23 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
   };
   const skipped = probeSkipReason(probe, target, protocol);
   if (skipped) return { ...run, skipped };
+  if (signal?.aborted) return { ...run, skipped: "cancelled" };
 
   if (probe.http || probe.limit) {
     if (probe.http) {
-      const r = await runHttp(probe, target, protocol, run.model!);
+      const r = await runHttp(probe, target, protocol, run.model!, signal);
       run.turns = r.turns;
       run.sent_bodies = r.sent;
     } else {
-      const r = await withLimitLock(target.name, () => runLimit(probe, target, protocol, run.model!, run.run_id));
+      const r = await withLimitLock(target.name, () => runLimit(probe, target, protocol, run.model!, run.run_id, signal));
       run.turns = r.turns;
       run.sent_bodies = r.sent;
       run.limit = r.limit;
     }
     // 边界搜索会发几十次请求：mock 日志按 run 聚合，全部拉回来既没意义又会撑爆结果文件
-    if (target.upstream_mock && !probe.limit) {
-      const j = await fetchJournal(target.upstream_mock.journal_url, run.run_id);
+    const journalUrl = target.upstream_mock?.journal_url;
+    if (journalUrl && !probe.limit && !signal?.aborted) {
+      const j = await fetchJournal(journalUrl, run.run_id, signal);
       run.mock = j.entries;
       if (j.error) {
         run.journal_error = j.error;
@@ -281,16 +284,25 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
     // 缓存 / 计费稳定性审计：必须顺序发送同一请求，并发的请求谈不上命中缓存
     results = [];
     for (let i = 0; i < k; i++) {
-      if (i > 0 && probe.sequential_ms > 0 && !target.upstream_mock) await new Promise((ok) => setTimeout(ok, probe.sequential_ms));
-      results.push(await runScenario(probe, target, protocol, run.model!, run.run_id));
+      if (signal?.aborted) break;
+      if (i > 0 && probe.sequential_ms > 0 && !target.upstream_mock) {
+        await new Promise<void>((ok) => {
+          const onAbort = () => { clearTimeout(t); ok(); };
+          const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); ok(); }, probe.sequential_ms);
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        if (signal?.aborted) break;
+      }
+      results.push(await runScenario(probe, target, protocol, run.model!, run.run_id, false, signal));
     }
+    if (!results.length) return { ...run, skipped: "cancelled" };
   } else {
-    results = await Promise.all(Array.from({ length: k }, (_, i) => runScenario(probe, target, protocol, run.model!, i === 0 ? run.run_id : `${run.run_id}s${i}`)));
+    results = await Promise.all(Array.from({ length: k }, (_, i) => runScenario(probe, target, protocol, run.model!, i === 0 ? run.run_id : `${run.run_id}s${i}`, false, signal)));
   }
   const [first, ...initialRest] = results;
   let rest = initialRest;
-  if (k === 1 && !target.upstream_mock && !probe.raw && probe.sequential_ms === undefined && needsBehavioralResample(probe, protocol, first)) {
-    rest = await Promise.all([1, 2].map((i) => runScenario(probe, target, protocol, run.model!, `${run.run_id}r${i}`)));
+  if (!signal?.aborted && k === 1 && !target.upstream_mock && !probe.raw && probe.sequential_ms === undefined && needsBehavioralResample(probe, protocol, first)) {
+    rest = await Promise.all([1, 2].map((i) => runScenario(probe, target, protocol, run.model!, `${run.run_id}r${i}`, false, signal)));
     first.notes.push("auto_resampled_on_behavioral_miss");
   }
   run.turns = first.turns;
@@ -308,23 +320,24 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
   }
   run.outcome = classify(probe, [first, ...rest].map((r) => r.turns.map((t) => t.ir)));
   const extraSampleIds = rest.map((_, idx) => `${run.run_id}${run.notes.includes("auto_resampled_on_behavioral_miss") ? `r${idx + 1}` : `s${idx + 1}`}`);
-  if (probe.twin) {
-    const t = await runScenario(probe, target, protocol, run.model!, `${run.run_id}t`, true);
+  if (!signal?.aborted && probe.twin) {
+    const t = await runScenario(probe, target, protocol, run.model!, `${run.run_id}t`, true, signal);
     run.twin = t.turns[0];
   }
-  if (target.upstream_mock) {
-    const mainJournal = await fetchJournal(target.upstream_mock.journal_url, run.run_id);
+  const journalUrl = target.upstream_mock?.journal_url;
+  if (journalUrl && !signal?.aborted) {
+    const mainJournal = await fetchJournal(journalUrl, run.run_id, signal);
     run.mock = mainJournal.entries;
     if (mainJournal.error) {
       run.journal_error = mainJournal.error;
       run.notes.push(`journal_error:${mainJournal.error}`);
     }
-    if (probe.twin) {
-      const twinJournal = await fetchJournal(target.upstream_mock.journal_url, `${run.run_id}t`);
+    if (probe.twin && !signal?.aborted) {
+      const twinJournal = await fetchJournal(journalUrl, `${run.run_id}t`, signal);
       if (twinJournal.entries.length) run.twin_mock = twinJournal.entries;
     }
-    if (extraSampleIds.length) {
-      const sampleJournals = await Promise.all(extraSampleIds.map((id) => fetchJournal(target.upstream_mock!.journal_url, id)));
+    if (extraSampleIds.length && !signal?.aborted) {
+      const sampleJournals = await Promise.all(extraSampleIds.map((id) => fetchJournal(journalUrl, id, signal)));
       if (sampleJournals.some((j) => j.entries.length)) run.sample_mocks = sampleJournals.map((j) => j.entries);
     }
   }
@@ -336,7 +349,11 @@ function needsBehavioralResample(probe: Probe, protocol: Protocol, first: Scenar
   if (!first.turns.length || first.turns.some((t) => !t.ir.ok)) return false;
   if (first.turns.some((t) => (t.ir.stream?.violations?.length ?? 0) > 0 || t.ir.tool_calls.some((tc) => !tc.arguments_valid))) return false;
   const e = { ...probe.expect, ...probe.expect_by_protocol?.[protocol] };
-  if (e.ok === false || e.schema_valid || e.json_text) return false;
+  if (
+    e.ok === false || e.schema_valid || e.schema_key_order || e.json_text
+    || e.cache_stable || e.usage_chunk || e.web_citations
+    || !!e.body_has?.length || !!e.body_matches || !!e.headers_has?.length || !!e.headers_equal
+  ) return false;
   const last = first.turns.at(-1)!.ir;
   if (first.incomplete) return true;
   if (e.tool_calls_min !== undefined && last.tool_calls.length < e.tool_calls_min) return true;
@@ -346,9 +363,10 @@ function needsBehavioralResample(probe: Probe, protocol: Protocol, first: Scenar
   return false;
 }
 
-async function fetchJournal(url: string, run: string): Promise<{ entries: MockJournalEntry[]; error?: string }> {
+async function fetchJournal(url: string, run: string, signal?: AbortSignal): Promise<{ entries: MockJournalEntry[]; error?: string }> {
   try {
-    const r = await fetch(`${url.replace(/\/+$/, "")}/_mock/journal?run=${run}`, { signal: AbortSignal.timeout(5000) });
+    const reqSignal = signal ? AbortSignal.any([AbortSignal.timeout(5000), signal]) : AbortSignal.timeout(5000);
+    const r = await fetch(`${url.replace(/\/+$/, "")}/_mock/journal?run=${run}`, { signal: reqSignal });
     if (!r.ok) return { entries: [], error: `HTTP ${r.status}` };
     return { entries: (await r.json()) as MockJournalEntry[] };
   } catch (e) {

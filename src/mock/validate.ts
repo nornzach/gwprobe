@@ -1,7 +1,7 @@
 // mock 作为"严格协议校验器"：按官方规则检查网关发来的上游请求。
 // error = 真实上游会 400 的问题；warn = 可疑但未证实会被拒。标 UNVERIFIED 的规则尚未实测。
 import { checkAnthropicStrict, checkOpenAIStrict, type Violation } from "../schema_rules.ts";
-import { PROTOCOL_ROLES } from "../wire_contracts.ts";
+import { ALL_EFFORTS, PARAM_LIMITS, PROTOCOL_EFFORTS, PROTOCOL_ROLES } from "../wire_catalog.ts";
 import type { Obj, Protocol } from "../types.ts";
 import { isObj } from "../util.ts";
 
@@ -36,7 +36,7 @@ export function validateRequest(protocol: Protocol, body: Obj): Violation[] {
   return out;
 }
 
-const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS: readonly string[] = ALL_EFFORTS;
 
 type Fn = (m: string) => void;
 type Pre = (vs: Violation[], p: string) => void;
@@ -63,11 +63,11 @@ function chat(b: Obj, E: Fn, W: Fn, pre: Pre) {
   if (typeof b.n === "number" && b.n < 1) E("n must be ≥ 1");
   if (typeof b.max_tokens === "number" && b.max_tokens < 1) E("max_tokens must be ≥ 1");
   if (typeof b.max_completion_tokens === "number" && b.max_completion_tokens < 1) E("max_completion_tokens must be ≥ 1");
-  if (typeof b.temperature === "number" && (b.temperature < 0 || b.temperature > 2)) E("temperature must be between 0 and 2");
-  if (typeof b.top_p === "number" && (b.top_p < 0 || b.top_p > 1)) E("top_p must be between 0 and 1");
-  if (typeof b.presence_penalty === "number" && (b.presence_penalty < -2 || b.presence_penalty > 2)) E("presence_penalty must be between -2 and 2");
-  if (typeof b.frequency_penalty === "number" && (b.frequency_penalty < -2 || b.frequency_penalty > 2)) E("frequency_penalty must be between -2 and 2");
-  if (Array.isArray(b.stop) && b.stop.length > 4) E("stop array may contain at most 4 sequences");
+  if (typeof b.temperature === "number" && (b.temperature < 0 || b.temperature > PARAM_LIMITS.temperatureMax.openai_chat)) E(`temperature must be between 0 and ${PARAM_LIMITS.temperatureMax.openai_chat}`);
+  if (typeof b.top_p === "number" && (b.top_p < PARAM_LIMITS.topP[0] || b.top_p > PARAM_LIMITS.topP[1])) E("top_p must be between 0 and 1");
+  if (typeof b.presence_penalty === "number" && (b.presence_penalty < PARAM_LIMITS.penalty[0] || b.presence_penalty > PARAM_LIMITS.penalty[1])) E("presence_penalty must be between -2 and 2");
+  if (typeof b.frequency_penalty === "number" && (b.frequency_penalty < PARAM_LIMITS.penalty[0] || b.frequency_penalty > PARAM_LIMITS.penalty[1])) E("frequency_penalty must be between -2 and 2");
+  if (Array.isArray(b.stop) && b.stop.length > PARAM_LIMITS.stopMax.openai_chat) E(`stop array may contain at most ${PARAM_LIMITS.stopMax.openai_chat} sequences`);
   if (b.max_tokens !== undefined && b.max_completion_tokens !== undefined) W("both max_tokens and max_completion_tokens are set");
   // tool 消息必须紧跟在带 tool_calls 的 assistant 之后，并逐一对应
   let pending = new Set<string>();
@@ -108,7 +108,7 @@ function anthropic(b: Obj, E: Fn, W: Fn, pre: Pre) {
   const schema = b.output_config?.format?.schema;
   if (schema) pre(checkAnthropicStrict(schema), "output_config.format.schema");
   const ccCount = (JSON.stringify([b.system, b.tools, b.messages]).match(/"cache_control"/g) ?? []).length;
-  if (ccCount > 4) E(`A maximum of 4 blocks with cache_control may be provided. Found ${ccCount}.`);
+  if (ccCount > PARAM_LIMITS.cacheControlMax) E(`A maximum of ${PARAM_LIMITS.cacheControlMax} blocks with cache_control may be provided. Found ${ccCount}.`);
   if (b.output_format) W("legacy output_format requires the structured-outputs-2025-11-13 beta header");
   if (isObj(b.tool_choice) && !["auto", "any", "tool", "none"].includes(b.tool_choice.type)) E(`tool_choice.type "${b.tool_choice.type}" is invalid`);
   if (isObj(b.tool_choice) && b.tool_choice.type === "none" && "disable_parallel_tool_use" in b.tool_choice) {
@@ -125,9 +125,9 @@ function anthropic(b: Obj, E: Fn, W: Fn, pre: Pre) {
     }
   }
   if (b.output_config?.effort !== undefined && !EFFORTS.includes(b.output_config.effort)) E(`output_config.effort: invalid value "${b.output_config.effort}"`);
-  if (typeof b.temperature === "number" && (b.temperature < 0 || b.temperature > 1)) E("temperature: Input should be less than or equal to 1");
-  if (typeof b.top_p === "number" && (b.top_p < 0 || b.top_p > 1)) E("top_p: Input should be between 0 and 1");
-  if (typeof b.top_k === "number" && (!Number.isInteger(b.top_k) || b.top_k < 1)) E("top_k: Input should be an integer greater than or equal to 1");
+  if (typeof b.temperature === "number" && (b.temperature < 0 || b.temperature > PARAM_LIMITS.temperatureMax.anthropic_messages)) E(`temperature: Input should be less than or equal to ${PARAM_LIMITS.temperatureMax.anthropic_messages}`);
+  if (typeof b.top_p === "number" && (b.top_p < PARAM_LIMITS.topP[0] || b.top_p > PARAM_LIMITS.topP[1])) E("top_p: Input should be between 0 and 1");
+  if (typeof b.top_k === "number" && (!Number.isInteger(b.top_k) || b.top_k < PARAM_LIMITS.topKMin)) E(`top_k: Input should be an integer greater than or equal to ${PARAM_LIMITS.topKMin}`);
   // tool_result 必须出现在紧随其后的 user 消息里，且排在最前
   msgs.forEach((m, i) => {
     if (m.role !== "assistant" || !Array.isArray(m.content)) return;
@@ -159,8 +159,8 @@ function responses(b: Obj, E: Fn, W: Fn, pre: Pre) {
   });
   if (b.reasoning?.effort !== undefined && !EFFORTS.includes(b.reasoning.effort)) E(`Invalid value: reasoning.effort "${b.reasoning.effort}"`);
   if (typeof b.max_output_tokens === "number" && b.max_output_tokens < 1) E("max_output_tokens must be ≥ 1");
-  if (typeof b.temperature === "number" && (b.temperature < 0 || b.temperature > 2)) E("temperature must be between 0 and 2");
-  if (typeof b.top_p === "number" && (b.top_p < 0 || b.top_p > 1)) E("top_p must be between 0 and 1");
+  if (typeof b.temperature === "number" && (b.temperature < 0 || b.temperature > PARAM_LIMITS.temperatureMax.openai_responses)) E(`temperature must be between 0 and ${PARAM_LIMITS.temperatureMax.openai_responses}`);
+  if (typeof b.top_p === "number" && (b.top_p < PARAM_LIMITS.topP[0] || b.top_p > PARAM_LIMITS.topP[1])) E("top_p must be between 0 and 1");
   const fmt = b.text?.format;
   if (isObj(fmt) && fmt.type === "json_schema" && fmt.strict === true) pre(checkOpenAIStrict(fmt.schema), "text.format");
   const input: Obj[] = Array.isArray(b.input) ? b.input : [];
@@ -200,17 +200,17 @@ function gemini(b: Obj, E: Fn, W: Fn, pre: Pre) {
   });
   const gc: Obj = b.generationConfig ?? {};
   if (typeof gc.maxOutputTokens === "number" && gc.maxOutputTokens < 1) E("generationConfig.maxOutputTokens must be >= 1");
-  if (typeof gc.temperature === "number" && (gc.temperature < 0 || gc.temperature > 2)) E("generationConfig.temperature must be between 0 and 2");
-  if (typeof gc.topP === "number" && (gc.topP < 0 || gc.topP > 1)) E("generationConfig.topP must be between 0 and 1");
-  if (typeof gc.topK === "number" && (!Number.isInteger(gc.topK) || gc.topK < 1)) E("generationConfig.topK must be an integer >= 1");
-  if (typeof gc.presencePenalty === "number" && (gc.presencePenalty < -2 || gc.presencePenalty > 2)) E("generationConfig.presencePenalty must be between -2 and 2");
-  if (typeof gc.frequencyPenalty === "number" && (gc.frequencyPenalty < -2 || gc.frequencyPenalty > 2)) E("generationConfig.frequencyPenalty must be between -2 and 2");
-  if (Array.isArray(gc.stopSequences) && gc.stopSequences.length > 5) E("generationConfig.stopSequences may contain at most 5 sequences");
+  if (typeof gc.temperature === "number" && (gc.temperature < 0 || gc.temperature > PARAM_LIMITS.temperatureMax.gemini_generate)) E(`generationConfig.temperature must be between 0 and ${PARAM_LIMITS.temperatureMax.gemini_generate}`);
+  if (typeof gc.topP === "number" && (gc.topP < PARAM_LIMITS.topP[0] || gc.topP > PARAM_LIMITS.topP[1])) E("generationConfig.topP must be between 0 and 1");
+  if (typeof gc.topK === "number" && (!Number.isInteger(gc.topK) || gc.topK < PARAM_LIMITS.topKMin)) E(`generationConfig.topK must be an integer >= ${PARAM_LIMITS.topKMin}`);
+  if (typeof gc.presencePenalty === "number" && (gc.presencePenalty < PARAM_LIMITS.penalty[0] || gc.presencePenalty > PARAM_LIMITS.penalty[1])) E("generationConfig.presencePenalty must be between -2 and 2");
+  if (typeof gc.frequencyPenalty === "number" && (gc.frequencyPenalty < PARAM_LIMITS.penalty[0] || gc.frequencyPenalty > PARAM_LIMITS.penalty[1])) E("generationConfig.frequencyPenalty must be between -2 and 2");
+  if (Array.isArray(gc.stopSequences) && gc.stopSequences.length > PARAM_LIMITS.stopMax.gemini_generate) E(`generationConfig.stopSequences may contain at most ${PARAM_LIMITS.stopMax.gemini_generate} sequences`);
   if (gc.responseSchema !== undefined && gc.responseJsonSchema !== undefined) E("responseSchema and responseJsonSchema are mutually exclusive");
   if (gc.responseJsonSchema !== undefined && gc.responseMimeType !== "application/json") E("responseJsonSchema requires responseMimeType application/json");
   const lvl = gc.thinkingConfig?.thinkingLevel;
   // discovery 文档的枚举是大写（MINIMAL…XHIGH）；SDK 示例里常见小写，两种都接受
-  if (lvl !== undefined && !["minimal", "low", "medium", "high", "xhigh"].includes(String(lvl).toLowerCase())) E(`generationConfig.thinkingConfig.thinkingLevel: invalid value "${lvl}"`);
+  if (lvl !== undefined && !(PROTOCOL_EFFORTS.gemini_generate as readonly string[]).includes(String(lvl).toLowerCase())) E(`generationConfig.thinkingConfig.thinkingLevel: invalid value "${lvl}"`);
   const mode = b.toolConfig?.functionCallingConfig?.mode;
   if (mode !== undefined && !["AUTO", "ANY", "NONE", "VALIDATED"].includes(mode)) E(`toolConfig.functionCallingConfig.mode: invalid value "${mode}"`);
   // functionResponse 必须紧跟含 functionCall 的 model 内容，且数量对得上

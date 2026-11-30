@@ -6,8 +6,17 @@
 //   声明  —— 探针 YAML 的 signals: 列表，指向 body 路径 / 头 / 错误消息 / 状态码；limit 探针的结果也会写成 limit.* 信号。
 //
 // 特征值只是"观察到了什么"；"这说明是谁"由 profiles.ts 里的档案规则判定，两者分开，所以新增来源不改这里。
+import { PROTOCOL_META } from "./protocol_registry.ts";
 import type { Exchange, Obj, Probe, ProbeRun, Protocol, SignalObs, SignalSpec, Turn } from "./types.ts";
 import { getPath, isObj } from "./util.ts";
+
+export type SignalExtractor = (probe: Probe, run: ProbeRun) => SignalObs[];
+const CUSTOM_EXTRACTORS: Record<string, SignalExtractor> = {};
+
+/** 注册自定义来源信号抽取器（可供 packs 的 plugin.mjs 使用） */
+export function registerSignalExtractor(name: string, fn: SignalExtractor): void {
+  CUSTOM_EXTRACTORS[name] = fn;
+}
 
 /** 把错误消息里每次都变的部分（请求 id、uuid、时间戳、行列号、长随机串）抹掉，保留措辞和数字（数字常常就是上限） */
 export function normalizeMessage(msg: string): string {
@@ -61,7 +70,7 @@ function bodyOf(ex: Exchange): unknown {
 /** 从一个往返里读 response id（各协议字段不同） */
 function responseId(p: Protocol, body: unknown): string | undefined {
   if (!isObj(body)) return undefined;
-  const id = p === "gemini_generate" ? body.responseId : body.id;
+  const id = body[PROTOCOL_META[p].responseIdField];
   return typeof id === "string" ? id : undefined;
 }
 
@@ -201,6 +210,9 @@ export function extractSignals(probe: Probe, run: ProbeRun): SignalObs[] {
     }
     out.push({ id: `${base}.bounded`, value: l.bounded, ...here });
     if (l.reject_message) out.push({ id: `${base}.reject_message`, value: normalizeMessage(l.reject_message), ...here });
+  }
+  for (const fn of Object.values(CUSTOM_EXTRACTORS)) {
+    for (const s of fn(probe, run) ?? []) if (s) out.push(s);
   }
   return out;
 }

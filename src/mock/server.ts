@@ -185,6 +185,20 @@ function approxTokens(body: unknown): number {
   return n + 7;
 }
 
+const MAX_JOURNAL = 20_000;
+const MAX_STATE = 5_000;
+function pushJournal(journal: MockJournalEntry[], entry: MockJournalEntry) {
+  journal.push(entry);
+  if (journal.length > MAX_JOURNAL) journal.splice(0, 2000);
+}
+function capSet<K, V>(map: Map<K, V>, key: K, value: V) {
+  map.set(key, value);
+  if (map.size > MAX_STATE) {
+    const first = map.keys().next().value;
+    if (first !== undefined) map.delete(first);
+  }
+}
+
 export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
   const journal: MockJournalEntry[] = [];
   const issued = new Map<string, Set<string>>();
@@ -233,7 +247,7 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
         if (!pb.ok || !isObj(pb.value)) return json(res, 400, errorBody("anthropic_messages", 400, "request body is not a JSON object"));
         if ("max_tokens" in pb.value) return json(res, 400, errorBody("anthropic_messages", 400, "max_tokens: Extra inputs are not permitted"));
         const cm = MOCK_MARKER_RE.exec(rawBody);
-        journal.push({ run: cm?.[2] ?? "unknown", script: cm?.[1] ?? "count_tokens", protocol: "anthropic_messages", path: url.pathname, turn: 1, headers: redactHeaders(req.headers), body: pb.value, violations: [], issued: [], emitted: [], status: 200, t: Date.now() });
+        pushJournal(journal, { run: cm?.[2] ?? "unknown", script: cm?.[1] ?? "count_tokens", protocol: "anthropic_messages", path: url.pathname, turn: 1, headers: redactHeaders(req.headers), body: pb.value, violations: [], issued: [], emitted: [], status: 200, t: Date.now() });
         const overhead = Array.isArray(pb.value.tools) && pb.value.tools.length ? 286 : 0;
         return json(res, 200, { input_tokens: Math.ceil(JSON.stringify({ ...pb.value, tools: undefined }).length / 4) + overhead + (Array.isArray(pb.value.tools) ? Math.ceil(JSON.stringify(pb.value.tools).length / 4) : 0) });
       }
@@ -266,7 +280,7 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
         status: 0,
         t: Date.now(),
       };
-      journal.push(entry);
+      pushJournal(journal, entry);
       const fail = (status: number, message: string, code?: string, headers: Record<string, string> = {}) => {
         entry.status = status;
         log(protocol, run, status, message);
@@ -336,11 +350,11 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
       if (inherited) r.input_tokens += inherited.tokens;
       if (protocol === "openai_responses") {
         r.response_id = `resp_${randHex(12)}`;
-        responses.set(r.response_id, { toolResults: summary.tool_result_count, script, run, tokens: r.input_tokens + r.output_tokens });
+        capSet(responses, r.response_id, { toolResults: summary.tool_result_count, script, run, tokens: r.input_tokens + r.output_tokens });
       }
-      lastInput.set(run, r.input_tokens);
+      capSet(lastInput, run, r.input_tokens);
       if (r.signature) {
-        if (!issued.has(run)) issued.set(run, new Set());
+        if (!issued.has(run)) capSet(issued, run, new Set());
         issued.get(run)!.add(r.signature);
         entry.issued.push(r.signature);
       }
@@ -363,7 +377,7 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
         }
       } else {
         const output = renderJson(protocol, r, model);
-        if (keepContent && entry.turn === 1) replayContent.set(keyForReplay, protocol === "gemini_generate" ? output.candidates[0].content.parts : output.content);
+        if (keepContent && entry.turn === 1) capSet(replayContent, keyForReplay, protocol === "gemini_generate" ? output.candidates[0].content.parts : output.content);
         json(res, 200, output);
       }
     } catch (e) {

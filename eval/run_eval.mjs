@@ -475,4 +475,4 @@ for (const a of agents) {
     }
   }
 }
-if (hasFailure && !A["summary-json"]) process.exitCode = 1;
+if (hasFailure) process.exitCode = 1;

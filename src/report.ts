@@ -68,10 +68,28 @@ export function worstSeverity(fs: Finding[]): Severity | undefined {
   return SEV_ORDER.find((s) => real.some((f) => f.severity === s));
 }
 
+export interface ReportMetaIndex {
+  started: string;
+  finished: string;
+  targets: string[];
+  baseline?: string;
+  runs: number;
+  cancelled?: boolean;
+}
+
 export function writeReport(dir: string, data: ReportData) {
   mkdirSync(dir, { recursive: true });
   const json = join(dir, "results.json");
+  const metaIndex: ReportMetaIndex = {
+    started: data.started,
+    finished: data.finished,
+    targets: data.targets,
+    ...(data.baseline ? { baseline: data.baseline } : {}),
+    runs: data.runs.length,
+    ...(data.cancelled ? { cancelled: true } : {}),
+  };
   writeFileSync(json, JSON.stringify(data, null, 2), { mode: 0o600 });
+  writeFileSync(join(dir, "meta.json"), JSON.stringify(metaIndex, null, 2), { mode: 0o600 });
   return { json, ...writeReportViews(dir, data) };
 }
 

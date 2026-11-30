@@ -4,9 +4,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { extname, join, resolve } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Pack } from "../packs.ts";
+import { loadPlugins, type Pack } from "../packs.ts";
 import { caseWalkthrough } from "../case_walkthrough.ts";
 import { effectiveFindings, reviewProbe } from "../probe_assessment.ts";
 import { isGroupTestableSchemaProbe } from "../group_test.ts";
@@ -62,7 +62,47 @@ type PreparedJob = { kind: "run" | "selfcheck"; suite: SuiteOptions } | {
 const STATIC_DIR = fileURLToPath(new URL(".", import.meta.url));
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" };
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const FORBIDDEN_NAMES = new Set([".", "..", "__proto__", "constructor", "prototype"]);
+const MAX_PROBE_MODELS_BYTES = 2 * 1024 * 1024;
+
+function isSafeName(name: string): boolean {
+  return SAFE_NAME.test(name) && !FORBIDDEN_NAMES.has(name) && !name.includes("..");
+}
+
+function safeChildDir(root: string, name: string): string {
+  if (!isSafeName(name)) throw Object.assign(new Error("名称不合法"), { status: 400 });
+  const base = resolve(root);
+  const target = resolve(base, name);
+  if (!target.startsWith(base + sep)) throw Object.assign(new Error("路径越界"), { status: 400 });
+  return target;
+}
+
+async function readLimitedResponseText(res: Response, maxBytes: number): Promise<string | undefined> {
+  if (!res.body) {
+    const txt = await res.text();
+    return Buffer.byteLength(txt) > maxBytes ? undefined : txt;
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let total = 0;
+  let out = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return undefined;
+      }
+      out += dec.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return out + dec.decode();
+}
 
 function countFindings(fs: Iterable<Finding>) {
   const c: Record<string, number> = { S1: 0, S2: 0, S3: 0, S4: 0, inconclusive: 0 };
@@ -197,6 +237,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     ? ["gwprobe-eval-vm", "kernel", "root.squashfs"].every((file) => existsSync(join(vmDir, file)))
     : existsSync(join(evalDir, "Dockerfile")));
   loadEnvFile(envFile);
+  if (o.packs?.length) await loadPlugins(o.packs);
   const jobs = new Map<string, Job>();
   let active: Job | undefined;
 
@@ -230,6 +271,17 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     return raw ? JSON.parse(raw) : {};
   };
 
+  const CACHE_TTL_MS = 5000;
+  const MAX_JOBS = 40;
+  let probesCache: { at: number; list: Probe[] } | undefined;
+  function getProbes(): Probe[] {
+    const now = Date.now();
+    if (!probesCache || now - probesCache.at > CACHE_TTL_MS) {
+      probesCache = { at: now, list: loadProbes(o.probesDir, o.packs ?? []) };
+    }
+    return probesCache.list;
+  }
+
   function configPayload() {
     const raw = readTargetsRaw(o.targetsFile);
     const resolved = loadTargets(o.targetsFile, false);
@@ -245,7 +297,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       key_set: !!resolved[name]?.api_key,
       key_inline: !!t.api_key,
     }));
-    const allProbes = loadProbes(o.probesDir, o.packs ?? []);
+    const allProbes = getProbes();
     const probes = allProbes.map((p) => ({
       id: p.id,
       group: p.group,
@@ -280,13 +332,18 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
   function listReports() {
     if (!existsSync(outDir)) return [];
     return readdirSync(outDir)
-      .filter((n) => existsSync(join(outDir, n, "results.json")) || existsSync(join(outDir, n, "agent-eval.json")))
+      .filter((n) => existsSync(join(outDir, n, "meta.json")) || existsSync(join(outDir, n, "results.json")) || existsSync(join(outDir, n, "agent-eval.json")))
       .map((name) => {
         try {
           const agentFile = join(outDir, name, "agent-eval.json");
           if (existsSync(agentFile)) {
             const result = JSON.parse(readFileSync(agentFile, "utf8")) as AgentEvalResult;
             return { name, started: result.started, finished: result.finished, agent_eval: result };
+          }
+          const metaFile = join(outDir, name, "meta.json");
+          if (existsSync(metaFile)) {
+            const meta = JSON.parse(readFileSync(metaFile, "utf8")) as { started: string; finished: string; targets: string[]; baseline?: string; runs: number; cancelled?: boolean };
+            return { name, ...meta };
           }
           const d = JSON.parse(readFileSync(join(outDir, name, "results.json"), "utf8")) as ReportData;
           return {
@@ -320,6 +377,10 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
   }
 
   function launchJob(kind: Job["kind"], work: (job: Job) => Promise<void>): Job {
+    for (const [oldId, oldJob] of jobs) {
+      if (jobs.size < MAX_JOBS) break;
+      if (oldJob.status !== "running") jobs.delete(oldId);
+    }
     const job: Job = { id: `${stamp()}-${jobs.size + 1}`, kind, status: "running", events: [], listeners: new Set(), controller: new AbortController() };
     jobs.set(job.id, job);
     active = job;
@@ -335,6 +396,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     }).finally(() => {
       for (const listener of job.listeners) listener.end();
       job.listeners.clear();
+      if (job.events.length > 200) job.events = [job.events[0]!, job.events.at(-1)!];
     });
     return job;
   }
@@ -355,7 +417,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       const { base_url } = normalizeBaseUrl(it.base_url);
       if (!URL.canParse(base_url)) throw Object.assign(new Error("Base URL 格式不合法"), { status: 400 });
       let name = typeof it.name === "string" ? it.name.trim() : "";
-      if (!SAFE_NAME.test(name)) {
+      if (!isSafeName(name)) {
         try {
           name = new URL(base_url).hostname.replace(/[^A-Za-z0-9._-]/g, "-") || "quick-target";
         } catch {
@@ -401,7 +463,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     if (kind === "run" && !targetNames.length) throw Object.assign(new Error("至少选择一个目标"), { status: 400 });
     for (const name of targetNames) if (!Object.hasOwn(allTargets, name)) throw Object.assign(new Error(`目标 ${name} 已不存在`), { status: 400 });
     const ids = new Set<string>(Array.isArray(body.probes) ? body.probes : []);
-    const probes = loadProbes(o.probesDir, o.packs ?? []).filter((p) => !ids.size || ids.has(p.id));
+    const probes = getProbes().filter((p) => !ids.size || ids.has(p.id));
     if (!probes.length) throw Object.assign(new Error("没有选中任何探针"), { status: 400 });
     let baseline: SuiteOptions["baseline"];
     if (kind === "run" && body.baseline) {
@@ -409,8 +471,8 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       baseline = { target: String(body.baseline) };
     } else if (kind === "run" && body.baseline_dir) {
       const name = String(body.baseline_dir);
-      const dir = join(baselinesDir, name);
-      if (!SAFE_NAME.test(name) || !existsSync(join(dir, "index.json"))) throw Object.assign(new Error("基线快照已不存在"), { status: 400 });
+      const dir = safeChildDir(baselinesDir, name);
+      if (!existsSync(join(dir, "index.json"))) throw Object.assign(new Error("基线快照已不存在"), { status: 400 });
       baseline = { dir };
     }
     const concurrency = Number(body.concurrency);
@@ -467,7 +529,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
   }
 
   function saveTarget(name: string, body: any) {
-    if (!SAFE_NAME.test(name)) throw Object.assign(new Error("目标名只能包含字母、数字、. _ -"), { status: 400 });
+    if (!isSafeName(name)) throw Object.assign(new Error("目标名只能包含字母、数字、. _ -（且不能以符号开头或含 ..）"), { status: 400 });
     if (typeof body.base_url !== "string" || !/^https?:\/\//.test(body.base_url)) throw Object.assign(new Error("base_url 必须以 http(s):// 开头"), { status: 400 });
     const protocols = (Array.isArray(body.protocols) ? body.protocols : []).filter((p: Protocol) => PROTOCOLS.includes(p));
     const clean = (m: unknown) => (isObj(m) ? Object.fromEntries(Object.entries(m).filter(([k, v]) => PROTOCOLS.includes(k as Protocol) && typeof v === "string" && v.trim())) : {});
@@ -486,11 +548,11 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
   }
 
   function saveBaseline(reportName: string, target: string, name: string) {
-    if (!SAFE_NAME.test(reportName) || !SAFE_NAME.test(name)) throw Object.assign(new Error("名称不合法"), { status: 400 });
-    const d = JSON.parse(readFileSync(join(outDir, reportName, "results.json"), "utf8")) as ReportData;
+    const reportDir = safeChildDir(outDir, reportName);
+    const dir = safeChildDir(baselinesDir, name);
+    const d = JSON.parse(readFileSync(join(reportDir, "results.json"), "utf8")) as ReportData;
     const runs = d.runs.filter((r) => r.target === target);
     if (!runs.length) throw Object.assign(new Error(`报告里没有目标 ${target} 的结果`), { status: 400 });
-    const dir = join(baselinesDir, name);
     mkdirSync(dir, { recursive: true });
     for (const r of runs) writeFileSync(join(dir, `${r.probe_id}.${r.protocol}.json`), JSON.stringify(r, null, 2));
     writeFileSync(join(dir, "index.json"), JSON.stringify({ target, created: d.finished, from_report: reportName, runs: runs.length }, null, 2));
@@ -518,7 +580,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
         res.writeHead(200, { "content-type": MIME[".css"] });
         return res.end(customerCss);
       }
-      if (m === "GET" && (p === "/" || /^\/(app\.js|app\.css|case_explorer\.js)$/.test(p))) {
+      if (m === "GET" && (p === "/" || /^\/(app\.js|app\.css|case_explorer\.js|ui_utils\.js|ui_targets\.js)$/.test(p))) {
         const file = join(STATIC_DIR, p === "/" ? "index.html" : p.slice(1));
         res.writeHead(200, { "content-type": MIME[extname(file)] ?? "text/plain", "cache-control": "no-store" });
         return res.end(readFileSync(file));
@@ -546,7 +608,16 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
         }
         try {
           const upstream = await fetch(urlEndpoint, { headers, signal: AbortSignal.timeout(10_000) });
-          const rawText = await upstream.text();
+          const rawText = await readLimitedResponseText(upstream, MAX_PROBE_MODELS_BYTES);
+          if (rawText === undefined) {
+            return send(res, 200, {
+              ok: false,
+              status: upstream.status,
+              error: "模型列表响应过大（超过 2 MiB）",
+              normalized_base_url: base_url,
+              detected_protocol,
+            });
+          }
           let json: any;
           try { json = JSON.parse(rawText); } catch { json = undefined; }
           if (!upstream.ok) {
@@ -627,8 +698,9 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       mt = /^\/api\/reports\/([^/]+)(\/(?:report|customer)\.(?:md|html)|\/summary\.md|\/overview|\/evidence|\/baseline)?$/.exec(p);
       if (mt) {
         const name = decodeURIComponent(mt[1]);
-        if (!SAFE_NAME.test(name)) return send(res, 400, { error: "bad name" });
-        const agentFile = join(outDir, name, "agent-eval.json");
+        if (!isSafeName(name)) return send(res, 400, { error: "bad name" });
+        const reportDir = safeChildDir(outDir, name);
+        const agentFile = join(reportDir, "agent-eval.json");
         if (existsSync(agentFile)) {
           if (m !== "GET" || mt[2] && mt[2] !== "/overview") return send(res, 400, { error: "CLI 任务报告使用独立的 JSON 记录" });
           return send(res, 200, JSON.parse(readFileSync(agentFile, "utf8")));
@@ -638,7 +710,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
           saveBaseline(name, String(b.target), String(b.name));
           return send(res, 200, listBaselines());
         }
-        const file = join(outDir, name, "results.json");
+        const file = join(reportDir, "results.json");
         if (!existsSync(file)) return send(res, 404, { error: "no such report" });
         if (m !== "GET") return send(res, 405, { error: "method not allowed" });
         const data = JSON.parse(readFileSync(file, "utf8")) as ReportData;

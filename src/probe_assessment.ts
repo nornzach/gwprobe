@@ -1,11 +1,13 @@
 import { webCitations } from "./citations.ts";
 import { checkKeyOrder, validate } from "./jsonschema.ts";
-import type { Expect, Finding, Obj, Probe, ProbeRun, Protocol, Turn } from "./types.ts";
+import type { Expect, Finding, Obj, Probe, ProbeRun, Protocol, ResponseIR, Turn } from "./types.ts";
 import { getPathAll, isObj, tryJson } from "./util.ts";
 import { usageChecks } from "./oracle.ts";
-import { auxiliary, chatDialect, errorFingerprint, inputRule, isPlatformProbe, negative, POLICY, policyKind, recordedErrorIssues, requestedSchema, resourceNotFound, type InputRule } from "./probe_policy.ts";
+import { auxiliary, errorFingerprint, inputRule, isPlatformProbe, negative, POLICY, policyKind, recordedErrorIssues, requestedSchema, resourceNotFound, type InputRule } from "./probe_policy.ts";
+import { API, CASE, CLAUDE, CODE, describe, effortMarker, encrypted, ENUM, FINISH_PATH, hasType, isAuto, MODEL, NATIVE, OAI, OBS, paired, recorded, safePath, show, subject, TEXT_PATH, TOOL_CALL, TOOL_DOC, usageSubject, type Subject } from "./probe_describe.ts";
+import { alternatives, bodyOf, calls, candidateCalls, declaredNames, failed, http, list, matchedReturns, nativeText, num, owns, requestOf, statusOf, str, type Call } from "./probe_extract.ts";
 import { recordedEvents, requestIssues } from "./wire_contracts.ts";
-export { requestedSchema };
+export { bodyOf, calls, matchedReturns, nativeText, requestOf, requestedSchema, safePath, type Call };
 
 export interface Assessment {
   feature: string;
@@ -21,157 +23,8 @@ export interface Assessment {
   issue?: { label: Finding["label"]; severity: Finding["severity"]; tier: NonNullable<Finding["evidence_tier"]>; twin?: true };
 }
 
-type Subject = Pick<Assessment, "feature" | "requirement" | "expected" | "source">;
-const OAI = "https://developers.openai.com/api/docs/guides/";
-const CLAUDE = "https://platform.claude.com/docs/en/";
-const GEM = "https://aistudio.google.com/docs/";
-const API: Record<Protocol, string> = {
-  openai_chat: "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
-  openai_responses: "https://developers.openai.com/api/reference/resources/responses/methods/create",
-  anthropic_messages: CLAUDE + "api/messages",
-  gemini_generate: "https://aistudio.google.com/api-reference/generate-content/generate-content",
-};
-const TOOL_DOC: Record<Protocol, string> = { openai_chat: OAI + "function-calling", openai_responses: OAI + "function-calling", anthropic_messages: CLAUDE + "agents-and-tools/tool-use/handle-tool-calls", gemini_generate: GEM + "function-calling" };
-const TOOL_CALL: Record<Protocol, string> = { openai_chat: "choices[].message.tool_calls[] 的 function.arguments 是 JSON 字符串", openai_responses: "output[] 的 function_call 带 call_id、name 和 JSON 字符串 arguments", anthropic_messages: "content[] 的 tool_use 带 id、name 和对象 input", gemini_generate: "candidates[].content.parts[] 的 functionCall 带 name，参数以 args 对象表示" };
-const FINISH_PATH: Record<Protocol, string> = { openai_chat: "choices[].finish_reason", openai_responses: "status", anthropic_messages: "stop_reason", gemini_generate: "candidates[].finishReason" };
-const TEXT_PATH: Record<Protocol, string> = { openai_chat: "choices[].message.content", openai_responses: "output[].content[] 中的 output_text", anthropic_messages: "content[] 中的 text 块", gemini_generate: "candidates[].content.parts[].text" };
-const SEARCH_PATH: Record<Protocol, string> = { openai_chat: "choices[].message.annotations[].url_citation", openai_responses: "output[] 的 web_search_call 和 output_text.annotations 中的 url_citation", anthropic_messages: "content[] 的 server_tool_use、web_search_tool_result 以及文本块中的 citations", gemini_generate: "candidates[].groundingMetadata 的 groundingChunks 和 groundingSupports" };
-const NATIVE = "原生协议结构";
-const MODEL = "功能有条件：取决于模型、API 版本或部署提供的工具";
-const CASE = "本场景的验收条件，不是所有模型每次都必须做到";
-const OBS = "只观察这个请求是否被接受，不要求所有服务实现";
-const recorded = "依据本轮保存的请求和响应。";
-const paired = "在同一模型、同一端点只改变此设置做对照。";
-const list = (v: unknown): Obj[] => Array.isArray(v) ? v.filter(isObj) : [];
-const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
-const str = (v: unknown): v is string => typeof v === "string" && v.length > 0;
-const owns = (v: unknown, key: string) => isObj(v) && Object.hasOwn(v, key);
-export function bodyOf(t?: Turn): Obj | undefined {
-  if (isObj(t?.exchange?.json)) return t.exchange.json;
-  if (isObj(t?.ir?.body)) return t.ir.body;
-  const raw = t?.exchange?.raw;
-  if (typeof raw !== "string" || !/^\s*\{/.test(raw)) return;
-  const parsed = tryJson(raw);
-  return parsed.ok && isObj(parsed.value) ? parsed.value : undefined;
-}
-export function requestOf(r: ProbeRun, i: number): unknown {
-  const ex = r.turns?.[i]?.exchange;
-  const b = ex?.request_body !== undefined ? ex.request_body : r.sent_bodies?.[i];
-  return owns(b, "__omitted_bytes") ? undefined : b;
-}
-const statusOf = (t?: Turn) => t?.exchange?.status ?? t?.ir?.status;
-const failed = (t?: Turn) => { const s = statusOf(t); return s === undefined || s < 200 || s >= 300 || t?.ir?.ok === false || isObj(bodyOf(t)?.error); };
-const http = (s?: number) => s === 0 ? "没有收到 HTTP 响应" : num(s) && s >= 100 && s <= 599 ? `HTTP ${s}` : "未记录 HTTP 状态";
-const subject = (feature: string, requirement: string, expected: string, source?: string): Subject => ({ feature, requirement, expected, source });
 const row = (s: Subject, turn: number, state: Assessment["state"], actual: string, impact: string, next: string, basis = recorded): Assessment => ({ ...s, turn, state, actual, impact, next, basis });
 
-// Only these protocol words, enum values and derived numbers may go into prose. Saved probes, error messages, keys and IDs are untrusted.
-const WORDS = new Set(`choices message messages delta annotations url_citation logprobs top_logprobs token content text audio data transcript
-  input output error code type param details status request_id model modelVersion role object id index finish_reason stop_reason stop_sequence finishReason
-  candidates parts groundingMetadata groundingChunks groundingSupports citations cited_text tool_calls function function_call custom arguments call_id name
-  input_schema tools tool_choice parameters tool_use tool_use_id tool_result source url media_type toolConfig generationConfig
-  input_tokens output_tokens prompt_tokens completion_tokens total_tokens cached_tokens reasoning_tokens input_tokens_details output_tokens_details
-  prompt_tokens_details completion_tokens_details accepted_prediction_tokens rejected_prediction_tokens cache_creation_input_tokens cache_read_input_tokens usage
-  usageMetadata service_tier speed inference_geo reasoning thinking reasoning_effort effort encrypted_content stream stream_options include_usage max_tokens
-  max_output_tokens max_completion_tokens maxOutputTokens previous_response_id items result results outputs container skills background temperature top_p top_k topK topP stop stop_sequences stopSequences cache_control
-  response_format output_config format input_text output_text signature thoughtSignature image_url responseId safetyRatings blockReason promptFeedback response
-  numberOfTokens executionResult executableCode codeExecutionResult functionCall args functionResponse inlineData mimeType fileData fileUri
-  usage_metadata cache_creation content_block partial_json action sources start_index end_index metadata predict prediction totalTokenCount promptTokenCount
-  candidatesTokenCount thoughtsTokenCount cachedContentTokenCount textTokens audio_tokens promptTokensDetails embeddings embedding inputTokenCount totalTokens
-  tokens serviceTier text_editor requestedServiceTier generatedImages imageBytes headers additionalProperties required properties schema server_tool_use
-  urlContextMetadata urlMetadata retrievedUrl urlRetrievalStatus toolCall toolType toolResponse functionDeclarations`.split(/\s+/));
-export function safePath(p: unknown): string | undefined {
-  if (typeof p !== "string" || !p.length || p.length > 150) return;
-  const path = p.replace(/^\$\.?/, "").replace(/\[(\d{1,4})?\]/g, (_, n) => `.${n ?? "*"}`);
-  const keys = path.split(".");
-  return keys.length <= 12 && keys.every(k => WORDS.has(k) || k === "*" || /^\d{1,4}$/.test(k)) ? keys.map((k, i) => k === "*" ? "[]" : /^\d+$/.test(k) ? `[${k}]` : i ? `.${k}` : k).join("") : undefined;
-}
-const ENUM = new Set("queued in_progress completed incomplete failed cancelled stop length tool_calls function_call content_filter end_turn max_tokens stop_sequence tool_use pause_turn refusal STOP MAX_TOKENS SAFETY RECITATION OTHER MALFORMED_FUNCTION_CALL UNEXPECTED_TOOL_CALL error assistant user system developer auto none required any validated ANY AUTO NONE VALIDATED low medium high xhigh max adaptive enabled disabled us global standard standard_only priority fast default flex text function custom json_schema json_object url_citation reasoning message tool_result tool_use web_search_call image_generation_call code_interpreter_call output_text thinking text_delta thinking_delta".split(" "));
-function show(v: unknown): string { return v === undefined ? "未出现" : v === null ? "null" : typeof v === "boolean" || num(v) ? String(v) : typeof v === "string" ? (ENUM.has(v) ? v : v ? "字符串（值不展示）" : "空字符串") : Array.isArray(v) ? `数组（${v.length} 项）` : isObj(v) ? "对象" : "未能读取"; }
-const CODE = new Set("input_invalid request_params_invalid invalid_request_error unsupported_parameter invalid_value invalid_type invalid_encrypted_content permission_error authentication_error invalid_api_key model_not_found rate_limit_error rate_limited resource_exhausted overloaded_error invalid_argument INVALID_ARGUMENT RESOURCE_EXHAUSTED NOT_FOUND UNAUTHENTICATED PERMISSION_DENIED".split(" "));
-const hasType = (b: Obj, re: RegExp) => list(b.tools).some(t => re.test(typeof t.type === "string" ? t.type : ""));
-const encrypted = (b: Obj) => list(b.input).some(i => i.type === "reasoning" && str(i.encrypted_content));
-const effortMarker = (b: Obj) => list(b.messages).some(m => m.role === "system" && isObj(m.output_config) && owns(m.output_config, "effort"));
-const isAuto = (r: ProbeRun) => /^AUTO-/.test(r.probe_id);
-
-function describe(p: Probe | undefined, r: ProbeRun, b: Obj, e: Expect): Subject {
-  const id = r.probe_id ?? "", q = r.protocol, source = API[q];
-  const s = (name: string, req: string, exp: string, link = source) => subject(name, req, exp, link);
-  if (p?.limit || r.limit) {
-    const k = p?.limit?.signal ?? id;
-    const axis = /image/i.test(k) ? "图片" : /tool/i.test(k) ? "工具" : /schema|enum/i.test(k) ? "结构化输出" : /token|context/i.test(k) ? "上下文" : "请求规模";
-    return s(`${axis}边界`, CASE, "逐步增加一个输入值，记录实际通过与首次拒绝的位置。没有遇到拒绝不等于没有上限。");
-  }
-  if (p?.raw || /^KR-/.test(id)) {
-    const client = /^KR-codex-/.test(id) ? "Codex" : /^KR-pi-/.test(id) ? "pi" : /^KR-opencode-/.test(id) ? "opencode" : "客户端";
-    return s(`${client} 抓包请求回放${encrypted(b) ? "：含加密推理历史" : ""}`, "重放已记录的一次 HTTP 请求，不运行客户端程序", encrypted(b) ? "Responses 的 reasoning 项可携带上一轮返回的 encrypted_content。应使用同一环境实际签发的内容测试续接。" : "端点能读取这份历史请求，并返回客户端能解析的模型输出。", encrypted(b) ? OAI + "reasoning" : source);
-  }
-  if (auxiliary(p, r)) {
-    const path = p?.http?.path ?? p?.path?.[q] ?? r.turns?.[0]?.exchange?.url ?? "";
-    const name = /count_tokens|countTokens/.test(path) ? "输入 token 计数" : /models(?:\/|\?|$)/.test(path) ? "模型目录或详情" : /embeddings|embedContent/.test(path) ? "向量嵌入" : /files/.test(path) ? "文件接口" : /batches/.test(path) ? "批处理接口" : /cachedContents/.test(path) ? "缓存资源接口" : /images/.test(path) ? "图像接口" : /moderations/.test(path) ? "内容审核接口" : /conversations/.test(path) ? "会话管理" : /compact/.test(path) ? "上下文压缩接口" : "辅助 HTTP 接口";
-    return s(name, "这是独立端点，不是生成请求", name === "输入 token 计数" ? `返回计数对象中的 ${q === "gemini_generate" ? "totalTokens" : "input_tokens"}。` : "查看此端点自身的状态和响应字段；不要求返回聊天消息。");
-  }
-  if (errorFingerprint(p, id)) {
-    const wizard = [...list(b.messages), ...list(b.contents), ...list(b.input)].some(m => m.role === "wizard");
-    return s(wizard ? "非法消息角色" : "异常输入的错误提示", POLICY.fingerprint, wizard ? `实发 role 为 wizard，不在 ${q === "anthropic_messages" ? "Messages 的 user、assistant" : q === "gemini_generate" ? "Gemini 的 user、model" : "原生消息角色"}枚举内。本例预期输入校验拒绝，而不是成功生成。` : "采集异常输入如何被处理。不能用它验证正常生成，也不能把不同的自由文本错误措辞当作违约。");
-  }
-  if (negative(p, e)) {
-    const condition = p?.auth === "invalid" ? "无效凭据" : p?.followup?.mutate || p?.agent?.mutate ? "被修改的推理签名" : owns(b, "previous_response_id") ? "不存在的上一轮响应 ID" : q === "openai_responses" && owns(b.stream_options, "include_usage") ? "将 Chat 的 include_usage 发给 Responses" : /cache-control-over-limit|cache-breakpoints/i.test(id) ? "超限 cache_control 断点" : /temperature-out-of-range/i.test(id) ? "越界 temperature" : /top-p-out-of-range/i.test(id) ? "越界 top_p" : /top-k-out-of-range/i.test(id) ? "越界 top_k" : /stop-over-limit/i.test(id) ? "超限 stop 序列" : /strict|schema|anyof|keyword/i.test(id) ? "不满足约束的 JSON Schema" : /effort|thinking|reasoning/i.test(id) ? "不适用的推理设置" : /upstream/.test(id) ? "模拟上游错误的传递" : /malformed/.test(id) ? "不完整的生成请求" : "特意构造的异常输入";
-    return s(condition + "校验", "反向测试：本次刻意触发错误", e.stream_error ? "HTTP 流已经开始时，客户端仍应能读到流内错误。" : `探针预期拒绝这份输入${e.status?.length ? `（${e.status.filter(n => Number.isInteger(n) && n >= 100 && n <= 599).map(n => `HTTP ${n}`).join(" 或 ")}）` : ""}。这是本例的预期，不是正常请求失败。`);
-  }
-  if (isAuto(r)) {
-    const area = /(?:^AUTO-ant-beta-|header-anthropic-beta)/.test(id) ? "beta 请求头" : /^AUTO-tool-/.test(id) ? "工具声明" : /(?:Tool|tool|Function|function)/.test(id) ? "工具与工具结果" : /(?:image|audio|video|document|file)/i.test(id) ? "媒体与文件" : /reason|think|effort/i.test(id) ? "推理字段" : /Content|Message|Input|Part|Block/i.test(id) ? "消息与内容项" : /cache/i.test(id) ? "缓存字段" : "其他请求字段";
-    return s(`自动生成样例：${area}`, OBS, "按 SDK 字段生成的样例只测受理情况。孤立字段可能缺少搭配的值、资源或权限；返回成功也不证明字段生效。");
-  }
-  if (/CC5-per-turn/.test(id) || effortMarker(b)) return s("逐轮切换推理强度", "Claude 的原生 beta 功能，取决于版本和模型", "BetaSystemMessageParam 允许 system 消息携带 output_config.effort。只有当前部署开放逐轮配置时，才能要求它处理这种消息。", "https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/beta/beta_system_message_param.py");
-  const dialect = q === "openai_chat" ? chatDialect(b) : undefined;
-  if (dialect) {
-    return s(`兼容端点推理扩展：${dialect}`, "第三方请求方言，不是原生 Chat Completions 的必填或通用字段", `本例发送 ${dialect}（${typeof b[dialect] === "string" ? "字符串：" : ""}${show(b[dialect])}）。只有目标声明兼容这种写法时，才应按其开关改变行为。`);
-  }
-  if (q === "openai_chat" && (/logprobs/i.test(id) || b.logprobs === true || owns(b, "top_logprobs"))) return s("逐 token 概率", MODEL, "Chat 使用 logprobs=true；top_logprobs 可取 0 至 20，表示每个位置最多返回几个候选。生成文本的概率在 choices[].logprobs.content 中。");
-  if (/citations/.test(id) && q === "anthropic_messages") return s("文档引用", "Claude 的文档引用功能；不是普通文本消息的必填项", "在 document 块上设置 citations.enabled=true；引用文档的回答会在 text 块的 citations 中标出出处。", CLAUDE + "build-with-claude/citations");
-  if (/skills/.test(id) || Array.isArray(b.container?.skills)) return s("Agent Skills", MODEL, "container.skills 指定技能，配合相应的代码执行工具、权限和版本才能使用。普通文本生成不需要 Skills。", CLAUDE + "build-with-claude/skills-guide");
-  if (/web-fetch/.test(id) || hasType(b, /^web_fetch/)) return s("网页抓取", MODEL, "启用对应版本的 web_fetch。实际抓取会返回 web_fetch_tool_result；仅声明工具不等于已取得网页。", CLAUDE + "agents-and-tools/tool-use/web-fetch-tool");
-  if (/code-execution|code-interpreter/.test(id) || hasType(b, /^(code_execution|code_interpreter)/)) return s("托管代码执行", MODEL, q === "anthropic_messages" ? "声明带版本的 code_execution；实际执行应有 server_tool_use 和对应的执行结果块。" : q === "gemini_generate" ? "实际执行会返回 executableCode 和 codeExecutionResult。" : "实际调用会在 output[] 中出现 code_interpreter_call；普通文本计算结果不是运行凭据。", q === "anthropic_messages" ? CLAUDE + "agents-and-tools/tool-use/code-execution-tool" : q === "gemini_generate" ? GEM + "code-execution" : OAI + "tools-code-interpreter");
-  if (/builtin-client-tool/.test(id) || hasType(b, /^bash_/)) return s("Bash 客户端工具", MODEL, "原生 bash_20250124 用 type 和 name 声明，不要求自填 input_schema。模型返回 tool_use，命令由客户端执行。", CLAUDE + "agents-and-tools/tool-use/bash-tool");
-  if (/computer-use/.test(id) || hasType(b, /^computer/)) return s("计算机操作工具", MODEL, "模型返回电脑操作指令；客户端需自行执行。工具版本、显示尺寸和模型要匹配。", q === "anthropic_messages" ? CLAUDE + "agents-and-tools/tool-use/computer-use-tool" : source);
-  if (/^T[39]-custom|tooltype-custom/.test(id) || (hasType(b, /^custom$/) && list(b.tools).length === 1)) return s("自定义文本工具", MODEL, q === "openai_chat" ? "tools[].type=custom，定义放在 tools[].custom。模型调用时，message.tool_calls[].custom.input 是自由文本，不是函数的 JSON 参数。" : "tools[].type=custom，名称与 format 在工具顶层；模型返回 custom_tool_call.input，客户端用 custom_tool_call_output 按 call_id 回填。", OAI + "function-calling#custom-tools");
-  if (/^D2-stream/.test(id)) return usageSubject();
-  if (/web-search|^T8-search|google-search/.test(id) || owns(b, "web_search_options") || e.web_citations) return s("联网搜索与来源引用", MODEL, `启用搜索不等于每次都搜索。带来源的回答可用 ${SEARCH_PATH[q]} 核对。`, q === "anthropic_messages" ? CLAUDE + "agents-and-tools/tool-use/web-search-tool" : q === "gemini_generate" ? GEM + "google-search" : OAI + "web-search");
-  if (/^D5-responses/.test(id)) return s("Responses 的流式选项", OBS, "include_usage 是 Chat 流式片段的开关。Responses 通常在响应终态中提供用量，不能用两者的 HTTP 状态代替对比。");
-  if (/url-context/.test(id)) return s("网址检索", MODEL, "urlContext 用来取回网址。核对候选中的 urlContextMetadata.urlMetadata 和检索状态，再判断是否成功。", GEM + "url-context");
-  if (/google-maps/.test(id)) return s("地图来源", MODEL, "请求 googleMaps 后，返回的地点来源应在候选的 groundingMetadata 中可定位。", GEM + "maps-grounding");
-  if (/tool-name/.test(id) || p?.classify === "tool_name") return s("工具名称往返", CASE, "模型应能返回本例声明的工具名；可用字符和长度需按协议和模型核对。", TOOL_DOC[q]);
-  if (/system-canary|attribution-canary/.test(id)) return s("系统指令的执行效果", CASE, "本例检查回答是否体现了系统指令，不展示指令或回读值。只有两侧日志才能证明指令在传输中被改写。");
-  if (/background/.test(id) || b.background === true) return s("后台生成", MODEL, "background=true 时可凭响应 ID 查询状态；短任务可能在首次读取时已经 completed，不必先看到 queued。", OAI + "background");
-  if (e.schema_valid || e.json_text || p?.classify === "schema" || /schema|json-mode/i.test(id)) {
-    const field = q === "openai_chat" ? "response_format" : q === "openai_responses" ? "text.format" : q === "anthropic_messages" ? "output_config.format" : "generationConfig";
-    return s("结构化 JSON 输出", MODEL, `${field} 声明格式；正常完成且未拒答时，输出应能解析成 JSON${e.schema_valid || p?.classify === "schema" ? "，并满足实际提交的 Schema" : ""}。`, q === "anthropic_messages" ? CLAUDE + "build-with-claude/structured-outputs" : q === "gemini_generate" ? GEM + "structured-output" : OAI + "structured-outputs");
-  }
-  if (/^(?:K-|G[789]-replay)/.test(id) && /replay/.test(id) && (p?.agent || p?.followup)) return s("客户端请求与工具循环回放", "探针模拟客户端消息和工具结果，不运行真实 CLI", `${TOOL_CALL[q]}。给调用回填模拟结果后，应能收到下一轮答复。`, TOOL_DOC[q]);
-  if (/agent|roundtrip|reverse-results|^G\d|parallel-tools|^B[1-4]-|allowed-tools|forced-named-tool/.test(id) || p?.agent || p?.followup || e.tool_calls_min || e.allowed_tool_names || e.tool_calls_max !== undefined) {
-    const name = /reverse-results/.test(id) ? "并行工具结果配对" : /tool-choice-none|parallel-false|allowed-tools|forced-named-tool/.test(id) ? "工具选择限制" : /parallel-tools/.test(id) ? "并行工具调用" : p?.agent || p?.followup ? "工具调用与结果回传" : "函数工具调用";
-    return s(name, CASE, `${TOOL_CALL[q]}。${p?.agent || p?.followup ? "有调用时应能回填对应结果并继续对话。" : "只有指定或强制调用时，才应要求模型选中工具。"}`, TOOL_DOC[q]);
-  }
-  if (/thinking|reasoning|effort/.test(id) || p?.compare || e.reasoning_present !== undefined) return s("推理控制与可见输出", MODEL, q === "anthropic_messages" ? "thinking 和 output_config.effort 取决于模型；思考块的可见性不等于全部内部推理。" : q === "gemini_generate" ? "thinkingConfig 控制支持模型的思考配置；可见的 thought 部分不代表全部推理。" : "支持的模型可接受推理强度设置；没有公开推理文本不能证明没有推理。", q === "anthropic_messages" ? CLAUDE + "build-with-claude/effort" : q === "gemini_generate" ? GEM + "thinking" : OAI + "reasoning");
-  if (num(e.input_tokens_max) || e.input_tokens_range) return s("输入用量与探针阈值", "经验阈值，不是官方计费标准", num(e.input_tokens_max) ? `本例把 ${e.input_tokens_max} 个输入 token 作为核查阈值。` : "本例采用有限样本估算的 token 区间，不是模型通用的计费公式。");
-  if (/cache-control/i.test(id)) return s("cache_control 与前缀缓存有效性", MODEL, "发送带 cache_control 断点的长前缀，检查连续重复请求的 cache_read 命中、写入状态及 4 断点上限约束。", CLAUDE + "build-with-claude/prompt-caching");
-  if (/cache|billing|tok-anchor/.test(id)) return s("缓存与输入用量", CASE, "比较相同前缀的 input 与 cached token。命中依赖模型、前缀长度、保留时间和复用条件，不是每次都应命中。");
-  if (/image|vision|multimodal|audio|tts/.test(id)) return s(/audio|tts/.test(id) ? "音频输入或输出" : "图像输入或输出", MODEL, /audio|tts/.test(id) ? "需要支持的音频模型和格式；请求输出音频时，返回的数据中应有音频载荷。" : "读取图片要能答出图片中的信息；请求生成图片时要有实际图像数据，不能只看文字回复。");
-  if (/beta/.test(id)) return s("版本与 beta 请求头", OBS, "anthropic-beta 标记特定功能。HTTP 成功不证明上游收到了该标记或已启用功能。", CLAUDE + "api/beta-headers");
-  if (/service-tier|inference-geo|fast-mode|prediction|predicted-outputs|context-1m/.test(id)) {
-    const name = /service-tier/.test(id) ? "服务等级" : /inference-geo/.test(id) ? "推理区域" : /fast-mode/.test(id) ? "快速模式" : /context-1m/.test(id) ? "长上下文" : "预测输出";
-    return s(name, MODEL, `${name}取决于模型和部署。需要对应的用量字段或实际负载，才能确认产生了预期效果。`);
-  }
-  if (/top-p|top-k|temperature-bounds/i.test(id)) return s("采样参数边界（temperature / top_p / top_k）", MODEL, "在协议允许的边界值（如 0、1、0.05 等）内应正常生成；超出协议边界的值应被输入校验拒绝。");
-  if (/stop-sequence|stop-multi|max-tokens|truncated/.test(id)) return s("停止条件与输出上限", MODEL, `设置终止串或输出预算后，结合 ${FINISH_PATH[q]} 和实际输出检查停止原因；字符数不是 token 数。`);
-  if (/candidate|n-choices/.test(id) || e.candidates !== undefined) return s("多个候选答案", MODEL, "支持多候选的模型应按请求数量返回可区分的候选。");
-  if (/stream|pacing/.test(id) || e.stream_valid) return s("流式交付", NATIVE, `能逐段读取事件，并按本协议的结束信号收尾；一次返回完整 JSON 不等于流式可读。`);
-  if (/^EP-|^ID-|^K-|^CAP-/.test(id)) return s("请求选项受理", OBS, "先确认此组字段可被读取；若要证明效果，需要单独检查响应或上游实收请求。");
-  return s("消息与文本答复", CASE, `正常的文本答复在 ${TEXT_PATH[q]} 中；只有 HTTP 成功、没有生成内容，不足以验证回答。`);
-}
-
-function usageSubject(): Subject { return subject("流末尾的 token 用量", "Chat 流式选项：仅在请求 include_usage=true 且流完整结束时要求", "在 [DONE] 前额外发一个 choices=[] 的片段，里面的 usage 是全请求总量；其他片段的 usage 为 null。", API.openai_chat); }
 function usageAssessment(r: ProbeRun, turn: number): Assessment {
   const t = r.turns[turn - 1], b = requestOf(r, turn - 1), ex = t?.exchange, stream = t?.ir?.stream;
   const enabled = isObj(b) && b.stream_options?.include_usage === true;
@@ -195,77 +48,6 @@ function usageAssessment(r: ProbeRun, turn: number): Assessment {
   if (!enabled) return row(s, turn, "uncertain", `${isObj(b) ? "本轮未启用" : "未保存请求，无法核对"} include_usage=true。${num(count) ? `流中有 ${count} 个片段带非空 usage。` : "未留下可核对的片段计数。"}`, "这是额外的用量信号，不代表已违反开启该选项时的末片约定；不能把每片数字相加来核算费用。", "显式开启 include_usage，用一次完整的流核对末片。");
   const mismatch = complete && (count !== 1 || !!withChoices || !finalUsage || !!omitted || badCounts);
   return row(s, turn, !complete ? "uncertain" : mismatch ? "difference" : "verified", `请求启用了 stream_options.include_usage。${num(count) ? `收到了 ${count} 个带用量数字的片段。` : "记录中没有可核对的片段计数。"}${withChoices ? `${withChoices} 个用量片段的 choices 不是空数组。` : ""}${omitted ? `${omitted} 个中间帧没有 usage 键。` : ""}${badCounts ? "用量对象没有完整的非负整数计数。" : ""}${!complete ? "没有取得完整流的终止证据。" : ""}`, mismatch ? "按片累加可能重复统计 token，也可能取不到最终总量。扣费需以账单为准。" : complete ? "客户端可在流结束前读取一次总用量。" : "流可能中断，不要求此时一定出现完整末帧。", mismatch ? "按原生约定发送一份独立的末尾用量，并将其他帧的 usage 设为 null。" : "核对完整 SSE 帧、结束状态和 [DONE] 前一片。");
-}
-
-function alternatives(q: Protocol, b: Obj | undefined): Obj[] {
-  return list(q === "openai_chat" ? b?.choices : q === "gemini_generate" ? b?.candidates : undefined);
-}
-
-export function nativeText(q: Protocol, t?: Turn): string | undefined {
-  const b = bodyOf(t);
-  if (!b) return typeof t?.ir?.text === "string" ? t.ir.text : undefined;
-  const candidates = alternatives(q, b), primary = candidates.find(c => c.index === 0) ?? candidates[0];
-  const parts = q === "openai_responses" ? list(b.output).filter(i => i.type === "message").flatMap(i => list(i.content).filter(c => c.type === "output_text")) : q === "anthropic_messages" ? list(b.content).filter(i => i.type === "text") : q === "gemini_generate" ? list(primary?.content?.parts).filter(i => !i.thought) : undefined;
-  if (!parts) { const content = primary?.message?.content; return typeof content === "string" ? content : undefined; }
-  return parts.length ? parts.map(i => typeof i.text === "string" ? i.text : "").join("") : undefined;
-}
-export interface Call { id?: string; name?: string; custom: boolean; valid: boolean; wireTypeOk: boolean }
-export function calls(q: Protocol, t?: Turn): Call[] {
-  const b = bodyOf(t), candidates = alternatives(q, b), primary = candidates.find(c => c.index === 0) ?? candidates[0];
-  return candidateCalls(q, b, primary, t?.ir?.tool_calls);
-}
-
-function candidateCalls(q: Protocol, b: Obj | undefined, candidate: Obj | undefined, irCalls: unknown): Call[] {
-  if (!b) return list(irCalls).map(c => {
-    const wireTypeOk = c.custom ? typeof c.arguments_raw === "string" : c.arguments_type === (q.startsWith("openai_") ? "string" : "object");
-    return { id: c.id, name: c.name, custom: c.custom === true, wireTypeOk, valid: wireTypeOk && str(c.name) && (q === "gemini_generate" || str(c.id)) && (c.custom || c.arguments_valid === true) };
-  });
-  const xs = q === "openai_chat" ? list(candidate?.message?.tool_calls) : q === "openai_responses" ? list(b.output).filter(i => i.type === "function_call" || i.type === "custom_tool_call") : q === "anthropic_messages" ? list(b.content).filter(i => i.type === "tool_use") : list(candidate?.content?.parts).map(p => p.functionCall).filter(isObj);
-  return xs.map(c => {
-    const custom = c.type === "custom_tool_call" || c.type === "custom";
-    const name = q === "openai_chat" ? (custom ? c.custom?.name : c.function?.name) : c.name;
-    const id = q === "openai_responses" ? c.call_id : c.id;
-    const args = q === "openai_chat" ? (custom ? c.custom?.input : c.function?.arguments) : q === "openai_responses" ? (custom ? c.input : c.arguments) : q === "anthropic_messages" ? c.input : c.args;
-    const parsed = !custom && q.startsWith("openai_") && typeof args === "string" ? tryJson(args) : undefined;
-    const wireTypeOk = custom || q.startsWith("openai_") ? typeof args === "string" : isObj(args) || (q === "gemini_generate" && args === undefined);
-    const valid = str(name) && (q === "gemini_generate" || str(id)) && wireTypeOk && (!parsed || parsed.ok && isObj(parsed.value));
-    return { id, name, custom, valid, wireTypeOk };
-  });
-}
-function declaredNames(q: Protocol, b: Obj): string[] {
-  const tools = list(b.tools);
-  return tools.flatMap(t => q === "openai_chat" ? [t.function?.name ?? t.custom?.name] : q === "gemini_generate" ? list(t.functionDeclarations ?? t.function_declarations).map(f => f.name) : [t.name]).filter(str);
-}
-
-export function matchedReturns(q: Protocol, body: unknown, pending: Call[], customOnly: boolean): number {
-  if (!isObj(body)) return 0;
-  const byId = new Map<string, Call | undefined>(), anonymous: Call[] = [];
-  for (const call of pending) {
-    if (str(call.id)) byId.set(call.id, byId.has(call.id) ? undefined : call);
-    else if (q === "gemini_generate") anonymous.push(call);
-  }
-  let matched = 0, index = 0;
-  function take(id: unknown, custom = false, name?: unknown) {
-    const call = str(id) ? byId.get(id) : anonymous[index++];
-    if (str(id)) byId.delete(id); // A result cannot satisfy two parallel calls.
-    if (call?.valid && (q === "openai_chat" || custom === call.custom) && (!customOnly || call.custom) && (q !== "gemini_generate" || name === call.name)) matched++;
-  }
-  const messages = list(q === "openai_responses" ? body.input : q === "gemini_generate" ? body.contents : body.messages);
-  // Full replay includes old results. Chained Responses input contains only new outputs and has no call marker.
-  const lastCall = messages.findLastIndex(m => q === "openai_responses" ? m.type === "function_call" || m.type === "custom_tool_call" : m.role === (q === "gemini_generate" ? "model" : "assistant"));
-  for (let j = lastCall + 1; j < messages.length; j++) {
-    const m = messages[j];
-    if (q === "openai_responses") {
-      if ((m.type === "custom_tool_call_output" || m.type === "function_call_output") && owns(m, "output")) take(m.call_id, m.type === "custom_tool_call_output");
-    } else if (q === "openai_chat") {
-      if (m.role === "tool" && owns(m, "content")) take(m.tool_call_id);
-    } else if (q === "anthropic_messages" && m.role === "user") {
-      for (const block of list(m.content)) if (block.type === "tool_result") take(block.tool_use_id);
-    } else if (q === "gemini_generate") {
-      for (const part of list(m.parts)) if (isObj(part.functionResponse?.response)) take(part.functionResponse.id, false, part.functionResponse.name);
-    }
-  }
-  return matched;
 }
 function searchResult(q: Protocol, t: Turn, b: Obj, s: Subject, turn: number): Assessment {
   const wire = bodyOf(t); const c = list(wire?.content), items = list(wire?.output);
@@ -581,6 +363,15 @@ function observation(f: Finding, p: Probe | undefined, r: ProbeRun, s: Subject, 
     const issue = /\[DONE\]/.test(m) ? q === "openai_chat" ? "未按预期收到 [DONE] 结束标记" : "观察到本协议不以其作为终态的 [DONE] 标记" : /reasoning delta arrived after/.test(m) ? "正文后仍出现了推理增量；这是扩展输出的顺序观察" : /no finish|missing.*terminal/.test(m) ? `没有读到预期结束信号（${FINISH_PATH[q]}）` : /index|sequence_number/.test(m) ? "流式片段的索引或序号缺失、重复或顺序异常" : /tool_call|arguments/.test(m) ? "工具调用的流式增量未能按预期拼成完整调用" : /non-JSON/.test(m) ? "收到无法解析为 JSON 的数据片段" : /expected a streamed response/.test(m) ? "请求期待事件流，实际未识别到 SSE 响应" : /error/.test(m) ? "中途错误的传递或终止方式未达到本例要求" : "记录中的开始、增量或结束事件没有按预期配对";
     return out("流式事件与终止", ir?.stream || t?.exchange?.json ? "difference" : "uncertain", /reasoning delta/.test(m) ? "扩展的可见顺序，不是通用协议要求" : CASE, "应能区分内容增量、错误与终止，正确拼接本轮的输出。", `${issue}。${num(ir?.stream?.events) ? `本轮共 ${ir.stream.events} 个事件。` : ""}`, "依赖特定顺序的流式客户端可能无法完整解析。", "核对该协议原始事件及其终止方式，不从最终文本反推分片。");
   }
+  if (f.code === "MODEL_SPOOF_TOKENIZER" || /^suspected model spoofing:/.test(m)) {
+    return out("模型身份与分词器核验", "difference", "跨模型分词器确定性锚点校验", "声称模型家族的分词器行为应与锚点输入 token 差值一致。", f.message, "网关可能存在换芯或路由至其他模型家族。", "核对上游路由映射，并用同模型直连基线复测锚点探针。", "依据同目标的固定分词器锚点输入 token 差值。");
+  }
+  if (f.code === "ATTRIBUTION_MISMATCH" || /^attribution mismatch/.test(m)) {
+    return out("来源归属与声明核验", "difference", "多维特征档案与目标声明交叉校验", "目标实测响应特征应与声称的上游来源一致。", f.message, "实际提供服务的上游可能与目标声明不符。", "查看来源归属报告中的命中与冲突证据。", "依据跨探针特征向量与档案匹配结果。");
+  }
+  if (f.code === "TOOL_FINISH_MISMATCH" || /tool call\(s\) but finish reason is/.test(m)) {
+    return out("工具调用与结束原因一致性", "difference", NATIVE, "返回客户端工具调用时，Chat 应使用 finish_reason=tool_calls，Anthropic 应使用 stop_reason=tool_use。", `本轮返回了工具调用，但结束原因写成了 ${show(ir?.finish_raw)}。`, "按结束原因驱动工具循环的 Agent 会误判为对话结束而中断工具执行。", "检查网关对 finish_reason / stop_reason 的协议映射逻辑。");
+  }
   if (f.label === "USAGE_ARITH" || /cached.token|prompt.cache|cache (?:hit|stability)|cached tokens/.test(m)) {
     const met = ir?.metrics, u = b?.usage ?? b?.usageMetadata ?? ir?.usage;
     const cache = /cache/i.test(m), tok = cache ? met?.cached : met?.input;
@@ -648,6 +439,21 @@ function nativeRows(p: Probe | undefined, r: ProbeRun, t: Turn, n: number, findi
   return rows;
 }
 
+function toolConstraints(q: Protocol, sent: Obj | undefined, e?: Expect) {
+  if (!isObj(sent)) return { only: e?.allowed_tool_names, disabled: e?.tool_calls_max === 0, disableParallel: false, singleDeclared: undefined as string | undefined };
+  const names = declaredNames(q, sent), choice = sent.tool_choice, gc = (sent.toolConfig ?? sent.tool_config)?.functionCallingConfig ?? sent.tool_config?.function_calling_config;
+  const mode = typeof choice === "string" ? choice : choice?.type ?? gc?.mode;
+  const allowed = choice?.allowed_tools ?? choice;
+  const named = mode === "function" || mode === "custom" || mode === "tool" ? choice?.function?.name ?? choice?.custom?.name ?? choice?.name : undefined;
+  const only = str(named) ? [named] : mode === "allowed_tools" ? list(allowed?.tools).map(t => t.function?.name ?? t.name).filter(str) : gc?.allowedFunctionNames ?? gc?.allowed_function_names;
+  return {
+    singleDeclared: names.length === 1 && list(sent.tools).length === 1 ? names[0] : undefined,
+    only: Array.isArray(only) && only.length ? only : undefined,
+    disabled: mode === "none" || mode === "NONE" || e?.tool_calls_max === 0,
+    disableParallel: sent.parallel_tool_calls === false || choice?.disable_parallel_tool_use === true,
+  };
+}
+
 function appendCallRows(q: Protocol, n: number, findings: readonly Finding[], b: Obj | undefined, sent: unknown, xs: Call[], rows: Assessment[], location: string) {
   const ids = xs.map(c => c.id).filter(str);
   const out = (name: string, expected: string, actual: string, label: Finding["label"]) => rows.push(withIssue(row(subject(name, NATIVE, expected, TOOL_DOC[q]), n, "difference", location + actual, "客户端可能无法分派调用或把结果关联到正确的调用。", "核对该候选的原生工具调用，再用实收标识回填。"), label, "S2"));
@@ -657,14 +463,10 @@ function appendCallRows(q: Protocol, n: number, findings: readonly Finding[], b:
   if (xs.some(c => !str(c.name))) out("工具调用名称", "原生调用要给出客户端可分派的工具名。", "本轮至少一个调用没有非空的 name 字符串。", "MISSING");
   if (xs.some(c => !c.wireTypeOk)) out("工具调用的参数类型", TOOL_CALL[q] + "。自定义文本工具使用字符串 input。", "响应中的工具参数不是该调用类型规定的 JSON 类型。", "TYPE_CHANGED");
   if (isObj(sent)) {
-    const names = declaredNames(q, sent), choice = sent.tool_choice, gc = (sent.toolConfig ?? sent.tool_config)?.functionCallingConfig ?? sent.tool_config?.function_calling_config;
-    const mode = typeof choice === "string" ? choice : choice?.type ?? gc?.mode;
-    const allowed = choice?.allowed_tools ?? choice;
-    const named = mode === "function" || mode === "custom" || mode === "tool" ? choice?.function?.name ?? choice?.custom?.name ?? choice?.name : undefined;
-    const only = str(named) ? [named] : mode === "allowed_tools" ? list(allowed?.tools).map(t => t.function?.name ?? t.name).filter(str) : gc?.allowedFunctionNames ?? gc?.allowed_function_names;
-    if (xs.length && (mode === "none" || mode === "NONE")) out("禁用工具仍返回调用", "实发 tool_choice=none 或 Gemini 的 NONE 时不能发出函数调用。", `本轮仍返回 ${xs.length} 个调用。`, "SEMANTIC_DEGRADED");
-    else if (xs.length && (sent.parallel_tool_calls === false || choice?.disable_parallel_tool_use === true) && xs.length > 1) out("禁用并行仍返回多个调用", "关闭并行后，每轮最多返回一个调用。", `本轮实际返回 ${xs.length} 个调用。`, "SEMANTIC_DEGRADED");
-    if (names.length === 1 && list(sent.tools).length === 1 && xs.some(c => str(c.name) && c.name !== names[0]) || Array.isArray(only) && only.length && xs.some(c => str(c.name) && !only.includes(c.name))) out("调用名与实发工具不匹配", "调用名应属于实发声明及 tool_choice 允许的范围。", "本轮返回了不在实发工具或指定允许集合中的名称。", "SEMANTIC_DEGRADED");
+    const tc = toolConstraints(q, sent);
+    if (xs.length && tc.disabled) out("禁用工具仍返回调用", "实发 tool_choice=none 或 Gemini 的 NONE 时不能发出函数调用。", `本轮仍返回 ${xs.length} 个调用。`, "SEMANTIC_DEGRADED");
+    else if (xs.length > 1 && tc.disableParallel) out("禁用并行仍返回多个调用", "关闭并行后，每轮最多返回一个调用。", `本轮实际返回 ${xs.length} 个调用。`, "SEMANTIC_DEGRADED");
+    if ((tc.singleDeclared && xs.some(c => str(c.name) && c.name !== tc.singleDeclared)) || (tc.only && xs.some(c => str(c.name) && !tc.only!.includes(c.name)))) out("调用名与实发工具不匹配", "调用名应属于实发声明及 tool_choice 允许的范围。", "本轮返回了不在实发工具或指定允许集合中的名称。", "SEMANTIC_DEGRADED");
   }
   const prefix = q === "anthropic_messages" ? "toolu_" : "call_", prefixCount = ids.filter(id => !id.startsWith(prefix)).length;
   const legacyLength = findings.some(f => f.label === "ID_SHAPE" && (f.turn ?? 1) === n && /length|convention/.test(f.message));
@@ -681,18 +483,95 @@ export interface ProbeReview {
   observations: Assessment[];
 }
 
-function autoResampleRecovered(probe: Probe | undefined, run: ProbeRun, e: Expect): { total: number; ok: number } | undefined {
+function hasUnverifiableExpect(exp: Expect | undefined): boolean {
+  if (!exp) return false;
+  return exp.ok === false
+    || !!exp.schema_valid
+    || !!exp.schema_key_order
+    || !!exp.json_text
+    || !!exp.cache_stable
+    || !!exp.usage_chunk
+    || !!exp.web_citations
+    || !!exp.body_has?.length
+    || !!exp.body_matches
+    || !!exp.headers_has?.length
+    || !!exp.headers_equal;
+}
+
+function irMatchesExpect(ir: ResponseIR, exp: Expect | undefined, calledOverride?: string[], totalTurns?: number): boolean {
+  if (!exp) return true;
+  if (exp.tool_calls_min !== undefined && ir.tool_calls.length < exp.tool_calls_min) return false;
+  if (exp.tool_calls_max !== undefined && ir.tool_calls.length > exp.tool_calls_max) return false;
+  if (exp.allowed_tool_names?.length && ir.tool_calls.some(tc => !tc.name || !exp.allowed_tool_names!.includes(tc.name))) return false;
+  const called = calledOverride ?? ir.tool_calls.map(tc => tc.name);
+  if (exp.called_tools?.length && exp.called_tools.some(n => !called.includes(n))) return false;
+  if (exp.text_matches?.length || exp.text_not_matches?.length || exp.text_max_chars !== undefined) {
+    if (textCheck(ir.text ?? "", exp) !== true) return false;
+  }
+  if (exp.finish?.length && (!ir.finish || !exp.finish.includes(ir.finish))) return false;
+  if (exp.candidates !== undefined && (ir.candidates?.length ?? 0) !== exp.candidates) return false;
+  if (exp.reasoning_present === true && !ir.reasoning_present) return false;
+  if (exp.reasoning_present === false && ir.reasoning_present && (ir.reasoning_chars > 0 || (ir.metrics?.reasoning ?? 0) > 0)) return false;
+  if (exp.server_tool && !(ir.server_tools?.length > 0)) return false;
+  if (exp.citations_min !== undefined && (ir.citations ?? 0) < exp.citations_min) return false;
+  if (exp.cached_min !== undefined && (ir.metrics?.cached === undefined || ir.metrics.cached < exp.cached_min)) return false;
+  const inp = ir.metrics?.input;
+  if (exp.input_tokens_max !== undefined && inp !== undefined && inp > exp.input_tokens_max) return false;
+  if (exp.input_tokens_range && inp !== undefined && (inp < exp.input_tokens_range[0] || inp > exp.input_tokens_range[1])) return false;
+  if (exp.turns_min !== undefined && totalTurns !== undefined && totalTurns < exp.turns_min) return false;
+  if (exp.turns_max !== undefined && totalTurns !== undefined && totalTurns > exp.turns_max) return false;
+  return true;
+}
+
+function irViolatesToolChoice(ir: ResponseIR, tc: ReturnType<typeof toolConstraints>, exp?: Expect): boolean {
+  const xs = ir.tool_calls;
+  if (!xs.length) return false;
+  if (tc.disabled || exp?.tool_calls_max === 0) return true;
+  if (tc.disableParallel && xs.length > 1) return true;
+  const disallowed = (allowed?: readonly string[]) => !!allowed?.length && xs.some(c => !str(c.name) || !allowed.includes(c.name));
+  if (tc.singleDeclared && xs.some(c => !str(c.name) || c.name !== tc.singleDeclared)) return true;
+  if (disallowed(tc.only) || disallowed(exp?.allowed_tool_names)) return true;
+  return false;
+}
+
+function sampleConstraintRows(probe: Probe | undefined, run: ProbeRun, e: Expect): Assessment[] {
+  if (!Array.isArray(run.samples) || !run.samples.length || auxiliary(probe, run)) return [];
+  const q = run.protocol, sent0 = requestOf(run, 0);
+  const tc = toolConstraints(q, isObj(sent0) ? sent0 : undefined, e);
+  let disabledCalls = 0, parallelCalls = 0, disallowedCalls = 0;
+  for (const s of run.samples) {
+    if (!Array.isArray(s?.ir) || !s.ir.length) continue;
+    const first = s.ir[0], last = s.ir.at(-1)!;
+    if (first?.ok) {
+      if (tc.disabled && first.tool_calls.length > 0) disabledCalls++;
+      if (tc.disableParallel && first.tool_calls.length > 1) parallelCalls++;
+      if ((tc.singleDeclared && first.tool_calls.some(c => str(c.name) && c.name !== tc.singleDeclared))
+        || (tc.only?.length && first.tool_calls.some(c => !str(c.name) || !tc.only!.includes(c.name)))) disallowedCalls++;
+    }
+    if (last?.ok && e.allowed_tool_names?.length && last.tool_calls.some(c => !str(c.name) || !e.allowed_tool_names!.includes(c.name))) disallowedCalls++;
+  }
+  const rows: Assessment[] = [];
+  const out = (name: string, expected: string, actual: string) => rows.push(withIssue(row(subject(name, NATIVE, expected, TOOL_DOC[q]), 1, "difference", actual, "客户端可能无法分派调用或把结果关联到正确的调用。", "核对工具声明、选择模式和实际返回的调用。", recorded), "SEMANTIC_DEGRADED", "S2"));
+  if (disabledCalls) out("禁用工具仍返回调用", "实发 tool_choice=none 或 Gemini 的 NONE 时不能发出函数调用。", `在 ${run.samples.length} 次复核采样中，有 ${disabledCalls} 次仍返回了函数调用。`);
+  else if (parallelCalls) out("禁用并行仍返回多个调用", "关闭并行后，每轮最多返回一个调用。", `在 ${run.samples.length} 次复核采样中，有 ${parallelCalls} 次返回了多个并发调用。`);
+  if (disallowedCalls) out("调用名与实发工具不匹配", "调用名应属于实发声明及 tool_choice 允许的范围。", `在 ${run.samples.length} 次复核采样中，有 ${disallowedCalls} 次返回了不在允许集合中的工具调用。`);
+  return rows;
+}
+
+function autoResampleRecovered(probe: Probe | undefined, run: ProbeRun, e: Expect, findings: readonly Finding[]): { total: number; ok: number } | undefined {
   if (!run.notes?.includes("auto_resampled_on_behavioral_miss") || !Array.isArray(run.samples) || !run.samples.length) return;
-  if (negative(probe, e) || e.schema_valid || e.json_text) return;
+  if (negative(probe, e) || hasUnverifiableExpect(e) || hasUnverifiableExpect(probe?.expect_first) || hasUnverifiableExpect(probe?.expect_each)) return;
+  if (findings.some(f => f.evidence_tier === "deterministic" || f.evidence_tier === "baseline_diff")) return;
   if (run.turns.some(t => (t.ir.stream?.violations?.length ?? 0) > 0 || t.ir.tool_calls.some(tc => !tc.arguments_valid))) return;
+  const sent0 = requestOf(run, 0);
+  const tc = toolConstraints(run.protocol, isObj(sent0) ? sent0 : undefined, e);
   const ok = run.samples.filter(s => {
     if (!Array.isArray(s?.ir) || !s.ir.length || s.ir.some(ir => !ir?.ok) || s.incomplete) return false;
-    if (s.ir.some(ir => (ir.stream?.violations?.length ?? 0) > 0 || ir.tool_calls.some(tc => !tc.arguments_valid))) return false;
-    const last = s.ir.at(-1)!;
-    if (e.tool_calls_min !== undefined && last.tool_calls.length < e.tool_calls_min) return false;
-    if (probe?.expect_first?.tool_calls_min !== undefined && (s.ir[0]?.tool_calls.length ?? 0) < probe.expect_first.tool_calls_min) return false;
-    if (e.called_tools?.length && e.called_tools.some(n => !s.called.includes(n))) return false;
-    if (e.text_matches?.length && e.text_matches.some(re => !new RegExp(re, "i").test(last.text ?? ""))) return false;
+    if (s.ir.some(ir => (ir.stream?.violations?.length ?? 0) > 0 || ir.tool_calls.some(c => !c.arguments_valid))) return false;
+    if (irViolatesToolChoice(s.ir[0], tc, e)) return false;
+    if (!irMatchesExpect(s.ir[0], probe?.expect_first)) return false;
+    if (probe?.expect_each && s.ir.some(ir => !irMatchesExpect(ir, probe.expect_each))) return false;
+    if (!irMatchesExpect(s.ir.at(-1)!, e, s.called, s.ir.length)) return false;
     return true;
   }).length;
   // Majority recovery across total 3 attempts (initial miss + >=2 passing resamples).
@@ -718,7 +597,7 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     return [paired && a.state === "difference" ? withIssue(a, "LIMIT_DIFF", "S3", "baseline_diff") : a];
   }
   let primary = core(s, probe, run, findings, e, i, rule);
-  const resampled = primary.state === "difference" || primary.state === "uncertain" ? autoResampleRecovered(probe, run, e) : undefined;
+  const resampled = primary.state === "difference" || primary.state === "uncertain" ? autoResampleRecovered(probe, run, e, findings) : undefined;
   if (resampled) {
     primary = { ...primary, state: "uncertain", actual: `首次请求在 HTTP 2xx 下未满足行为期望，但自动补采的 ${resampled.total} 次复核中有 ${resampled.ok} 次通过，表现存在随机波动。`, impact: "单次模型输出波动不足以证明网关剥离或破坏了协议字段。", next: "增加固定输入采样或开启直连基线对照，区分模型概率随机性与稳定故障。" };
   }
@@ -731,6 +610,25 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
   }
   const rows = [primary];
   if (!auxiliary(probe, run)) for (const [j, t] of turns.entries()) rows.push(...nativeRows(probe, run, t, j + 1, findings));
+  for (const sr of sampleConstraintRows(probe, run, e)) {
+    if (!rows.some(x => x.feature === sr.feature && x.issue?.label === sr.issue?.label)) rows.push(sr);
+  }
+  if (run.journal_error) {
+    rows.push(withIssue(
+      row(
+        subject("模拟上游日志", "启用了受控模拟上游日志校验", "应能按 run_id 读取模拟上游实收请求日志，以验证转发是否改写请求。", API[run.protocol]),
+        1,
+        "uncertain",
+        `读取模拟上游日志失败（${run.journal_error}），未能核对上游实收请求。`,
+        "缺少上游对照证据，无法确认网关是否静默改写或丢弃字段。",
+        "检查模拟上游服务状态、journal_url 配置与网络连通性。",
+        "依据模拟上游日志拉取错误记录。",
+      ),
+      "INCONCLUSIVE",
+      "S4",
+      "deterministic",
+    ));
+  }
   for (const f of findings) {
     const n = Number.isSafeInteger(f.turn) && f.turn! > 0 ? f.turn! : i + 1;
     const test = { ...(n === 1 ? probe?.expect_first : {}), ...probe?.expect_each, ...(n === turns.length ? e : {}) };
@@ -751,8 +649,12 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     }
     const usage = a.feature === "流末尾的 token 用量";
     const twin = !!run.twin && t?.ir?.ok !== run.twin.ir.ok && /^the (?:non-)?streaming variant/.test(f.message);
-    if (a.state === "difference" && (paired || journal || stream || usage || arithmetic || twin)) {
-      const result = withIssue(a, f.label, f.severity, paired ? "baseline_diff" : twin ? "behavioral" : "deterministic");
+    const spoofing = f.code === "MODEL_SPOOF_TOKENIZER" || f.code === "ATTRIBUTION_MISMATCH" || /^(?:suspected model spoofing:|attribution mismatch)/.test(f.message);
+    const toolFinish = f.code === "TOOL_FINISH_MISMATCH" || /tool call\(s\) but finish reason is/.test(f.message);
+    const zeroReasoning = f.code === "REASONING_TOKENS_ZERO" || /reasoning_tokens=0/.test(f.message);
+    if (a.state === "difference" && (paired || journal || stream || usage || arithmetic || twin || spoofing || toolFinish || zeroReasoning)) {
+      const tier = paired ? "baseline_diff" : twin ? "behavioral" : spoofing && f.evidence_tier ? f.evidence_tier : "deterministic";
+      const result = withIssue(a, f.label, f.severity, tier);
       if (twin && t.ir.ok && !run.twin!.ir.ok) result.issue!.twin = true;
       rows.push(result);
     } else rows.push(a);
@@ -768,13 +670,15 @@ export function reviewProbe(probe: Probe | undefined, run: ProbeRun, findings: r
   const [primary] = assessments, i = primary.turn - 1, sent = requestOf(run, i), b = isObj(sent) ? sent : {}, e = { ...probe?.expect, ...probe?.expect_by_protocol?.[run.protocol] };
   const index = run.batch && !run.batch.bisected ? /_m(\d+)$/.exec(run.run_id)?.[1] : undefined;
   const rule = inputRule(probe, run.protocol, b, run.turns?.[i]?.exchange?.request_headers, index === undefined ? undefined : Number(index)), kind = policyKind(probe, run, b, e, rule), status = statusOf(run.turns?.[i]);
-  const issue = assessments.find(a => a.issue && a.feature !== "错误响应结构");
+  const issue = assessments.find(a => a.issue && a.feature !== "错误响应结构" && a.issue.label !== "INCONCLUSIVE");
+  const inconclusiveIssue = assessments.find(a => a.issue && a.issue.label === "INCONCLUSIVE");
   let verdict: ProbeReview["verdict"], summary = primary;
   if (run.skipped) verdict = "skipped";
   else if (primary.state === "expected") verdict = "expected";
   else if (primary.state === "setup") verdict = "setup";
   else if (status === 404 || status === 405 || status === 401 || status === 403 || status === 0) verdict = isPlatformProbe(probe, run.probe_id) && status === 404 && !issue ? "optional" : "access";
   else if (issue) { verdict = "difference"; summary = issue; }
+  else if (inconclusiveIssue) { verdict = "unverified"; summary = inconclusiveIssue; }
   else if (status === undefined && !run.limit || primary.state === "untested" || status === 429 || status === 408 || status !== undefined && status >= 500) verdict = "unverified";
   else if (kind === "sample" || kind === "fingerprint" || kind === "dialect" || kind === "outside" || kind === "undocumented" || kind === "observe" || kind === "limit" && primary.state !== "uncertain") verdict = "observation";
   else if (primary.state === "verified") verdict = "pass";
@@ -790,5 +694,5 @@ export function reviewProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     }
   }
   if (summary.state === "difference" && !summary.issue) summary = { ...summary, state: "uncertain" };
-  return { verdict, label: verdictLabel[verdict], policy: rule?.detail ?? POLICY[kind], summary, observations: assessments.filter(a => a !== (issue && verdict === "difference" ? issue : primary)).map(a => a.state === "difference" && !a.issue ? { ...a, state: "uncertain" } : a) };
+  return { verdict, label: verdictLabel[verdict], policy: rule?.detail ?? POLICY[kind], summary, observations: assessments.filter(a => a !== summary).map(a => a.state === "difference" && !a.issue ? { ...a, state: "uncertain" } : a) };
 }
