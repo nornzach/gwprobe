@@ -3,6 +3,7 @@ group: EP
 title: GET /v1beta/batches 是否存在
 capability: gemini.batch
 cost: zero
+scope: platform
 oracle: [shape]
 protocols: [gemini_generate]
 request:

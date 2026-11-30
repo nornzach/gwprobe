@@ -16,7 +16,7 @@ import { loadProfiles } from "../profiles.ts";
 import { loadProbes, loadTargets, readTargetsRaw, setEnvVar, writeTargetsRaw } from "../config.ts";
 import { renderHtml, renderMarkdown, type ReportData, summarizeRun, worstSeverity, writeReport } from "../report.ts";
 import { buildCustomerReport } from "../customer_report.ts";
-import { customerCss, customerHtml, customerMarkdown, customerPage } from "../customer_render.ts";
+import { customerCss, customerHtml, customerMarkdown, customerPage, customerSummaryMarkdown } from "../customer_render.ts";
 import { probeSkipReason } from "../runner.ts";
 import { planFor, runSelfcheck, runSuite, selfcheckTargets, type SuiteEvent, type SuiteOptions } from "../suite.ts";
 import { type Finding, PROTOCOLS, type Probe, type Protocol, type Target } from "../types.ts";
@@ -55,6 +55,7 @@ type PreparedJob = { kind: "run" | "selfcheck"; suite: SuiteOptions } | {
   agent: keyof typeof EVAL_AGENTS;
   protocol: Protocol;
   scenario: keyof typeof EVAL_SCENARIOS;
+  level: string;
   target: Target;
 };
 
@@ -85,6 +86,7 @@ function compactEvent(e: SuiteEvent, probes: ReadonlyMap<string, Probe>): object
     skipped: r.skipped,
     summary: r.skipped ? undefined : summarizeRun(r),
     worst: worstSeverity(findings),
+    verdict: reviewProbe(probes.get(r.probe_id), r, e.findings).verdict,
     counts: countFindings(findings),
     findings: findings.map((f) => ({ severity: f.severity, label: f.label, message: f.message })),
   };
@@ -99,7 +101,7 @@ function probeScope(job: SuiteOptions, selfcheck: boolean) {
   const plan = planFor(job.probes, job.protocols);
   const entries = job.probes.map((probe) => ({
     id: probe.id, title: probe.title, group: probe.group, description: probe.description, cost: probe.cost, oracle: probe.oracle,
-    pack: probe.pack,
+    pack: probe.pack, scope: probe.scope,
     expect: probe.expect, expect_first: probe.expect_first, expect_each: probe.expect_each,
     expect_by_protocol: probe.expect_by_protocol && Object.fromEntries(Object.entries(probe.expect_by_protocol).filter(([protocol]) => job.protocols.includes(protocol as Protocol))),
     expect_rate: probe.expect_rate, compare: probe.compare, classify: probe.classify,
@@ -238,6 +240,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       mock_only: !!p.mock_only,
       classify: p.classify,
       pack: p.pack,
+      scope: p.scope,
       limit: !!p.limit,
       file: p.file,
     }));
@@ -365,12 +368,14 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       if (!canRunAgent) throw Object.assign(new Error("真实 CLI 评测需要本机控制台和评测运行环境"), { status: 400 });
       const agent = typeof body.agent === "string" && Object.hasOwn(EVAL_AGENTS, body.agent) ? body.agent as keyof typeof EVAL_AGENTS : undefined;
       const scenario = body.scenario ?? "config-port";
+      const level = typeof body.level === "string" && body.level ? body.level : "default";
       if (!agent) throw Object.assign(new Error("请选择支持的 CLI"), { status: 400 });
       if (typeof scenario !== "string" || !Object.hasOwn(EVAL_SCENARIOS, scenario)) throw Object.assign(new Error("未知的 CLI 评测场景"), { status: 400 });
+      if (!(EVAL_AGENTS[agent].levels as readonly string[]).includes(level)) throw Object.assign(new Error("该客户端不支持此 Thinking 等级"), { status: 400 });
       const { protocol } = EVAL_AGENTS[agent];
       const target = targetNames.length === 1 && Object.hasOwn(allTargets, targetNames[0]) ? allTargets[targetNames[0]] : undefined;
       if (!target?.protocols.includes(protocol) || !target.models[protocol]) throw Object.assign(new Error(`请选择一个配置了 ${protocol} 模型的目标`), { status: 400 });
-      return { kind, agent, protocol, scenario: scenario as keyof typeof EVAL_SCENARIOS, target } as const;
+      return { kind, agent, protocol, scenario: scenario as keyof typeof EVAL_SCENARIOS, level, target } as const;
     }
     if (!protocols.length) throw Object.assign(new Error("请选择协议"), { status: 400 });
     if (kind === "run" && !targetNames.length) throw Object.assign(new Error("至少选择一个目标"), { status: 400 });
@@ -399,7 +404,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
 
   function previewJob(job: PreparedJob) {
     const scope = job.kind === "agent_eval" ? {
-      kind: job.kind, protocol: job.protocol, agent: EVAL_AGENTS[job.agent].title, scenario: job.scenario,
+      kind: job.kind, protocol: job.protocol, agent: EVAL_AGENTS[job.agent].title, scenario: job.scenario, level: job.level,
       task: EVAL_SCENARIOS[job.scenario], target: scopeTarget(job.target), runtime: vmDir ? "vm" : "docker",
     } : { kind: job.kind, ...probeScope(job.suite, job.kind === "selfcheck") };
     return { ...scope, revision: createHash("sha256").update(JSON.stringify(scope)).digest("hex") };
@@ -416,8 +421,8 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     }
     if (kind === "agent_eval") {
       return launchJob(kind, async (task) => {
-        const { target, agent, scenario } = job;
-        const data = await runAgentEval(evalDir, { target, agent, scenario }, task.controller.signal, (message) => emit(task, { type: "stage", message }), vmDir);
+        const { target, agent, scenario, level } = job;
+        const data = await runAgentEval(evalDir, { target, agent, scenario, level }, task.controller.signal, (message) => emit(task, { type: "stage", message }), vmDir);
         task.report = `${task.id}-${agent}-${data.runtime}`;
         const dir = join(outDir, task.report);
         mkdirSync(dir, { recursive: true });
@@ -589,7 +594,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       }
 
       if (m === "GET" && p === "/api/reports") return send(res, 200, listReports());
-      mt = /^\/api\/reports\/([^/]+)(\/(?:report|customer)\.(?:md|html)|\/overview|\/evidence|\/baseline)?$/.exec(p);
+      mt = /^\/api\/reports\/([^/]+)(\/(?:report|customer)\.(?:md|html)|\/summary\.md|\/overview|\/evidence|\/baseline)?$/.exec(p);
       if (mt) {
         const name = decodeURIComponent(mt[1]);
         if (!SAFE_NAME.test(name)) return send(res, 400, { error: "bad name" });
@@ -613,6 +618,8 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
             customer_html: customerHtml(buildCustomerReport(data), true),
             ledger: buildAuditLedger(data),
             credibility: buildCredibility(data),
+            attribution: data.attribution,
+            gateway: data.gateway,
             limits: buildLimitsComparison(data).map(({ probe_id, title, cells }) => ({
               probe_id, title,
               cells: Object.values(cells).map(({ target, protocol, display }) => ({ target, protocol, display })),
@@ -650,6 +657,9 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
           "content-type": `${html ? "text/html" : "text/markdown"}; charset=utf-8`,
           "content-disposition": `${html ? "inline" : "attachment"}; filename="${mt[2].slice(1)}"`,
         });
+        if (mt[2] === "/summary.md") {
+          return res.end(customerSummaryMarkdown(buildCustomerReport(data)));
+        }
         if (mt[2].startsWith("/customer.")) {
           const brief = buildCustomerReport(data);
           return res.end(html ? customerPage(brief) : customerMarkdown(brief));

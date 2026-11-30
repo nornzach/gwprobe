@@ -1,7 +1,7 @@
 import { caseWalkthrough, type CaseWalkthrough } from "./case_walkthrough.ts";
 import { classifyEvidenceTier, generatedResponse } from "./insights.ts";
 import type { ProbeReview } from "./probe_assessment.ts";
-import { generationProbe } from "./probe_policy.ts";
+import { generationProbe, probeLayer, type ProbeLayer } from "./probe_policy.ts";
 import type { Finding, Probe, ProbeRun, Protocol, Turn } from "./types.ts";
 import { isObj } from "./util.ts";
 import { wireEndpoint } from "./wire_contracts.ts";
@@ -23,6 +23,7 @@ export interface CaseEntry {
   id: string;
   title: string;
   group: string;
+  layer?: ProbeLayer;
   target: string;
   protocol: Protocol;
   feature: string;
@@ -102,7 +103,7 @@ export function buildCaseEntry(
   });
   const outcome = { pass: "passed", expected: "expected", difference: "difference", access: "refused", optional: "pending", observation: "pending", setup: "pending", unverified: "pending", skipped: "skipped" }[review.verdict];
   return {
-    id: run.probe_id, title: caseLabel(probe?.title ?? run.probe_id), group: caseLabel(probe?.group ?? "旧记录"),
+    id: run.probe_id, title: caseLabel(probe?.title ?? run.probe_id), group: caseLabel(probe?.group ?? "旧记录"), layer: probeLayer(probe, run.probe_id),
     protocol: run.protocol, target: run.target, feature: review.summary.feature, verdict: review.verdict, policy: review.policy, label: review.label,
     notes: [...new Set(review.observations.flatMap((a) => a.actual ? [a.actual] : []))],
     walkthrough: caseWalkthrough(probe, run, review), endpoint: wireEndpoint(run, probe), generated,

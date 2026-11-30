@@ -1,9 +1,22 @@
 import { readFileSync } from "node:fs";
 import type { CustomerReport } from "./customer_report.ts";
+import { COMPARISON_CASES } from "./customer_report.ts";
 import { customerAnalytics, customerChartCss, reviewHref } from "./customer_charts.ts";
 import { caseExplorerCss, caseExplorerHtml } from "./case_explorer_render.ts";
-import { replayAgent } from "./insights.ts";
+import { GRADE_LABEL, replayAgent } from "./insights.ts";
+import type { Protocol } from "./types.ts";
 import { escapeHtml, escapeMarkdown } from "./util.ts";
+
+const PROTO_NAME: Record<Protocol, string> = {
+  openai_chat: "OpenAI Chat Completions",
+  openai_responses: "OpenAI Responses",
+  anthropic_messages: "Anthropic Messages",
+  gemini_generate: "Gemini GenerateContent",
+};
+
+function formatDuration(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
+}
 
 type Route = CustomerReport["routes"][number];
 type WireRow = Route["structures"][number];
@@ -136,22 +149,29 @@ function capabilityList(route: Route, cases: Case[], format: Format): string {
   if (!route.capabilities.length) return "";
   const counts = new Map<number, number>();
   for (const c of cases) for (const i of c.capabilities ?? []) counts.set(i, (counts.get(i) ?? 0) + 1);
-  const records = route.capabilities.map((row, index) => {
+  const items = route.capabilities.map((row, index) => {
     const count = counts.get(index);
     const link = count ? evidenceLink(format, `查看全部 ${count} 个相关用例`, { target: route.target, protocol: route.protocol, capability: index }) : "";
     const title = `${row.feature} · ${CAP_STATE[row.state]}`;
-    if (format === "md") return mdDetails(title, [mdFields(capabilityFields(row)), link, mdSource(row.source).trim()].filter(Boolean).join("\n\n"));
-    return `<details class="customer-comparison"><summary>${escapeHtml(title)}</summary>${htmlFields(capabilityFields(row))}${link ? `<p>${link}</p>` : ""}${htmlSource(row.source)}</details>`;
+    const rendered = format === "md"
+      ? mdDetails(title, [mdFields(capabilityFields(row)), link, mdSource(row.source).trim()].filter(Boolean).join("\n\n"))
+      : `<details class="customer-comparison"><summary>${escapeHtml(title)}</summary>${htmlFields(capabilityFields(row))}${link ? `<p>${link}</p>` : ""}${htmlSource(row.source)}</details>`;
+    return { row, rendered };
   });
+  const highlighted = items.filter(({ row }, idx) => row.state === "difference" || row.state === "setup" || idx < 2).map((x) => x.rendered);
+  const folded = items.filter(({ row }, idx) => !(row.state === "difference" || row.state === "setup" || idx < 2)).map((x) => x.rendered);
   const heading = format === "md" ? "#### 能力表现与建议" : "<h4>能力表现与建议</h4>";
-  const more = records.length > 2 ? (format === "md" ? mdDetails : htmlDetails)(`其余 ${records.length - 2} 项能力记录`, records.slice(2).join("\n\n")) : "";
-  return [heading, ...records.slice(0, 2), more].filter(Boolean).join(format === "md" ? "\n\n" : "");
+  const more = folded.length ? (format === "md" ? mdDetails : htmlDetails)(`其余 ${folded.length} 项能力记录`, folded.join("\n\n")) : "";
+  return [heading, ...highlighted, more].filter(Boolean).join(format === "md" ? "\n\n" : "");
 }
 
 function routeSections(report: CustomerReport, format: Format): string {
   const routeKey = ({ target, protocol }: Pick<Route, "target" | "protocol">) => JSON.stringify([target, protocol]);
   const casesByRoute = Map.groupBy(report.casebook ?? [], routeKey);
-  return report.routes.map((route) => {
+  const executedRoutes = report.routes.filter((r) => (r.metrics?.executed ?? 0) > 0);
+  const untestedRoutes = executedRoutes.length ? report.routes.filter((r) => !(r.metrics?.executed ?? 0)) : [];
+  const mainRoutes = executedRoutes.length ? executedRoutes : report.routes;
+  const rendered = mainRoutes.map((route) => {
     const cases = casesByRoute.get(routeKey(route)) ?? [];
     const scope = { target: route.target, protocol: route.protocol };
     const name = `${route.name} · ${route.target}`;
@@ -167,8 +187,8 @@ function routeSections(report: CustomerReport, format: Format): string {
     const details = [wireChecklist(route, format), capabilityList(route, cases, format)];
     if (format === "md") return [
       `### ${escapeMarkdown(name)}`, `**${escapeMarkdown(route.access)}**${evidence ? ` · ${escapeMarkdown(evidence)}` : ""}`, action,
-      ...(route.model ? [`- **模型**　${escapeMarkdown(route.model)}`] : []), `- **原生 API 路径**　${mdCode(route.endpoint)}`,
-      `- **实测请求地址**　${route.addresses.map(mdCode).join("、") || "没有可用的请求地址记录。"}`,
+      ...(route.model ? [`- **模型**：${escapeMarkdown(route.model)}`] : []), `- **原生 API 路径**：${mdCode(route.endpoint)}`,
+      `- **实测请求地址**：${route.addresses.map(mdCode).join("、") || "没有可用的请求地址记录。"}`,
       links.join(" · "), mdSource(route.source).trim(), ...details,
     ].filter(Boolean).join("\n\n");
     return `<article class="customer-route"><h3>${escapeHtml(name)}</h3>
@@ -177,7 +197,15 @@ function routeSections(report: CustomerReport, format: Format): string {
       <div><dt>原生 API 路径</dt><dd><code>${escapeHtml(route.endpoint)}</code></dd></div>
       <div><dt>实测请求地址</dt><dd>${route.addresses.length ? route.addresses.map((a) => `<code>${escapeHtml(a)}</code>`).join("<br>") : "没有可用的请求地址记录。"}</dd></div></dl>
       ${links.length ? `<p>${links.join(" · ")}</p>` : ""}${htmlSource(route.source)}${details.join("")}</article>`;
-  }).join(format === "md" ? "\n\n" : "");
+  });
+  if (untestedRoutes.length) {
+    if (format === "md") {
+      rendered.push(`### 未测协议\n\n${untestedRoutes.map((r) => `- ${escapeMarkdown(r.name)} · ${escapeMarkdown(r.target)}（未执行）`).join("\n")}`);
+    } else {
+      rendered.push(`<details class="customer-untested"><summary>未测协议（${untestedRoutes.length} 项 · 未执行）</summary><ul>${untestedRoutes.map((r) => `<li>${escapeHtml(r.name)} · ${escapeHtml(r.target)}（未执行）</li>`).join("")}</ul></details>`);
+    }
+  }
+  return rendered.join(format === "md" ? "\n\n" : "");
 }
 
 function summaryLinks(cases: Case[], format: Format): string {
@@ -191,9 +219,97 @@ function summaryLinks(cases: Case[], format: Format): string {
 }
 
 function agentLink(agent: CustomerReport["agents"][number], cases: Case[], format: Format): string {
-  const runs = cases.filter((c) => !c.skipped && c.target === agent.target && replayAgent(c.id, c.protocol) === agent.name);
+  const runs = cases.filter((c) => !c.skipped && c.target === agent.target && (agent.probes?.includes(c.id) || replayAgent(c.id, c.protocol, true) === agent.name));
   if (!runs.length) return "";
-  return evidenceLink(format, `查看 ${runs.length} 个回放用例`, { target: agent.target, protocol: runs[0]!.protocol, executed: 1, probe: [...new Set(runs.map((c) => c.id))] });
+  const protos = new Set(runs.map((c) => c.protocol));
+  const filters: Parameters<typeof reviewHref>[0] = {
+    target: agent.target,
+    executed: 1,
+    probe: [...new Set(runs.map((c) => c.id))],
+  };
+  if (protos.size === 1) filters.protocol = runs[0]!.protocol;
+  return evidenceLink(format, `查看 ${runs.length} 个关联用例`, filters);
+}
+
+function clusterSection(report: CustomerReport, format: Format): string {
+  const clusters = report.clusters ?? [];
+  if (!clusters.length) return "";
+  if (format === "md") {
+    const rows = clusters.map((c) => {
+      const link = evidenceLink("md", `${c.probes.length} 个探针`, { target: c.target, protocol: c.protocol, verdict: "difference", probe: c.probes });
+      return `| ${c.severity} | ${escapeMarkdown(c.target)} | ${escapeMarkdown(PROTO_NAME[c.protocol] ?? c.protocol)} | ${escapeMarkdown(c.feature)}（${escapeMarkdown(c.label)}） | ${escapeMarkdown(c.tier)} | ${c.count} | ${link} |`;
+    });
+    return ["## 已证实差异的根因聚合", "| 等级 | 目标 | 协议 | 能力与类别 | 依据 | 条数 | 相关用例 |", "| --- | --- | --- | --- | --- | --- | --- |", ...rows].join("\n");
+  }
+  const rows = clusters.map((c) => {
+    const link = evidenceLink("html", `${c.probes.length} 个探针`, { target: c.target, protocol: c.protocol, verdict: "difference", probe: c.probes });
+    return `<tr><td><span class="sev ${escapeHtml(c.severity)}">${escapeHtml(c.severity)}</span></td><td>${escapeHtml(c.target)}</td><td>${escapeHtml(PROTO_NAME[c.protocol] ?? c.protocol)}</td><td>${escapeHtml(c.feature)}（${escapeHtml(c.label)}）</td><td>${escapeHtml(c.tier)}</td><td>${c.count}</td><td>${link}</td></tr>`;
+  }).join("");
+  return `<section><h2>已证实差异的根因聚合</h2><p>按同一目标、协议、严重级和差异类别归并已核实的发现，便于快速定位系统性问题。</p><div class="cc-table-scroll"><table class="plain"><thead><tr><th>等级</th><th>目标</th><th>协议</th><th>能力与类别</th><th>依据</th><th>条数</th><th>相关用例</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+
+function scorecardHtml(report: CustomerReport): string {
+  if (!report.routes.length) return "";
+  const cases = report.casebook ?? [];
+  const hasLayered = cases.some((c) => c.layer === "platform" || c.layer === "auto");
+  const multiTarget = new Set(report.routes.map((r) => r.target)).size > 1;
+  const casesByRoute = Map.groupBy(cases, (c) => `${c.target}\0${c.protocol}`);
+  const executed = report.routes.filter((r) => (r.metrics?.executed ?? 0) > 0);
+  const untested = report.routes.filter((r) => !(r.metrics?.executed ?? 0));
+  const cards = executed.map((route) => {
+    const m = route.metrics;
+    const routeCases = casesByRoute.get(`${route.target}\0${route.protocol}`) ?? [];
+    const coreCases = hasLayered ? routeCases.filter((c) => (c.layer ?? "core") === "core") : routeCases;
+    const execCore = coreCases.filter((c) => !c.skipped);
+    const coreExec = m?.coreExecuted ?? execCore.length;
+    const posPass = m?.corePassed ?? execCore.filter((c) => c.verdict === "pass").length;
+    const coreExpected = m?.coreExpected ?? execCore.filter((c) => c.verdict === "expected").length;
+    const diffs = m?.coreDifferences ?? execCore.filter((c) => c.verdict === "difference").length;
+    const coreOpt = m?.coreOptional ?? execCore.filter((c) => c.verdict === "optional").length;
+    const posScored = posPass + diffs;
+    const hasGen = coreCases.some((c) => c.generated) || routeCases.some((c) => c.generated);
+    const posRate = posScored > 0 && hasGen ? `${((posPass / posScored) * 100).toFixed(1)}%` : "—";
+    const covRate = coreExec > 0 && hasGen ? `${(((posPass + coreExpected) / coreExec) * 100).toFixed(1)}%` : "—";
+    const s12 = m ? m.coreS1 + m.coreS2 : execCore.filter((c) => c.verdict === "difference" && (c.severity.includes("S1") || c.severity.includes("S2"))).length;
+    const lat = m?.latencySamples ? formatDuration(m.p50) : "—";
+    const grade = m?.grade ?? (route.access === "接入失败" ? "failed" : route.access === "已收到生成响应" ? (diffs ? "degraded" : "compatible") : "unverified");
+    const badge = GRADE_LABEL[grade];
+    const state = grade === "compatible" ? "ok" : grade === "failed" ? "failed" : grade === "limited" ? "warn" : "unknown";
+    const gateIssues = [...(m?.gateFailed ?? []), ...(m?.gateRejected ?? [])];
+    const href = reviewHref(hasLayered ? { target: route.target, protocol: route.protocol, layer: "core" } : { target: route.target, protocol: route.protocol });
+    return `<a class="sc-card" data-access="${state}" href="${escapeHtml(href)}">
+      <div class="sc-head"><strong>${escapeHtml(route.name)}</strong><span class="sc-badge" data-access="${state}">${escapeHtml(badge)}</span></div>
+      ${multiTarget ? `<div class="sc-target">${escapeHtml(route.target)}</div>` : ""}
+      <div class="sc-stats">
+        <span>正向通过 <b>${escapeHtml(posRate)}</b>${posScored > 0 && hasGen ? `（${posPass}/${posScored}）` : ""}${coreExpected ? ` · 反向符合 ${coreExpected}` : ""}</span>
+        <span>完成度 <b>${escapeHtml(covRate)}</b>（核心 ${coreExec} 项${coreOpt ? `，含 ${coreOpt} 项未证实/被拒` : ""}）</span>
+        <span>${diffs ? `${diffs} 项差异${s12 ? `（含 ${s12} 项 S1/S2）` : ""}` : "0 项差异"} · P50 ${escapeHtml(lat)}</span>
+        ${gateIssues.length ? `<div class="sc-gate">必过门禁未过：${escapeHtml(gateIssues.join("、"))}</div>` : ""}
+      </div>
+    </a>`;
+  }).join("");
+  const untestedLine = untested.length
+    ? `<p class="customer-untested">未测协议：${untested.map((r) => `${escapeHtml(multiTarget ? `${r.target} · ${r.name}` : r.name)}（未执行）`).join("、")}</p>`
+    : "";
+  return `<section class="customer-scorecard"><h2>协议总览</h2>${cards ? `<div class="sc-grid">${cards}</div>` : ""}${untestedLine}</section>`;
+}
+
+function agentSection(report: CustomerReport, cases: Case[], format: Format): string {
+  if (!report.agents.length) return "";
+  const active = report.agents.filter((a) => a.result !== "尚缺客户端回放证据");
+  if (format === "md") {
+    if (!active.length) return ["## Agent 请求回放", "本次运行未包含编码 Agent 专属请求回放探针（可在运行页选择对应 Agent 回放预设验证）。"].join("\n\n");
+    const out = ["## Agent 请求回放", REPLAY_SCOPE];
+    for (const agent of active) {
+      out.push(`### ${escapeMarkdown(agent.name)} · ${escapeMarkdown(agent.target)}`, `**${escapeMarkdown(agent.result)}**`, escapeMarkdown(agent.explanation));
+      if (agent.next) out.push(`**建议操作**：${escapeMarkdown(agent.next)}`);
+      const link = agentLink(agent, cases, "md");
+      if (link) out.push(link);
+    }
+    return out.join("\n\n");
+  }
+  if (!active.length) return `<section><h2>Agent 请求回放</h2><p class="customer-untested">本次运行未包含编码 Agent 专属请求回放探针（可在运行页选择对应 Agent 回放预设验证）。</p></section>`;
+  return `<section><h2>Agent 请求回放</h2><p>${REPLAY_SCOPE}</p>${active.map((agent) => `<article class="customer-agent"><h3>${escapeHtml(agent.name)} · ${escapeHtml(agent.target)}</h3><p><strong>${escapeHtml(agent.result)}</strong></p><p>${escapeHtml(agent.explanation)}</p>${agent.next ? `<p><strong>建议操作：</strong>${escapeHtml(agent.next)}</p>` : ""}${agentLink(agent, cases, "html")}</article>`).join("")}</section>`;
 }
 
 const REPLAY_SCOPE = "通过探针回放请求与响应。真实客户端的命令执行、文件读写和工具权限需另行验证。";
@@ -208,6 +324,20 @@ export const customerCss = `
 .customer-route,.customer-agent{border:1px solid var(--line,#a0a0a0);border-radius:.5rem;background:var(--panel,transparent);padding:clamp(.7rem,2vw,1.2rem);margin:.7rem 0}
 .customer-report .customer-access{border-inline-start:3px solid var(--accent,currentColor);padding-inline-start:.7rem;margin-block:.7rem}
 .customer-report .customer-access[data-access=failed]{border-color:#c03329;color:#a62720}.customer-report .customer-access[data-access=ok]{border-color:#337558}
+.customer-scorecard .sc-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:.65rem;margin:.6rem 0}
+.customer-scorecard .sc-card{display:grid;gap:.35rem;padding:.75rem .9rem;border:1px solid var(--line,#a0a0a0);border-radius:.5rem;background:var(--panel,transparent);text-decoration:none;color:inherit}
+.customer-scorecard .sc-card:hover{border-color:var(--accent,currentColor)}
+.customer-scorecard .sc-card[data-access=failed]{border-inline-start:3px solid #c03329}
+.customer-scorecard .sc-card[data-access=warn]{border-inline-start:3px solid #c78333}
+.customer-scorecard .sc-card[data-access=ok]{border-inline-start:3px solid #337558}
+.customer-scorecard .sc-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem}
+.customer-scorecard .sc-badge{font-size:.78rem;padding:.1rem .45rem;border-radius:999px;border:1px solid var(--line,#a0a0a0)}
+.customer-scorecard .sc-badge[data-access=ok]{color:#2b7a4b;border-color:#337558}
+.customer-scorecard .sc-badge[data-access=warn]{color:#b46218;border-color:#c78333}
+.customer-scorecard .sc-badge[data-access=failed]{color:#c03329;border-color:#c03329}
+.customer-scorecard .sc-target,.customer-scorecard .sc-stats,.customer-untested{font-size:.86rem;opacity:.85}
+.customer-scorecard .sc-stats{display:grid;gap:.15rem}
+.customer-scorecard .sc-gate{color:#b46218;font-weight:600}
 .customer-report h4{margin-block:1rem .4rem}
 .customer-comparison{border-block-start:1px solid var(--line,#a0a0a0);padding-block:.6rem}
 .customer-report dl>div{display:grid;grid-template-columns:minmax(0,6rem) minmax(0,1fr);gap:.55rem;padding:.12em 0}
@@ -230,10 +360,12 @@ export function customerHtml(report: CustomerReport, interactive = false): strin
   const cases = report.casebook ?? [];
   return `<div class="customer-report">
   <section><h2>总体结论</h2>${report.summary.length ? `<p><strong>${escapeHtml(report.summary[0])}</strong></p>` : ""}${report.summary.length > 1 ? `<ul class="customer-checklist">${report.summary.slice(1).map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>` : ""}${cases.length ? `<p>${summaryLinks(cases, "html")}</p>` : ""}</section>
+  ${scorecardHtml(report)}
   ${customerAnalytics(report, "html")}
-  ${caseExplorerHtml(cases, interactive)}
+  ${clusterSection(report, "html")}
   ${report.routes.length ? `<section><h2>协议接入与兼容性</h2>${routeSections(report, "html")}</section>` : ""}
-  ${report.agents.length ? `<section><h2>Agent 请求回放</h2><p>${REPLAY_SCOPE}</p>${report.agents.map((agent) => `<article class="customer-agent"><h3>${escapeHtml(agent.name)} · ${escapeHtml(agent.target)}</h3><p><strong>${escapeHtml(agent.result)}</strong></p><p>${escapeHtml(agent.explanation)}</p>${agent.next ? `<p><strong>建议操作</strong>　${escapeHtml(agent.next)}</p>` : ""}${agentLink(agent, cases, "html")}</article>`).join("")}</section>` : ""}
+  ${agentSection(report, cases, "html")}
+  ${caseExplorerHtml(cases, interactive)}
   ${report.limitations.length ? `<section><h2>本次验证范围</h2><ul>${report.limitations.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul></section>` : ""}
   ${report.severity.length ? htmlDetails("影响等级说明", `<p>${SEVERITY_SCOPE}</p><dl>${report.severity.map((item) => `<div><dt>${escapeHtml(item.code)}</dt><dd>${escapeHtml(item.meaning)}</dd></div>`).join("")}</dl>`) : ""}
 </div>`;
@@ -253,17 +385,120 @@ export function customerPage(report: CustomerReport): string {
 export function customerMarkdown(report: CustomerReport): string {
   const cases = report.casebook ?? [];
   const out = ["# 网关兼容性报告", "将本文件与同目录的 `customer.html` 一起保存。数值和用例链接会在该网页中打开对应的离线证据。", "## 总体结论", ...report.summary.map(escapeMarkdown), summaryLinks(cases, "md"), customerAnalytics(report, "md")];
+  if (report.clusters?.length) out.push(clusterSection(report, "md"));
   if (report.routes.length) out.push("## 协议接入与兼容性", routeSections(report, "md"));
-  if (report.agents.length) {
-    out.push("## Agent 请求回放", REPLAY_SCOPE);
-    for (const agent of report.agents) {
-      out.push(`### ${escapeMarkdown(agent.name)} · ${escapeMarkdown(agent.target)}`, `**${escapeMarkdown(agent.result)}**`, escapeMarkdown(agent.explanation));
-      if (agent.next) out.push(`**建议操作**　${escapeMarkdown(agent.next)}`);
-      const link = agentLink(agent, cases, "md");
-      if (link) out.push(link);
+  if (report.agents.length) out.push(agentSection(report, cases, "md"));
+  if (report.limitations.length) out.push("## 本次验证范围", report.limitations.map((line) => `- ${escapeMarkdown(line)}`).join("\n"));
+  if (report.severity.length) out.push(mdDetails("影响等级说明", `${SEVERITY_SCOPE}\n\n${report.severity.map((item) => `- **${escapeMarkdown(item.code)}**：${escapeMarkdown(item.meaning)}`).join("\n")}`));
+  return out.join("\n\n") + "\n";
+}
+
+/** Pure standard Markdown summary without base64 SVG or giant collapsible sections, safe for GitHub / Notion / Feishu. */
+export function customerSummaryMarkdown(report: CustomerReport): string {
+  const cases = report.casebook ?? [];
+  const hasLayered = cases.some((c) => c.layer === "platform" || c.layer === "auto");
+  const casesByRoute = Map.groupBy(cases, (c) => `${c.target}\0${c.protocol}`);
+  const out: string[] = [
+    "# 网关兼容性评估摘要",
+    "## 总体结论",
+    report.summary.map((line) => `- ${escapeMarkdown(line)}`).join("\n"),
+  ];
+
+  if (report.routes.length) {
+    const executedRoutes = report.routes.filter((r) => (r.metrics?.executed ?? 0) > 0);
+    const untestedRoutes = executedRoutes.length ? report.routes.filter((r) => !(r.metrics?.executed ?? 0)) : [];
+    const tableRoutes = executedRoutes.length ? executedRoutes : report.routes;
+    const routeRows = tableRoutes.map((route) => {
+      const m = route.metrics;
+      const routeCases = casesByRoute.get(`${route.target}\0${route.protocol}`) ?? [];
+      const coreCases = hasLayered ? routeCases.filter((c) => (c.layer ?? "core") === "core") : routeCases;
+      const executedCore = coreCases.filter((c) => !c.skipped);
+      const coreExec = m?.coreExecuted ?? executedCore.length;
+      const posPass = m?.corePassed ?? executedCore.filter((c) => c.verdict === "pass").length;
+      const expectedCore = m?.coreExpected ?? executedCore.filter((c) => c.verdict === "expected").length;
+      const diffCore = m?.coreDifferences ?? executedCore.filter((c) => c.verdict === "difference").length;
+      const optCore = m?.coreOptional ?? executedCore.filter((c) => c.verdict === "optional").length;
+      const posScored = posPass + diffCore;
+      const hasGen = executedCore.some((c) => c.generated) || routeCases.some((c) => c.generated);
+      const posRate = posScored > 0 && hasGen ? `${((posPass / posScored) * 100).toFixed(1)}%` : "—";
+      const covRate = coreExec > 0 && hasGen ? `${(((posPass + expectedCore) / coreExec) * 100).toFixed(1)}%` : "—";
+      const grade = m ? GRADE_LABEL[m.grade] : route.access;
+      const lat = m?.latencySamples ? `${formatDuration(m.p50)} / ${formatDuration(m.p95)}` : "—";
+      const extraCount = routeCases.filter((c) => !c.skipped && (c.layer === "platform" || c.layer === "auto")).length;
+      return `| ${escapeMarkdown(route.target)} | ${escapeMarkdown(route.name)} | ${escapeMarkdown(grade)} | ${coreExec} | ${posPass} | ${expectedCore} | ${diffCore} | ${optCore} | ${posRate} | ${covRate} | ${lat} | ${extraCount} |`;
+    });
+    out.push(
+      "## 核心协议兼容性汇总",
+      [
+        "| 目标 | 协议 | 综合评级 | 核心用例 | 正向通过 | 反向符合 | 已证实差异 | 未证实/可选 | 正向通过率 | 核心完成度 | P50 / P95 | 1P 平台/自动探测 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ...routeRows,
+      ].join("\n"),
+    );
+    if (untestedRoutes.length) {
+      out.push(`未测协议：${untestedRoutes.map((r) => `${escapeMarkdown(r.target)} · ${escapeMarkdown(r.name)}（未执行）`).join("、")}`);
+    }
+
+    const matrixCols = executedRoutes.length ? executedRoutes : report.routes;
+    const matrixHeader = ["场景与探针", ...matrixCols.map((r) => `${r.target} · ${r.name}`)];
+    const allMatrixRows = Object.entries(COMPARISON_CASES).map(([id, label]) => {
+      let hasActive = false;
+      const cols = matrixCols.map((r) => {
+        const matched = (casesByRoute.get(`${r.target}\0${r.protocol}`) ?? []).filter((c) => c.id === id);
+        if (!matched.length) return r.cases[id]?.state === "outside" ? "用例范围外" : "未执行";
+        hasActive = true;
+        const verdict = matched[0]!.verdict;
+        return escapeMarkdown(matched.every((c) => c.verdict === verdict) ? matched[0]!.label : "结果不一");
+      });
+      return { hasActive, line: `| ${escapeMarkdown(`${label} · ${id}`)} | ${cols.join(" | ")} |` };
+    });
+    const activeMatrixRows = allMatrixRows.filter((r) => r.hasActive).map((r) => r.line);
+    if (activeMatrixRows.length) {
+      out.push(
+        "## 核心功能实测矩阵",
+        [
+          `| ${matrixHeader.map(escapeMarkdown).join(" | ")} |`,
+          `| ${matrixHeader.map(() => "---").join(" | ")} |`,
+          ...activeMatrixRows,
+        ].join("\n"),
+      );
+    } else {
+      out.push("## 核心功能实测矩阵", "本次运行未包含核心功能实测矩阵的代表用例。");
     }
   }
-  if (report.limitations.length) out.push("## 本次验证范围", report.limitations.map((line) => `- ${escapeMarkdown(line)}`).join("\n"));
-  if (report.severity.length) out.push(mdDetails("影响等级说明", `${SEVERITY_SCOPE}\n\n${report.severity.map((item) => `- **${escapeMarkdown(item.code)}**　${escapeMarkdown(item.meaning)}`).join("\n")}`));
+
+  if (report.clusters?.length) {
+    const rows = report.clusters.map((c) =>
+      `| ${c.severity} | ${escapeMarkdown(c.target)} | ${escapeMarkdown(PROTO_NAME[c.protocol] ?? c.protocol)} | ${escapeMarkdown(c.feature)}（${escapeMarkdown(c.label)}） | ${escapeMarkdown(c.tier)} | ${c.count} | ${escapeMarkdown(c.probes.slice(0, 5).join(", ") + (c.probes.length > 5 ? ` 等 ${c.probes.length} 项` : ""))} |`);
+    out.push(
+      "## 已证实差异的根因聚合",
+      [
+        "| 等级 | 目标 | 协议 | 能力与类别 | 依据 | 条数 | 代表探针 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+        ...rows,
+      ].join("\n"),
+    );
+  }
+
+  const activeAgents = report.agents.filter((a) => a.result !== "尚缺客户端回放证据");
+  if (activeAgents.length) {
+    out.push(
+      "## Agent 请求回放汇总",
+      [
+        "| 目标 | 客户端 | 结论 | 说明 |",
+        "| --- | --- | --- | --- |",
+        ...activeAgents.map((a) => `| ${escapeMarkdown(a.target)} | ${escapeMarkdown(a.name)} | ${escapeMarkdown(a.result)} | ${escapeMarkdown(a.explanation)} |`),
+      ].join("\n"),
+    );
+  } else if (report.agents.length) {
+    out.push("## Agent 请求回放汇总", "本次运行未包含编码 Agent 专属请求回放探针。");
+  }
+
+  if (report.limitations.length) {
+    out.push("## 本次验证范围", report.limitations.map((line) => `- ${escapeMarkdown(line)}`).join("\n"));
+  }
+  if (report.severity.length) {
+    out.push("## 影响等级说明", report.severity.map((item) => `- **${escapeMarkdown(item.code)}**：${escapeMarkdown(item.meaning)}`).join("\n"));
+  }
   return out.join("\n\n") + "\n";
 }

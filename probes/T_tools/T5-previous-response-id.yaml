@@ -8,6 +8,7 @@ description: >
 protocols: [openai_responses]
 oracle: [shape, baseline_diff]
 cost: low
+scope: platform
 mock_script: memory_followup
 request:
   max_tokens: 1500

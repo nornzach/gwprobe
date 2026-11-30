@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildCustomerReport } from "../src/customer_report.ts";
-import { customerMarkdown, customerPage } from "../src/customer_render.ts";
+import { customerMarkdown, customerPage, customerSummaryMarkdown } from "../src/customer_render.ts";
 import { buildTargetStats } from "../src/insights.ts";
 import { ADAPTERS } from "../src/protocols/index.ts";
 import type { ReportData } from "../src/report.ts";
@@ -143,4 +143,82 @@ test("opaque IDs keep a successful round trip in pass and all grouped or per-tur
   assert.match(page, /href="#review\?target=fixture&amp;protocol=openai_chat&amp;rule=\d+&amp;wire=match"/);
   assert.ok(page.includes(`id="case-rules-${encodeURIComponent(JSON.stringify(["fixture", "openai_chat", "unassessed"]))}" tabindex="-1"><summary>未取得样本`));
   assert.doesNotMatch(page, /opaque_fixture_123|private-customer-instruction/);
+});
+
+test("1P platform probes and AUTO probes are separated from core compatibility pass rate and summary.md has no base64 SVG", () => {
+  const coreProbe: Probe = { ...base, id: "A1-single-tool-roundtrip", expect: { ok: true, text_matches: ["ok"] } };
+  const computerUse: Probe = {
+    id: "CAP-ant-computer-use", title: "computer_20251124", group: "CAP", cost: "low", scope: "platform",
+    oracle: ["shape", "baseline_diff"], protocols: ["anthropic_messages"],
+    request: { messages: [{ role: "user", content: privatePrompt }] }, expect: { ok: true },
+  };
+  const webSearch: Probe = {
+    id: "T1-web-search-sync", title: "web search", group: "T", cost: "low", scope: "platform",
+    oracle: ["shape", "baseline_diff"], protocols: ["openai_chat"],
+    request: { messages: [{ role: "user", content: privatePrompt }] }, expect: { ok: true, server_tool: true },
+  };
+  const autoProbe: Probe = {
+    id: "AUTO-oai-chat-sample", title: "auto sample", group: "auto", pack: "auto", cost: "low",
+    oracle: ["shape"], protocols: ["openai_chat"],
+    request: { messages: [{ role: "user", content: privatePrompt }] },
+  };
+  const antReq = { model: "demo", max_tokens: 128, messages: [{ role: "user", content: privatePrompt }], tools: [{ type: "computer_20251124", name: "computer", display_width_px: 1024, display_height_px: 768 }] };
+  const antTurn = {
+    ir: ADAPTERS.anthropic_messages.parse(400, { type: "error", error: { type: "invalid_request_error", message: privatePrompt } }),
+    exchange: { url: "https://example.test/v1/messages", request_headers: {}, request_body: antReq, status: 400, headers: { "content-type": "application/json" }, json: { type: "error", error: { type: "invalid_request_error", message: privatePrompt } }, raw: "", latency_ms: 5, ttfb_ms: 2 },
+  };
+  const coreBadRun = run("E4-json-schema-output", [turn(200, 10, 5, envelope({ content: "not-json" }))]);
+  const platformChatRun = run("T1-web-search-sync", [turn(400, 5, 2, { error: { type: "invalid_request_error", message: privatePrompt, code: null, param: null } })]);
+  const platformAntRun = { ...run("CAP-ant-computer-use", [antTurn]), protocol: "anthropic_messages" as const };
+  const autoRun = run("AUTO-oai-chat-sample", [turn(400, 5, 2, { error: { type: "invalid_request_error", message: privatePrompt, code: null, param: null } })]);
+  const coreOkRun = run("A1-single-tool-roundtrip", [turn(200, 10, 5, envelope({ content: "ok" }), { model: "demo", messages: base.request.messages })]);
+  const report = data([coreProbe, base, computerUse, webSearch, autoProbe], [
+    coreOkRun, coreBadRun, platformChatRun, platformAntRun, autoRun,
+  ]);
+  report.findings.push(
+    { probe_id: "CAP-ant-computer-use", target: "fixture", protocol: "anthropic_messages", label: "REJECT_FLIP", severity: "S2", evidence_tier: "baseline_diff", message: "baseline accepted, target returned HTTP 400", turn: 1, evidence: { same_input: true, same_model: true, baseline_status: 200, target_status: 400 } },
+    { probe_id: "T1-web-search-sync", target: "fixture", protocol: "openai_chat", label: "REJECT_FLIP", severity: "S2", evidence_tier: "baseline_diff", message: "baseline accepted, target returned HTTP 400", turn: 1, evidence: { same_input: true, same_model: true, baseline_status: 200, target_status: 400 } },
+    { probe_id: "E4-json-schema-output", target: "fixture", protocol: "openai_chat", label: "SEMANTIC_DEGRADED", severity: "S2", evidence_tier: "behavioral", message: "not json", turn: 1 },
+  );
+  const stats = buildTargetStats(report);
+  const chatStats = stats.find((s) => s.protocol === "openai_chat")!;
+  assert.deepEqual(chatStats.layer_counts, { core: 2, platform: 1, auto: 1 });
+  assert.equal(chatStats.core_scored_runs, 2);
+  assert.equal(chatStats.core_pass_rate, 0.5);
+
+  const brief = buildCustomerReport(report, stats);
+  assert.equal(brief.casebook.find((c) => c.id === "CAP-ant-computer-use")?.verdict, "optional");
+  assert.equal(brief.casebook.find((c) => c.id === "CAP-ant-computer-use")?.layer, "platform");
+  assert.equal(brief.casebook.find((c) => c.id === "T1-web-search-sync")?.verdict, "optional");
+  assert.equal(brief.casebook.find((c) => c.id === "AUTO-oai-chat-sample")?.layer, "auto");
+  assert.equal(brief.clusters?.length, 1);
+  assert.equal(brief.clusters?.[0]?.probes[0], "E4-json-schema-output");
+
+  const html = customerPage(brief);
+  assert.match(html, /核心协议兼容分布/);
+  assert.match(html, /附加探测分布（1P 平台特性与自动字段探测，不计入兼容率）/);
+  assert.match(html, /已证实差异的根因聚合/);
+  assert.match(html, /customer-scorecard/);
+  assert.match(html, /协议总览/);
+  assert.match(html, /未测协议/);
+  assert.match(html, /本次运行未包含编码 Agent/);
+  assert.match(html, /正向通过/);
+  assert.match(html, /完成度/);
+  assert.match(html, /必过门禁未过：E4-json-schema-output/);
+  assert.ok(!html.includes('<article class="customer-agent">'));
+  assert.ok(html.indexOf("id=\"协议接入与兼容性\"") < html.indexOf("class=\"case-explorer\""));
+  assert.doesNotMatch(html, /private-customer-instruction/);
+
+  const summary = customerSummaryMarkdown(brief);
+  assert.match(summary, /核心协议兼容性汇总/);
+  assert.match(summary, /综合评级/);
+  assert.match(summary, /正向通过率/);
+  assert.match(summary, /核心完成度/);
+  assert.match(summary, /核心功能实测矩阵/);
+  assert.match(summary, /已证实差异的根因聚合/);
+  assert.match(summary, /\|\n\| --- \|.*\n\| /);
+  assert.match(summary, /10 ms/);
+  assert.doesNotMatch(summary, /0\.00s/);
+  assert.doesNotMatch(summary, /data:image\/svg\+xml;base64,/);
+  assert.doesNotMatch(summary, /private-customer-instruction/);
 });

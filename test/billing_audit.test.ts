@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { startMock, type MockServer } from "../src/mock/server.ts";
+import { reviewProbe } from "../src/probe_assessment.ts";
 import { inferModelFamily } from "../src/profiles.ts";
 import { collectFeatures } from "../src/signals.ts";
 import { checkModelSpoofing } from "../src/suite.ts";
@@ -119,4 +120,49 @@ test("inferModelFamily + checkModelSpoofing catches gpt-4o backed by a 1-digit t
   // 差值落在物理上不可能的范围（后端隐藏开销波动，实测 new-api 出现过 -1020）：既不报也不当证据
   const noisy = [mkRun("ID-tok-anchor-base", 2000), mkRun("ID-tok-anchor-digits", 980)];
   assert.equal(checkModelSpoofing("noisy", "openai", collectFeatures(noisy), noisy).length, 0);
+});
+
+test("P12-cache-control-effective classifies warm hits as pass, write-without-read as S2 difference, and 200-without-cache as unverified", async () => {
+  const { evaluate } = await import("../src/oracle.ts");
+  const { PROBES } = await import("./helpers/suite.ts");
+  const p12 = PROBES.find((p) => p.id === "P12-cache-control-effective")!;
+  assert.ok(p12);
+  const direct = await probeOnce(mockTarget("direct", mock.url, mock.url), p12.id, "anthropic_messages");
+  assert.equal(direct.findings.length, 0, describeFindings(direct.findings));
+  const passReview = reviewProbe(p12, direct.run, direct.findings);
+  assert.equal(passReview.verdict, "pass");
+  assert.match(passReview.summary.actual, /均命中缓存/);
+
+  const dummyEx = { url: "https://example.test/v1/messages", request_headers: {}, request_body: { model: "claude-test", max_tokens: 16, messages: [{ role: "user", content: "OK" }] }, status: 200, headers: {}, json: { type: "message", content: [{ type: "text", text: "OK" }] }, raw: "{}", latency_ms: 10, ttfb_ms: 5 };
+  const mkIr = (input: number, cached?: number, cache_write?: number) => ({
+    protocol: "anthropic_messages" as const,
+    status: 200,
+    ok: true,
+    text: "OK",
+    reasoning_present: false,
+    reasoning_chars: 0,
+    tool_calls: [],
+    server_tools: [],
+    citations: 0,
+    finish: "stop" as const,
+    metrics: { input, output: 5, ...(cached !== undefined ? { cached } : {}), ...(cache_write !== undefined ? { cache_write } : {}) },
+  });
+  const mkRun = (irs: ReturnType<typeof mkIr>[]): ProbeRun => ({
+    probe_id: p12.id, target: "gw", protocol: "anthropic_messages", run_id: "r1",
+    turns: [{ exchange: dummyEx, ir: irs[0]! }],
+    sent_bodies: [dummyEx.request_body], notes: [],
+    samples: irs.slice(1).map((ir) => ({ ir: [ir], called: [] })),
+    signals: [],
+  });
+
+  const rewriteRun = mkRun([mkIr(4500, 0, 4500), mkIr(4500, 0, 4500), mkIr(4500, 0, 4500)]);
+  const rewriteFindings = evaluate(p12, rewriteRun);
+  const rewriteReview = reviewProbe(p12, rewriteRun, rewriteFindings);
+  assert.equal(rewriteReview.verdict, "difference");
+  assert.equal(rewriteReview.summary.issue?.severity, "S2");
+
+  const uncachedRun = mkRun([mkIr(4500, 0, 0), mkIr(4500, 0, 0), mkIr(4500, 0, 0)]);
+  const uncachedFindings = evaluate(p12, uncachedRun);
+  const uncachedReview = reviewProbe(p12, uncachedRun, uncachedFindings);
+  assert.equal(uncachedReview.verdict, "unverified");
 });

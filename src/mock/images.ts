@@ -4,13 +4,14 @@ import { inflateSync } from "node:zlib";
 import type { Obj } from "../types.ts";
 
 const PNG_B64 = /^(?:data:image\/png;base64,)?(iVBORw0KGgo[A-Za-z0-9+/=]+)$/;
+const PDF_B64 = /^(?:data:application\/pdf;base64,)?(JVBERi0[A-Za-z0-9+/=]+)$/;
 
-function walk(x: unknown, out: string[]): void {
+function walkMatching(x: unknown, re: RegExp, out: string[]): void {
   if (typeof x === "string") {
-    const m = PNG_B64.exec(x);
+    const m = re.exec(x);
     if (m) out.push(m[1]!);
-  } else if (Array.isArray(x)) for (const v of x) walk(v, out);
-  else if (x && typeof x === "object") for (const v of Object.values(x as Obj)) walk(v, out);
+  } else if (Array.isArray(x)) for (const v of x) walkMatching(v, re, out);
+  else if (x && typeof x === "object") for (const v of Object.values(x as Obj)) walkMatching(v, re, out);
 }
 
 export function nameColor(r: number, g: number, b: number): string {
@@ -43,6 +44,20 @@ export function firstPixel(b64: string): [number, number, number] | undefined {
 
 export function inspectImages(body: Obj): { count: number; colors: string[] } {
   const found: string[] = [];
-  walk(body, found);
+  walkMatching(body, PNG_B64, found);
   return { count: found.length, colors: found.map((b) => { const p = firstPixel(b); return p ? nameColor(...p) : "other"; }) };
+}
+
+export function inspectPdfs(body: Obj): { count: number; texts: string[] } {
+  const found: string[] = [];
+  walkMatching(body, PDF_B64, found);
+  const texts: string[] = [];
+  for (const b of found) {
+    const raw = Buffer.from(b, "base64").toString("latin1");
+    for (const m of raw.matchAll(/\(([^()]{1,200})\)\s*Tj/g)) {
+      const cleaned = m[1]!.replaceAll("\\(", "(").replaceAll("\\)", ")").replaceAll("\\\\", "\\");
+      if (cleaned) texts.push(cleaned);
+    }
+  }
+  return { count: found.length, texts };
 }

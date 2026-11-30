@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildCustomerReport } from "./customer_report.ts";
 import { reviewHref } from "./customer_charts.ts";
-import { customerCss, customerHtml, customerMarkdown, customerPage, customerScript } from "./customer_render.ts";
+import { customerCss, customerHtml, customerMarkdown, customerPage, customerScript, customerSummaryMarkdown } from "./customer_render.ts";
 import { caseLabel } from "./casebook.ts";
 import type { Hint } from "./fingerprint.ts";
 import { buildAuditLedger, buildCredibility, buildLimitsComparison, type LimitComparisonRow } from "./insights.ts";
@@ -81,11 +81,13 @@ export function writeReportViews(dir: string, data: ReportData) {
   const md = join(dir, "report.md");
   const html = join(dir, "report.html");
   const customer = join(dir, "customer.html");
+  const summary = join(dir, "summary.md");
   writeFileSync(md, renderMarkdown(data, report));
   writeFileSync(html, renderHtml(data, report));
   writeFileSync(customer, customerPage(report));
   writeFileSync(join(dir, "customer.md"), customerMarkdown(report));
-  return { md, html, customer };
+  writeFileSync(summary, customerSummaryMarkdown(report));
+  return { md, html, customer, summary };
 }
 
 interface AuditFact { name: string; value: string; link?: string }

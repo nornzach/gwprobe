@@ -9,6 +9,7 @@ description: >
 protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
 oracle: [shape, baseline_diff]
 cost: low
+scope: platform
 mock_script: search_answer
 request:
   max_tokens: 2000

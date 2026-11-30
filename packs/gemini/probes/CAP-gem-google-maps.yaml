@@ -3,6 +3,7 @@ group: CAP
 title: googleMaps 工具：返回地图 grounding
 capability: gemini.google_maps
 cost: low
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [gemini_generate]
 real_only: true

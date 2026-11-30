@@ -82,6 +82,10 @@ export const geminiGenerate: Adapter = {
     if (req.max_tokens !== undefined) gc.maxOutputTokens = req.max_tokens;
     if (req.temperature !== undefined) gc.temperature = req.temperature;
     if (req.top_p !== undefined) gc.topP = req.top_p;
+    if (req.top_k !== undefined) gc.topK = req.top_k;
+    if (req.presence_penalty !== undefined) gc.presencePenalty = req.presence_penalty;
+    if (req.frequency_penalty !== undefined) gc.frequencyPenalty = req.frequency_penalty;
+    if (req.seed !== undefined) gc.seed = req.seed;
     if (req.stop) gc.stopSequences = req.stop;
     if (req.response_format) {
       gc.responseMimeType = "application/json";

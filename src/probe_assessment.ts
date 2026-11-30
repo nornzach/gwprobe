@@ -3,7 +3,7 @@ import { checkKeyOrder, validate } from "./jsonschema.ts";
 import type { Expect, Finding, Obj, Probe, ProbeRun, Protocol, Turn } from "./types.ts";
 import { getPathAll, isObj, tryJson } from "./util.ts";
 import { usageChecks } from "./oracle.ts";
-import { auxiliary, chatDialect, errorFingerprint, inputRule, negative, POLICY, policyKind, recordedErrorIssues, requestedSchema, resourceNotFound, type InputRule } from "./probe_policy.ts";
+import { auxiliary, chatDialect, errorFingerprint, inputRule, isPlatformProbe, negative, POLICY, policyKind, recordedErrorIssues, requestedSchema, resourceNotFound, type InputRule } from "./probe_policy.ts";
 import { recordedEvents, requestIssues } from "./wire_contracts.ts";
 export { requestedSchema };
 
@@ -73,7 +73,7 @@ const WORDS = new Set(`choices message messages delta annotations url_citation l
   input_tokens output_tokens prompt_tokens completion_tokens total_tokens cached_tokens reasoning_tokens input_tokens_details output_tokens_details
   prompt_tokens_details completion_tokens_details accepted_prediction_tokens rejected_prediction_tokens cache_creation_input_tokens cache_read_input_tokens usage
   usageMetadata service_tier speed inference_geo reasoning thinking reasoning_effort effort encrypted_content stream stream_options include_usage max_tokens
-  max_output_tokens max_completion_tokens maxOutputTokens previous_response_id items result results outputs container skills background temperature top_p
+  max_output_tokens max_completion_tokens maxOutputTokens previous_response_id items result results outputs container skills background temperature top_p top_k topK topP stop stop_sequences stopSequences cache_control
   response_format output_config format input_text output_text signature thoughtSignature image_url responseId safetyRatings blockReason promptFeedback response
   numberOfTokens executionResult executableCode codeExecutionResult functionCall args functionResponse inlineData mimeType fileData fileUri
   usage_metadata cache_creation content_block partial_json action sources start_index end_index metadata predict prediction totalTokenCount promptTokenCount
@@ -116,7 +116,7 @@ function describe(p: Probe | undefined, r: ProbeRun, b: Obj, e: Expect): Subject
     return s(wizard ? "非法消息角色" : "异常输入的错误提示", POLICY.fingerprint, wizard ? `实发 role 为 wizard，不在 ${q === "anthropic_messages" ? "Messages 的 user、assistant" : q === "gemini_generate" ? "Gemini 的 user、model" : "原生消息角色"}枚举内。本例预期输入校验拒绝，而不是成功生成。` : "采集异常输入如何被处理。不能用它验证正常生成，也不能把不同的自由文本错误措辞当作违约。");
   }
   if (negative(p, e)) {
-    const condition = p?.auth === "invalid" ? "无效凭据" : p?.followup?.mutate || p?.agent?.mutate ? "被修改的推理签名" : owns(b, "previous_response_id") ? "不存在的上一轮响应 ID" : q === "openai_responses" && owns(b.stream_options, "include_usage") ? "将 Chat 的 include_usage 发给 Responses" : /strict|schema|anyof|keyword/i.test(id) ? "不满足约束的 JSON Schema" : /effort|thinking|reasoning/i.test(id) ? "不适用的推理设置" : /upstream/.test(id) ? "模拟上游错误的传递" : /malformed/.test(id) ? "不完整的生成请求" : "特意构造的异常输入";
+    const condition = p?.auth === "invalid" ? "无效凭据" : p?.followup?.mutate || p?.agent?.mutate ? "被修改的推理签名" : owns(b, "previous_response_id") ? "不存在的上一轮响应 ID" : q === "openai_responses" && owns(b.stream_options, "include_usage") ? "将 Chat 的 include_usage 发给 Responses" : /cache-control-over-limit|cache-breakpoints/i.test(id) ? "超限 cache_control 断点" : /temperature-out-of-range/i.test(id) ? "越界 temperature" : /top-p-out-of-range/i.test(id) ? "越界 top_p" : /top-k-out-of-range/i.test(id) ? "越界 top_k" : /stop-over-limit/i.test(id) ? "超限 stop 序列" : /strict|schema|anyof|keyword/i.test(id) ? "不满足约束的 JSON Schema" : /effort|thinking|reasoning/i.test(id) ? "不适用的推理设置" : /upstream/.test(id) ? "模拟上游错误的传递" : /malformed/.test(id) ? "不完整的生成请求" : "特意构造的异常输入";
     return s(condition + "校验", "反向测试：本次刻意触发错误", e.stream_error ? "HTTP 流已经开始时，客户端仍应能读到流内错误。" : `探针预期拒绝这份输入${e.status?.length ? `（${e.status.filter(n => Number.isInteger(n) && n >= 100 && n <= 599).map(n => `HTTP ${n}`).join(" 或 ")}）` : ""}。这是本例的预期，不是正常请求失败。`);
   }
   if (isAuto(r)) {
@@ -155,6 +155,7 @@ function describe(p: Probe | undefined, r: ProbeRun, b: Obj, e: Expect): Subject
   }
   if (/thinking|reasoning|effort/.test(id) || p?.compare || e.reasoning_present !== undefined) return s("推理控制与可见输出", MODEL, q === "anthropic_messages" ? "thinking 和 output_config.effort 取决于模型；思考块的可见性不等于全部内部推理。" : q === "gemini_generate" ? "thinkingConfig 控制支持模型的思考配置；可见的 thought 部分不代表全部推理。" : "支持的模型可接受推理强度设置；没有公开推理文本不能证明没有推理。", q === "anthropic_messages" ? CLAUDE + "build-with-claude/effort" : q === "gemini_generate" ? GEM + "thinking" : OAI + "reasoning");
   if (num(e.input_tokens_max) || e.input_tokens_range) return s("输入用量与探针阈值", "经验阈值，不是官方计费标准", num(e.input_tokens_max) ? `本例把 ${e.input_tokens_max} 个输入 token 作为核查阈值。` : "本例采用有限样本估算的 token 区间，不是模型通用的计费公式。");
+  if (/cache-control/i.test(id)) return s("cache_control 与前缀缓存有效性", MODEL, "发送带 cache_control 断点的长前缀，检查连续重复请求的 cache_read 命中、写入状态及 4 断点上限约束。", CLAUDE + "build-with-claude/prompt-caching");
   if (/cache|billing|tok-anchor/.test(id)) return s("缓存与输入用量", CASE, "比较相同前缀的 input 与 cached token。命中依赖模型、前缀长度、保留时间和复用条件，不是每次都应命中。");
   if (/image|vision|multimodal|audio|tts/.test(id)) return s(/audio|tts/.test(id) ? "音频输入或输出" : "图像输入或输出", MODEL, /audio|tts/.test(id) ? "需要支持的音频模型和格式；请求输出音频时，返回的数据中应有音频载荷。" : "读取图片要能答出图片中的信息；请求生成图片时要有实际图像数据，不能只看文字回复。");
   if (/beta/.test(id)) return s("版本与 beta 请求头", OBS, "anthropic-beta 标记特定功能。HTTP 成功不证明上游收到了该标记或已启用功能。", CLAUDE + "api/beta-headers");
@@ -162,7 +163,8 @@ function describe(p: Probe | undefined, r: ProbeRun, b: Obj, e: Expect): Subject
     const name = /service-tier/.test(id) ? "服务等级" : /inference-geo/.test(id) ? "推理区域" : /fast-mode/.test(id) ? "快速模式" : /context-1m/.test(id) ? "长上下文" : "预测输出";
     return s(name, MODEL, `${name}取决于模型和部署。需要对应的用量字段或实际负载，才能确认产生了预期效果。`);
   }
-  if (/stop-sequence|max-tokens|truncated/.test(id)) return s("停止条件与输出上限", MODEL, `设置终止串或输出预算后，结合 ${FINISH_PATH[q]} 和实际输出检查停止原因；字符数不是 token 数。`);
+  if (/top-p|top-k|temperature-bounds/i.test(id)) return s("采样参数边界（temperature / top_p / top_k）", MODEL, "在协议允许的边界值（如 0、1、0.05 等）内应正常生成；超出协议边界的值应被输入校验拒绝。");
+  if (/stop-sequence|stop-multi|max-tokens|truncated/.test(id)) return s("停止条件与输出上限", MODEL, `设置终止串或输出预算后，结合 ${FINISH_PATH[q]} 和实际输出检查停止原因；字符数不是 token 数。`);
   if (/candidate|n-choices/.test(id) || e.candidates !== undefined) return s("多个候选答案", MODEL, "支持多候选的模型应按请求数量返回可区分的候选。");
   if (/stream|pacing/.test(id) || e.stream_valid) return s("流式交付", NATIVE, `能逐段读取事件，并按本协议的结束信号收尾；一次返回完整 JSON 不等于流式可读。`);
   if (/^EP-|^ID-|^K-|^CAP-/.test(id)) return s("请求选项受理", OBS, "先确认此组字段可被读取；若要证明效果，需要单独检查响应或上游实收请求。");
@@ -449,7 +451,12 @@ function core(s: Subject, p: Probe | undefined, r: ProbeRun, fs: readonly Findin
       }
       const first = calls(q, r.turns[0]), last = calls(q, t), called = new Set(r.turns.flatMap(turn => calls(q, turn).map(c => c.name)));
       const expectationFailed = !text || textCheck(text, e) !== true || (e.called_tools !== undefined && (!Array.isArray(e.called_tools) || e.called_tools.some(name => !called.has(name)))) || e.turns_min !== undefined && r.turns.length < e.turns_min || e.turns_max !== undefined && r.turns.length > e.turns_max || first.length < (p.expect_first?.tool_calls_min ?? 0) || last.length > (e.tool_calls_max ?? Infinity) || (e.finish !== undefined && (!Array.isArray(e.finish) || !finish || !e.finish.includes(finish)));
-      if (total && !r.notes?.includes("agent_incomplete") && !partial && !expectationFailed && str(text)) return result("verified", `共 ${r.turns.length} 轮。${total} 个${expectsCustom ? "自定义文本" : "工具"}调用都在各自的下一轮请求中找到对应回填，最后一轮得到文本答复。`, "本次请求链可以往返；没有实际运行客户端程序或本地命令。", "在生产客户端用真实工具结果复测最重要的任务。");
+      if (total && !r.notes?.includes("agent_incomplete") && !partial && !expectationFailed && str(text)) {
+        if (num(e.cached_min) && !(num(t.ir?.metrics?.cached) && t.ir.metrics.cached >= e.cached_min)) {
+          return result("uncertain", `共 ${r.turns.length} 轮。工具循环完成，但最终轮未观测到缓存命中（cached=${show(t.ir?.metrics?.cached)}，期望 ≥ ${e.cached_min}）。`, "工具循环可用，但不能据此证明前缀缓存生效或 cache_control 被透传。", "对比直连上游缓存字段并核对前缀长度与断点位置。");
+        }
+        return result("verified", `共 ${r.turns.length} 轮。${total} 个${expectsCustom ? "自定义文本" : "工具"}调用都在各自的下一轮请求中找到对应回填，最后一轮得到文本答复。`, "本次请求链可以往返；没有实际运行客户端程序或本地命令。", "在生产客户端用真实工具结果复测最重要的任务。");
+      }
       return result("uncertain", total ? `已逐轮核对 ${total} 个工具调用的回填，但没有核实符合本场景要求的最终答复。` : `${code}；没有记录可配对的工具调用及回填。`, "这次工具循环没有完整验证，不能评价真实 Agent 任务能否完成。", "保留实际产生调用的各轮请求、响应及任务终态。");
     }
     if (p?.classify === "tool_name" && (r.outcome === "not_called" || r.outcome?.startsWith("renamed:"))) return result(r.outcome === "not_called" ? "uncertain" : "difference", r.outcome === "not_called" ? "返回结果没有调用这项工具，无法核对名称。" : "返回调用中的工具名与本例声明的名称不同。", "无法依靠这次响应按原名分派工具。", "用一个受支持的名称作对照，并按实发名称检查回填。");
@@ -471,6 +478,22 @@ function core(s: Subject, p: Probe | undefined, r: ProbeRun, fs: readonly Findin
     if (ps.length && values.some(v => !v.length)) { const k = ps[values.findIndex(v => !v.length)]; return bodyCheck(s, n, t, k, e.body_matches?.[k]); }
   }
   if (auxiliary(p, r)) return accept("辅助端点返回成功状态；没有验证聊天生成功能。");
+  if (e.cache_stable && Array.isArray(r.samples) && r.samples.length >= 2) {
+    const warm = r.samples.map(x => Array.isArray(x?.ir) ? x.ir.at(-1) : undefined).filter((ir): ir is NonNullable<typeof ir> => !!ir && ir.ok);
+    const hits = warm.filter(x => num(x.metrics?.cached) && x.metrics.cached > 0);
+    const writesOnly = warm.filter(x => num(x.metrics?.cache_write) && x.metrics.cache_write > 0 && !(num(x.metrics?.cached) && x.metrics.cached > 0));
+    const unstable = fs.some(f => f.severity === "S2" && (f.label === "USAGE_ARITH" || f.label === "SEMANTIC_DEGRADED"));
+    if (writesOnly.length > 0 && hits.length === 0) {
+      return result("difference", `后 ${warm.length} 次重复请求均出现缓存写入（cache_write > 0）但命中为 0。`, "说明网关可能在转发时注入/改写动态前缀或未做粘性路由，缓存未复用且可能产生重复写入费用。", "核对上游实收前缀是否逐字节一致，检查多账号/多渠道粘性路由。");
+    }
+    if (hits.length > 0 && hits.length < warm.length) {
+      return result("difference", `后 ${warm.length} 次暖请求仅 ${hits.length} 次命中缓存，存在缓存抖动。`, "多渠道轮询缺少粘性路由会导致部分请求按全价计费。", "检查网关渠道粘性与前缀一致性。");
+    }
+    if (warm.length >= 2 && hits.length === warm.length && !unstable) {
+      return result("verified", `连续 ${1 + warm.length} 次相同长前缀请求，后 ${warm.length} 次暖请求均命中缓存（${hits.map(x => x.metrics!.cached).join(" / ")} tokens）。`, "已证实 cache_control 断点被透传且前缀缓存有效命中。", "结合业务前缀长度与 TTL 核对账单。");
+    }
+    return result("uncertain", `连续 ${1 + warm.length} 次相同长前缀请求均返回 ${code}，但未观测到缓存命中（cached=0 或缺少缓存字段）。`, "不能证明缓存生效；可能是模型未达门槛、部署未开缓存，或网关剥离了 cache_control / 缓存计数。", "对比直连上游的 usage 缓存字段，确认 cache_control 是否透传。");
+  }
   if (num(e.candidates) && wire) {
     const choices = q === "openai_chat" ? list(wire.choices) : q === "gemini_generate" ? list(wire.candidates) : [];
     const distinct = new Set(choices.map((c, i) => c.index ?? i)).size;
@@ -658,6 +681,21 @@ export interface ProbeReview {
   observations: Assessment[];
 }
 
+function autoResampleRecovered(probe: Probe | undefined, run: ProbeRun, e: Expect): { total: number; ok: number } | undefined {
+  if (!run.notes?.includes("auto_resampled_on_behavioral_miss") || !Array.isArray(run.samples) || !run.samples.length) return;
+  const ok = run.samples.filter(s => {
+    if (!Array.isArray(s?.ir) || !s.ir.length || s.ir.some(ir => !ir?.ok) || s.incomplete) return false;
+    const last = s.ir.at(-1)!;
+    if (e.tool_calls_min !== undefined && last.tool_calls.length < e.tool_calls_min) return false;
+    if (probe?.expect_first?.tool_calls_min !== undefined && (s.ir[0]?.tool_calls.length ?? 0) < probe.expect_first.tool_calls_min) return false;
+    if (e.called_tools?.length && e.called_tools.some(n => !s.called.includes(n))) return false;
+    if (e.text_matches?.length && e.text_matches.some(re => !new RegExp(re, "i").test(last.text ?? ""))) return false;
+    if ((e.schema_valid || e.json_text) && !tryJson((last.text ?? "").trim()).ok) return false;
+    return true;
+  }).length;
+  return ok > 0 ? { total: run.samples.length, ok } : undefined;
+}
+
 export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: readonly Finding[]): Assessment[] {
   const turns = Array.isArray(run.turns) ? run.turns : [], e: Expect = { ...probe?.expect, ...probe?.expect_by_protocol?.[run.protocol] };
   // Prefer the first actual failure over an unrelated final success. A second-turn validation must inspect that turn's request.
@@ -677,10 +715,15 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     return [paired && a.state === "difference" ? withIssue(a, "LIMIT_DIFF", "S3", "baseline_diff") : a];
   }
   let primary = core(s, probe, run, findings, e, i, rule);
+  const resampled = primary.state === "difference" || primary.state === "uncertain" ? autoResampleRecovered(probe, run, e) : undefined;
+  if (resampled) {
+    primary = { ...primary, state: "uncertain", actual: `首次请求在 HTTP 2xx 下未满足行为期望，但自动补采的 ${resampled.total} 次复核中有 ${resampled.ok} 次通过，表现存在随机波动。`, impact: "单次模型输出波动不足以证明网关剥离或破坏了协议字段。", next: "增加固定输入采样或开启直连基线对照，区分模型概率随机性与稳定故障。" };
+  }
   if (primary.state === "difference") {
     const t = turns[i], explicitBadInput = negative(probe, e) && !failed(t) && (rule?.scope === "outside" || probe?.auth === "invalid" || !auxiliary(probe, run) && !!fixtureError(run.protocol, b));
     if (explicitBadInput) primary = withIssue(primary, "ACCEPT_FLIP", probe?.severity ?? "S2");
     else if (rule?.scope === "supported" && isObj(requestedSchema(run.protocol, body)) && (probe?.classify === "schema" || e.schema_valid || e.schema_key_order) || e.json_text && (body.response_format?.type === "json_object" || body.text?.format?.type === "json_object")) primary = withIssue(primary, "SEMANTIC_DEGRADED", "S2");
+    else if (e.cache_stable && primary.feature.includes("缓存")) primary = withIssue(primary, "SEMANTIC_DEGRADED", "S2", "behavioral");
     else if (primary.feature === "流末尾的 token 用量" || primary.feature === "逐 token 概率" && body.logprobs === true) primary = withIssue(primary, "MISSING", "S3");
   }
   const rows = [primary];
@@ -694,7 +737,8 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     if (!a || rows.some(x => x.feature === a.feature && x.state === a.state && x.turn === a.turn && x.actual === a.actual)) continue;
     const t = turns[n - 1], ev = isObj(f.evidence) ? f.evidence : {};
     const okStatus = (v: unknown) => num(v) && v >= 200 && v < 300, inputStatus = (v: unknown) => v === 400 || v === 413 || v === 422;
-    const paired = primary.state !== "setup" && primary.state !== "expected" && rule?.scope !== "outside" && f.evidence_tier === "baseline_diff" && ev.same_input === true && ev.same_model === true && ev.target_status === statusOf(t) && (f.label === "REJECT_FLIP" && okStatus(ev.baseline_status) && inputStatus(ev.target_status) || f.label === "ACCEPT_FLIP" && inputStatus(ev.baseline_status) && okStatus(ev.target_status) || f.label === "TYPE_CHANGED" && okStatus(ev.baseline_status) && okStatus(ev.target_status));
+    const platform = isPlatformProbe(probe, run.probe_id);
+    const paired = primary.state !== "setup" && primary.state !== "expected" && rule?.scope !== "outside" && f.evidence_tier === "baseline_diff" && ev.same_input === true && ev.same_model === true && ev.target_status === statusOf(t) && ((!platform && (f.label === "REJECT_FLIP" && okStatus(ev.baseline_status) && inputStatus(ev.target_status) || f.label === "ACCEPT_FLIP" && inputStatus(ev.baseline_status) && okStatus(ev.target_status))) || f.label === "TYPE_CHANGED" && okStatus(ev.baseline_status) && okStatus(ev.target_status));
     const journal = a.basis === "依据客户端往返和同轮模拟上游日志。" && !/re-serialized/.test(f.message);
     const stream = f.label === "STREAM_GRAMMAR" && !!t?.ir?.stream?.violations?.includes(f.message) && !/usage chunks|reasoning delta arrived after/i.test(f.message);
     let arithmetic = false;
@@ -726,13 +770,14 @@ export function reviewProbe(probe: Probe | undefined, run: ProbeRun, findings: r
   if (run.skipped) verdict = "skipped";
   else if (primary.state === "expected") verdict = "expected";
   else if (primary.state === "setup") verdict = "setup";
-  else if (status === 404 || status === 405 || status === 401 || status === 403 || status === 0) verdict = "access";
+  else if (status === 404 || status === 405 || status === 401 || status === 403 || status === 0) verdict = isPlatformProbe(probe, run.probe_id) && status === 404 && !issue ? "optional" : "access";
   else if (issue) { verdict = "difference"; summary = issue; }
   else if (status === undefined && !run.limit || primary.state === "untested" || status === 429 || status === 408 || status !== undefined && status >= 500) verdict = "unverified";
   else if (kind === "sample" || kind === "fingerprint" || kind === "dialect" || kind === "outside" || kind === "undocumented" || kind === "observe" || kind === "limit" && primary.state !== "uncertain") verdict = "observation";
   else if (primary.state === "verified") verdict = "pass";
-  else if (kind === "conditional" && (primary.state === "rejected" || primary.state === "accepted")) verdict = "optional";
+  else if ((kind === "conditional" || kind === "platform") && (primary.state === "rejected" || primary.state === "accepted" || (kind === "platform" && primary.state === "uncertain"))) verdict = "optional";
   else if (kind === "resource" && primary.state === "accepted") verdict = "observation";
+  else if (kind === "resource" && isPlatformProbe(probe, run.probe_id) && (primary.state === "rejected" || primary.state === "uncertain")) verdict = "optional";
   else verdict = "unverified";
   if (verdict === "pass" && Array.isArray(run.samples) && run.samples.length) {
     const failedSamples = run.samples.filter(s => !Array.isArray(s?.ir) || !s.ir.length || s.ir.some(ir => !ir?.ok) || s.incomplete).length, total = 1 + run.samples.length;

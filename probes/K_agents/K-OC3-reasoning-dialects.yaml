@@ -16,7 +16,8 @@ request:
 extra:
   openai_chat: ${extra}
 expand:
-  - { key: reasoning_effort-high, vars: { desc: "openai / openai-compatible / groq / fireworks / mistral：顶层 reasoning_effort。", extra: { reasoning_effort: high } } }
+  - { key: reasoning_effort-low, vars: { desc: "openai / openai-compatible：顶层 reasoning_effort=low（与 high 作推理量阶梯对照）。", extra: { reasoning_effort: low } }, override: { samples: 3 } }
+  - { key: reasoning_effort-high, vars: { desc: "openai / openai-compatible / groq / fireworks / mistral：顶层 reasoning_effort=high，与 low 比较推理量。", extra: { reasoning_effort: high } }, override: { samples: 3, compare: { against: K-OC3-dialect-reasoning_effort-low, metric: reasoning, expect: greater, min_ratio: 1.25 } } }
   - { key: reasoning_effort-none, vars: { desc: "reasoning_effort:none —— 关闭思考。", extra: { reasoning_effort: none } }, override: { expect: { ok: true, reasoning_present: false } } }
   - { key: deepseek-enabled, vars: { desc: "deepseek 变体：thinking:{type:enabled} + reasoning_effort。", extra: { thinking: { type: enabled }, reasoning_effort: high } } }
   - { key: deepseek-disabled, vars: { desc: "deepseek 变体 none：thinking:{type:disabled}，应没有推理内容。", extra: { thinking: { type: disabled } } }, override: { expect: { ok: true, reasoning_present: false } } }

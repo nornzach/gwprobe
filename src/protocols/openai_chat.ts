@@ -82,6 +82,9 @@ export const openaiChat: Adapter = {
     if (req.stop) body.stop = req.stop;
     if (req.temperature !== undefined) body.temperature = req.temperature;
     if (req.top_p !== undefined) body.top_p = req.top_p;
+    if (req.presence_penalty !== undefined) body.presence_penalty = req.presence_penalty;
+    if (req.frequency_penalty !== undefined) body.frequency_penalty = req.frequency_penalty;
+    if (req.seed !== undefined) body.seed = req.seed;
     if (req.stream) {
       body.stream = true;
       if (req.include_usage) body.stream_options = { include_usage: true };

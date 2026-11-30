@@ -75,6 +75,7 @@ export const anthropicMessages: Adapter = {
     if (req.stop) body.stop_sequences = req.stop;
     if (req.temperature !== undefined) body.temperature = req.temperature;
     if (req.top_p !== undefined) body.top_p = req.top_p;
+    if (req.top_k !== undefined) body.top_k = req.top_k;
     if (req.stream) body.stream = true;
     return body;
   },

@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { toCurl } from "./executor.ts";
 import { assessProbe, effectiveFindings, reviewProbe, type ProbeReview } from "./probe_assessment.ts";
-import { generationProbe } from "./probe_policy.ts";
+import { generationProbe, isPlatformProbe, probeLayer } from "./probe_policy.ts";
 import type { AttributionSummary } from "./profiles.ts";
 import type { ReportData } from "./report.ts";
 import { normalizeMessage } from "./signals.ts";
@@ -10,6 +10,68 @@ import type { EvidenceTier, Finding, LimitResult, Obj, ProbeRun, Protocol, Respo
 import { truncate } from "./util.ts";
 
 const SEV_ORDER: Severity[] = ["S1", "S2", "S3", "S4"];
+
+export const CORE_MUST_PASS_PROBES = [
+  "A1-single-tool-roundtrip",
+  "G3-parallel-reverse-results",
+  "D1-stream-tool-call",
+  "E4-json-schema-output",
+  "F1-invalid-key",
+] as const;
+
+export type CompatibilityGrade = "compatible" | "degraded" | "limited" | "failed" | "unverified" | "untested";
+
+export const GRADE_LABEL: Record<CompatibilityGrade, string> = {
+  compatible: "通过核心验证",
+  degraded: "基本可用（有差异）",
+  limited: "核心能力受限",
+  failed: "接入失败",
+  unverified: "生成未验证",
+  untested: "未执行",
+};
+
+const GRADE_SEVERITY: Record<CompatibilityGrade, number> = {
+  untested: -1,
+  compatible: 0,
+  unverified: 0,
+  degraded: 1,
+  limited: 2,
+  failed: 3,
+};
+
+export function evaluateFailGate(data: ReportData, failOn: string): { failed: boolean; reasons: string[] } {
+  const raw = failOn.trim();
+  const upper = raw.toUpperCase();
+  const lower = raw.toLowerCase();
+  const stats = buildTargetStats(data);
+  const reasons: string[] = [];
+
+  if (SEV_ORDER.includes(upper as Severity)) {
+    for (const s of stats) {
+      if (s.access === "failed") reasons.push(`接入失败 ${s.key} (${accessEvidence(s)})`);
+    }
+    const maxIdx = SEV_ORDER.indexOf(upper as Severity);
+    const matching = [...confirmedFindings(data)].filter((f) => SEV_ORDER.indexOf(f.severity) <= maxIdx);
+    if (matching.length) {
+      const worst = SEV_ORDER.find((sv) => matching.some((f) => f.severity === sv));
+      reasons.push(`存在 ${matching.length} 条 ${worst ?? upper} 级以上差异（门禁阈值: ${upper}）`);
+    }
+    return { failed: reasons.length > 0, reasons };
+  }
+
+  if (lower === "degraded" || lower === "limited" || lower === "failed") {
+    const threshold = GRADE_SEVERITY[lower];
+    for (const s of stats) {
+      if (s.executed === 0 && s.access !== "failed") continue;
+      if (GRADE_SEVERITY[s.grade] >= threshold) {
+        reasons.push(`${s.key} 评级为 ${GRADE_LABEL[s.grade]} (${s.grade})，触发 --fail-on=${lower} 门禁`);
+      }
+    }
+    return { failed: reasons.length > 0, reasons };
+  }
+
+  throw new Error(`--fail-on 取值无效 "${failOn}"（支持: S1, S2, S3, S4, degraded, limited, failed）`);
+}
 
 export function wilsonCI(successes: number, n: number, z = 1.96): [number, number] {
   if (n <= 0) return [0, 0];
@@ -117,6 +179,22 @@ export interface TargetColumnStats {
   network_errors: number;
   pass_rate: number; // 0..1
   pass_rate_ci: [number, number];
+  core_scored_runs: number;
+  core_passed: number;
+  core_expected: number;
+  core_differences: number;
+  core_executed: number;
+  core_optional: number;
+  core_positive_scored: number;
+  core_positive_rate: number;
+  core_coverage_rate: number;
+  core_s1: number;
+  core_s2: number;
+  gate_checks: { tested: number; passed: number; failed: string[]; rejected: string[] };
+  grade: CompatibilityGrade;
+  core_pass_rate: number;
+  core_pass_rate_ci: [number, number];
+  layer_counts: { core: number; platform: number; auto: number };
   multi_sample_runs: number;
   flaky_runs: number;
   /** Timed successful generation exchanges. Extra IR-only samples carry no latency. */
@@ -132,13 +210,19 @@ export interface TargetColumnStats {
 
 export interface AgentReadiness {
   target: string;
-  agent: "Claude Code" | "Codex CLI" | "opencode" | "pi";
+  agent: "Claude Code" | "Codex CLI" | "opencode" | "pi" | "Cursor / Cline";
   protocol: Protocol;
+  protocols?: Protocol[];
   status: "ready" | "degraded" | "blocked" | "untested";
   tested_probes: number;
   agent_specific_probes: number;
   generated_replays: number;
   rejected_replays: number;
+  variant_probes: number;
+  variant_passed: number;
+  variant_differences: number;
+  variant_optional: number;
+  probe_ids: string[];
   s1: number;
   s2: number;
   s3: number;
@@ -418,6 +502,17 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
     let buffered_streams = 0;
     let multi_sample_runs = 0;
     let flaky_runs = 0;
+    let core_passed = 0;
+    let core_expected = 0;
+    let core_differences = 0;
+    let core_optional = 0;
+    let core_s1 = 0;
+    let core_s2 = 0;
+    let gate_tested = 0;
+    let gate_passed = 0;
+    const gate_failed: string[] = [];
+    const gate_rejected: string[] = [];
+    const layer_counts = { core: 0, platform: 0, auto: 0 };
     const spanRatios: number[] = [];
     const observedBatches = new Set<string>();
 
@@ -430,7 +525,24 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
       const p = probes.get(r.probe_id), assessments = assessProbe(p, r, fs);
       const { verdict } = reviewProbe(p, r, fs, assessments);
       const real = effectiveFindings(p, r, fs, assessments);
+      const layer = probeLayer(p, r.probe_id);
+      layer_counts[layer]++;
       verdicts[verdict]++;
+      if (layer === "core") {
+        if (verdict === "pass") core_passed++;
+        else if (verdict === "expected") core_expected++;
+        else if (verdict === "difference") {
+          core_differences++;
+          if (real.some((f) => f.severity === "S1")) core_s1++;
+          else if (real.some((f) => f.severity === "S2")) core_s2++;
+        } else if (verdict === "optional") core_optional++;
+        if ((CORE_MUST_PASS_PROBES as readonly string[]).includes(r.probe_id)) {
+          gate_tested++;
+          if (verdict === "pass" || verdict === "expected") gate_passed++;
+          else if (verdict === "difference" || verdict === "access") gate_failed.push(r.probe_id);
+          else if (verdict === "optional" || verdict === "unverified") gate_rejected.push(r.probe_id);
+        }
+      }
       for (const f of real) {
         if (f.severity === "S1") s1++;
         else if (f.severity === "S2") s2++;
@@ -461,7 +573,7 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
           }
         }
         if (status === 0) hasNetErr = true;
-        if (generation && verdict === "access") {
+        if (generation && verdict === "access" && !isPlatformProbe(p, r.probe_id)) {
           generationFailed = true;
           if (!failed_path && exchange?.url && URL.canParse(exchange.url)) failed_path = new URL(exchange.url).pathname;
         }
@@ -497,8 +609,21 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
     const executed = exec.length;
     const okCount = passed + rejected_ok;
     const scored_runs = okCount + verdicts.difference;
-    const only404 = !rejected_ok && Object.keys(http_statuses).length === 1 && !!http_statuses[404];
+    const coreOk = core_passed + core_expected;
+    const core_scored_runs = coreOk + core_differences;
+    const core_executed = layer_counts.core;
+    const core_positive_scored = core_passed + core_differences;
+    const core_positive_rate = core_positive_scored ? core_passed / core_positive_scored : 0;
+    const core_coverage_rate = core_executed ? coreOk / core_executed : 0;
+    const only404 = !rejected_ok && Object.keys(http_statuses).length === 1 && !!http_statuses[404] && exec.some((r) => !isPlatformProbe(probes.get(r.probe_id), r.probe_id));
     const access = generated ? "verified" : generationFailed || only404 ? "failed" : executed ? "unverified" : "untested";
+    let grade: CompatibilityGrade;
+    if (executed === 0) grade = "untested";
+    else if (access === "failed") grade = "failed";
+    else if (access === "unverified") grade = "unverified";
+    else if (core_s1 > 0 || gate_failed.length > 0 || gate_rejected.length > 0 || (core_executed >= 4 && core_coverage_rate < 0.5)) grade = "limited";
+    else if (core_differences > 0 || (core_executed >= 4 && core_optional / core_executed >= 0.3)) grade = "degraded";
+    else grade = "compatible";
     out.push({
       key: k,
       target,
@@ -529,6 +654,22 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
       network_errors,
       pass_rate: scored_runs ? okCount / scored_runs : 0,
       pass_rate_ci: wilsonCI(okCount, scored_runs),
+      core_scored_runs,
+      core_passed,
+      core_expected,
+      core_differences,
+      core_executed,
+      core_optional,
+      core_positive_scored,
+      core_positive_rate,
+      core_coverage_rate,
+      core_s1,
+      core_s2,
+      gate_checks: { tested: gate_tested, passed: gate_passed, failed: gate_failed, rejected: gate_rejected },
+      grade,
+      core_pass_rate: core_scored_runs ? coreOk / core_scored_runs : 0,
+      core_pass_rate_ci: wilsonCI(coreOk, core_scored_runs),
+      layer_counts,
       multi_sample_runs,
       flaky_runs,
       latency_samples: latencies.length,
@@ -544,32 +685,53 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
   return out;
 }
 
-const AGENT_DEFS: { agent: AgentReadiness["agent"]; protocol: Protocol; replay: RegExp }[] = [
-  { agent: "Claude Code", protocol: "anthropic_messages", replay: /^(?:K-CC1-replay$|KR-claude-|G7-replay-claude-code$)/ },
-  { agent: "Codex CLI", protocol: "openai_responses", replay: /^(?:K-CX1-replay$|KR-codex-|G8-replay-codex$)/ },
-  { agent: "opencode", protocol: "openai_chat", replay: /^(?:K-OC1-replay$|KR-opencode-)/ },
-  { agent: "pi", protocol: "openai_chat", replay: /^(?:K-PI1-replay$|KR-pi-)/ },
+const AGENT_DEFS: { agent: AgentReadiness["agent"]; protocols: Protocol[]; core: RegExp; variants?: RegExp }[] = [
+  { agent: "Claude Code", protocols: ["anthropic_messages"], core: /^(?:K-CC1-replay$|K-CC9-multiturn-session$|KR-claude-|G7[a-z]?-)/, variants: /^K-CC[2-8]-/ },
+  { agent: "Codex CLI", protocols: ["openai_responses"], core: /^(?:K-CX1-replay$|K-CX6-multiturn-session$|K-CX7-parallel-tools$|KR-codex-|G8[a-z]?-)/, variants: /^K-CX[2-5]-/ },
+  { agent: "opencode", protocols: ["openai_chat", "anthropic_messages"], core: /^(?:K-OC1-replay$|K-OC7-multiturn-session$|K-OC8-parallel-tools$|KR-opencode-)/, variants: /^K-OC[2-6]-/ },
+  { agent: "pi", protocols: ["openai_chat", "anthropic_messages"], core: /^(?:K-PI1-replay$|K-PI6-multiturn-session$|K-PI7-parallel-tools$|KR-pi-)/, variants: /^K-PI[2-5]-/ },
+  { agent: "Cursor / Cline", protocols: ["openai_chat"], core: /^G9[a-z]?-/ },
 ];
 
-export function replayAgent(id: string, protocol: Protocol): AgentReadiness["agent"] | undefined {
-  return AGENT_DEFS.find((def) => def.protocol === protocol && def.replay.test(id))?.agent;
+export function agentProbeOwner(id: string, protocol: Protocol): { agent: AgentReadiness["agent"]; kind: "core" | "variant" } | undefined {
+  for (const def of AGENT_DEFS) {
+    if (!def.protocols.includes(protocol)) continue;
+    if (def.core.test(id)) return { agent: def.agent, kind: "core" };
+    if (def.variants?.test(id)) return { agent: def.agent, kind: "variant" };
+  }
+  return undefined;
 }
 
-/** 仅统计具名客户端的请求回放。真实 CLI 执行有独立的任务结果。 */
+export function replayAgent(id: string, protocol: Protocol, includeVariants = false): AgentReadiness["agent"] | undefined {
+  const owner = agentProbeOwner(id, protocol);
+  if (!owner) return undefined;
+  return includeVariants || owner.kind === "core" ? owner.agent : undefined;
+}
+
+/** 统计具名客户端的请求回放与专属特性探针。真实 CLI 执行有独立的任务结果。 */
 export function buildAgentReadiness(data: ReportData, stats = buildTargetStats(data)): AgentReadiness[] {
   const probes = new Map((data.probes ?? []).map((p) => [p.id, p]));
   const index = findingIndex(data);
   const out: AgentReadiness[] = [];
   for (const target of data.targets) {
     for (const def of AGENT_DEFS) {
-      const runs = data.runs.filter((r) => !r.skipped && r.target === target && replayAgent(r.probe_id, r.protocol) === def.agent);
-      const relevantIds = new Set(runs.map((r) => r.probe_id));
+      const owned = data.runs
+        .filter((r) => !r.skipped && r.target === target)
+        .map((run) => ({ run, owner: agentProbeOwner(run.probe_id, run.protocol) }))
+        .filter((x): x is { run: ProbeRun; owner: { agent: AgentReadiness["agent"]; kind: "core" | "variant" } } => x.owner?.agent === def.agent);
+      const coreRuns = owned.filter((x) => x.owner.kind === "core").map((x) => x.run);
+      const variantRuns = owned.filter((x) => x.owner.kind === "variant").map((x) => x.run);
+      const coreIds = new Set(coreRuns.map((r) => r.probe_id));
+      const variantIds = new Set(variantRuns.map((r) => r.probe_id));
       let generated_replays = 0;
       let rejected_replays = 0;
+      let variant_passed = 0;
+      let variant_differences = 0;
+      let variant_optional = 0;
       const blockers: string[] = [];
       const fs: Finding[] = [];
       let differences = 0;
-      for (const run of runs) {
+      for (const run of coreRuns) {
         const probe = probes.get(run.probe_id);
         const saved = index.get(`${run.probe_id}|${target}/${run.protocol}`) ?? [], rows = assessProbe(probe, run, saved);
         const review = reviewProbe(probe, run, saved, rows);
@@ -584,23 +746,41 @@ export function buildAgentReadiness(data: ReportData, stats = buildTargetStats(d
           blockers.push(`${review.summary.feature}，第 ${rejectedAt + 1} 轮${status ? `收到 HTTP ${status}` : "连接失败"}`);
         }
       }
+      for (const run of variantRuns) {
+        const probe = probes.get(run.probe_id);
+        const saved = index.get(`${run.probe_id}|${target}/${run.protocol}`) ?? [], rows = assessProbe(probe, run, saved);
+        const review = reviewProbe(probe, run, saved, rows);
+        if (review.verdict === "pass" || review.verdict === "expected") variant_passed++;
+        else if (review.verdict === "difference") {
+          variant_differences++;
+          differences++;
+          fs.push(...effectiveFindings(probe, run, saved, rows));
+        } else if (review.verdict === "observation" || review.verdict === "optional") {
+          variant_optional++;
+        }
+      }
       const s1 = fs.filter((f) => f.severity === "S1").length;
       const s2 = fs.filter((f) => f.severity === "S2").length;
       const s3 = fs.filter((f) => f.severity === "S3").length;
-      const access = stats.find((s) => s.target === target && s.protocol === def.protocol);
       let status: AgentReadiness["status"] = "untested";
-      if (rejected_replays && access?.access === "failed") status = "blocked";
-      else if (differences) status = "degraded";
-      else if (generated_replays && generated_replays === runs.length) status = "ready";
+      if (coreRuns.length > 0 && rejected_replays === coreRuns.length) status = "blocked";
+      else if (rejected_replays > 0 || differences > 0) status = "degraded";
+      else if (coreRuns.length > 0 && generated_replays === coreRuns.length) status = "ready";
       out.push({
         target,
         agent: def.agent,
-        protocol: def.protocol,
+        protocol: def.protocols[0]!,
+        protocols: def.protocols,
         status,
-        tested_probes: relevantIds.size,
+        tested_probes: coreIds.size,
         generated_replays,
         rejected_replays,
-        agent_specific_probes: relevantIds.size,
+        variant_probes: variantIds.size,
+        variant_passed,
+        variant_differences,
+        variant_optional,
+        probe_ids: [...new Set([...coreIds, ...variantIds])],
+        agent_specific_probes: coreIds.size + variantIds.size,
         s1,
         s2,
         s3,

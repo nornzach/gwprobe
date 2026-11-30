@@ -4,6 +4,7 @@ title: 内置工具 + 函数调用同时声明：不被拒绝
 description: 早期 Gemini 对这个组合返回 400（Tool use with function calling is unsupported）；Gemini 3 之后支持。
 capability: gemini.tool_combination
 cost: low
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [gemini_generate]
 mock_script: text_only

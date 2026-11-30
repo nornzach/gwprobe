@@ -38,6 +38,8 @@ export interface RequestSummary {
   temperature?: number;
   /** 请求里内联 PNG 的数量与第一个像素的颜色名（mock 用来"看图"） */
   images?: { count: number; colors: string[] };
+  /** 请求里内联 PDF 的数量与提取出的正文文本（mock 用来"读 PDF"） */
+  pdfs?: { count: number; texts: string[] };
 }
 
 export interface NextTurn {

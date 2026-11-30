@@ -1,7 +1,7 @@
 import type { CaseEntry } from "./casebook.ts";
 import { escapeHtml as esc } from "./util.ts";
 
-const protocol = { openai_chat: "OpenAI Chat Completions", openai_responses: "OpenAI Responses", anthropic_messages: "Anthropic Messages", gemini_generate: "Gemini generateContent" };
+const protocol = { openai_chat: "OpenAI Chat Completions", openai_responses: "OpenAI Responses", anthropic_messages: "Anthropic Messages", gemini_generate: "Gemini GenerateContent" };
 function select(name: string, title: string, options: Iterable<string | readonly [string, string]>): string {
   const items = Array.from(options, item => {
     const [v, text] = typeof item === "string" ? [item, item] : item;
@@ -12,7 +12,7 @@ function select(name: string, title: string, options: Iterable<string | readonly
 
 // A CaseEntry may carry extra runtime fields. Only share casebook summaries, never exchange bodies, headers, events or raw logs.
 const publicFields = [
-  "id", "title", "group", "target", "protocol", "feature", "endpoint", "verdict", "label", "policy", "notes", "walkthrough", "statuses", "times", "ttfb", "severity", "tiers", "findings", "tier", "outcome", "wire", "rule", "turn", "ok", "detail", "skipped", "generated", "capabilities",
+  "id", "title", "group", "layer", "target", "protocol", "feature", "endpoint", "verdict", "label", "policy", "notes", "walkthrough", "statuses", "times", "ttfb", "severity", "tiers", "findings", "tier", "outcome", "wire", "rule", "turn", "ok", "detail", "skipped", "generated", "capabilities",
   "purpose", "reason", "impact", "next", "turns", "kind", "sample", "expected", "actual", "expectedRequest", "actualRequest", "expectedResponse", "actualResponse",
   "exchanges", "status", "total", "twin", "trial", "counted", "stream", "buffered",
 ];
@@ -32,7 +32,7 @@ export function caseExplorerHtml(rows: CaseEntry[], interactive: boolean): strin
     ${select("target", "目标", [...targets].sort())}${select("protocol", "协议", Object.entries(protocol))}${select("verdict", "用例结论", verdicts)}
     ${select("http", "HTTP 状态", [["any", "有状态观测"], ["2xx", "2xx 成功"], ["4xx", "4xx 客户端错误"], ["5xx", "5xx 服务端错误"], ["0", "未收到 HTTP 响应"], ["other", "其他状态（含 1xx、3xx）"], ...codes])}</div>
     <details class="ce-more"><summary>更多条件</summary><div class="ce-fields">
-    ${select("group", "探针组", [...groups].sort())}${select("outcome", "结果分组", [["passed", "符合预期"], ["expected", "按预期拒绝"], ["difference", "有差异"], ["refused", "接入受阻"], ["pending", "待核或仅观察"], ["skipped", "已跳过"]])}
+    ${select("group", "探针组", [...groups].sort())}${select("layer", "探针分层", [["core", "核心协议兼容"], ["platform", "1P 平台特性"], ["auto", "自动字段探测"]])}${select("outcome", "结果分组", [["passed", "符合预期"], ["expected", "按预期拒绝"], ["difference", "有差异"], ["refused", "接入受阻"], ["pending", "待核或仅观察"], ["skipped", "已跳过"]])}
     ${select("sev", "影响等级", [["S1", "S1 流程"], ["S2", "S2 行为"], ["S3", "S3 结构"], ["S4", "S4 低影响"]])}${select("tier", "证据类型", [["deterministic", "规则检查"], ["baseline_diff", "基线对照"], ["behavioral", "行为采样"]])}
     ${select("timing", "耗时样本", [["total", "总耗时"], ["ttfb", "首字节"], ["stream", "有流式计时"], ["buffered", "疑似集中缓冲"]])}${select("wire", "结构核对", [["match", "样本匹配"], ["fail", "样本不匹配"]])}
     <label>规则索引<input type="number" name="rule" min="0" step="1" placeholder="从 0 开始"></label><label>轮次<input type="number" name="turn" min="1" step="1" placeholder="从 1 开始"></label>

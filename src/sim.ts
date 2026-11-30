@@ -80,6 +80,13 @@ function builtin(name: string, spec: SimSpec, args: Obj, state: Map<string, numb
       state.set(`flaky:${call.name}`, n);
       return n === 1 ? { content: { error: "temporary failure, please retry" }, is_error: true } : { content: spec.result ?? { ok: true } };
     }
+    case "large_log": {
+      const code = String(d.code ?? "ERR-9427-OMEGA");
+      const lines = Number(d.lines ?? 360);
+      const rows = Array.from({ length: lines }, (_, i) => `[INFO] step-${String(i + 1).padStart(3, "0")} compiled module_${i + 1}.ts cleanly (0 warnings, 14ms)`);
+      rows.push(`[FATAL] build aborted with final_error_code=${code}`);
+      return { content: rows.join("\n") };
+    }
     default:
       return { content: { error: `unknown builtin ${name}` }, is_error: true };
   }

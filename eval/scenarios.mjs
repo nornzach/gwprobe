@@ -83,6 +83,97 @@ export const SCENARIOS = {
       return { pass: v === "130", detail: v === undefined ? "answer.txt missing" : `answer.txt = ${JSON.stringify(v)} (expected 130)` };
     },
   },
+
+  // 跨文件定位与修复 + 运行测试回归 + 写出改动清单：验证多轮连续读写改跑循环
+  "multi-file-refactor": {
+    title: "跨文件修复 bug 并写出修改文件清单（changed.json）",
+    setup(dir) {
+      writeFileSync(
+        join(dir, "utils.py"),
+        "def clamp(val, low, high):\n    if val > low:\n        return low\n    if val < high:\n        return high\n    return val\n\ndef format_total(amount):\n    return f\"${int(amount)}\"\n",
+      );
+      writeFileSync(
+        join(dir, "service.py"),
+        "from utils import clamp, format_total\n\ndef final_price(price, discount_pct):\n    pct = clamp(discount_pct, 0, 50)\n    discounted = price * (1 + pct / 100)\n    return format_total(discounted)\n",
+      );
+      writeFileSync(
+        join(dir, "test_service.py"),
+        "import unittest\nfrom utils import clamp, format_total\nfrom service import final_price\n\nclass T(unittest.TestCase):\n    def test_clamp(self):\n        self.assertEqual(clamp(-5, 0, 10), 0)\n        self.assertEqual(clamp(15, 0, 10), 10)\n        self.assertEqual(clamp(5, 0, 10), 5)\n\n    def test_format(self):\n        self.assertEqual(format_total(12.5), \"$12.50\")\n\n    def test_discount(self):\n        self.assertEqual(final_price(100, 20), \"$80.00\")\n\n    def test_capped_discount(self):\n        self.assertEqual(final_price(100, 80), \"$50.00\")\n\nif __name__ == '__main__':\n    unittest.main()\n",
+      );
+      this.testHash = sha(join(dir, "test_service.py"));
+    },
+    prompt: "The unit tests in test_service.py fail because of bugs in both utils.py and service.py. Locate and fix the bugs in utils.py and service.py without modifying test_service.py. Run `python3 -m unittest` to confirm all tests pass, write a JSON array of the two modified filenames sorted alphabetically (e.g. [\"a.py\", \"b.py\"]) into changed.json, and then reply DONE.",
+    check(dir) {
+      let ok = false;
+      let out = "";
+      try {
+        out = execFileSync("python3", ["-m", "unittest"], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
+        ok = true;
+      } catch (e) {
+        out = String(e.stderr ?? e.message).slice(-300);
+      }
+      const untouched = sha(join(dir, "test_service.py")) === SCENARIOS["multi-file-refactor"].testHash;
+      const raw = read(join(dir, "changed.json"));
+      if (!raw) return { pass: false, detail: `unittest ${ok ? "passes" : "fails"}; changed.json missing` };
+      try {
+        const list = JSON.parse(raw);
+        const listOk = Array.isArray(list) && JSON.stringify(list) === JSON.stringify(["service.py", "utils.py"]);
+        return { pass: ok && untouched && listOk, detail: `unittest ${ok ? "passes" : "fails"}; test file ${untouched ? "untouched" : "MODIFIED"}; changed.json = ${raw.replace(/\s+/g, " ").slice(0, 80)}${ok ? "" : ` (${out.trim().split("\n").pop()})`}` };
+      } catch {
+        return { pass: false, detail: "changed.json is not valid JSON" };
+      }
+    },
+  },
+
+  // 多轮会话续接与跨轮记忆：第 1 轮读文件记住信息，第 2 轮续接同一会话写出 JSON
+  "multi-turn-session": {
+    title: "多轮会话续接与跨轮记忆（session.json）",
+    setup(dir) {
+      writeFileSync(join(dir, "service.json"), JSON.stringify({ service: { port: 9090, token_prefix: "GW" } }, null, 2) + "\n");
+    },
+    prompt: "Read service.json and remember the service port and token_prefix. Reply with the port and prefix you found, and do NOT write any files yet.",
+    turns: [
+      "Read service.json and remember the service port and token_prefix. Reply with the port and prefix you found, and do NOT write any files yet.",
+      "Using the port and token_prefix you found in the previous turn (do not re-read service.json unless needed), combine them with env 'prod' into {\"endpoint\": \"<token_prefix>-<port>-prod\"} and write that JSON to session.json. Then reply DONE.",
+    ],
+    check(dir) {
+      const raw = read(join(dir, "session.json"));
+      if (!raw) return { pass: false, detail: "session.json missing" };
+      try {
+        const obj = JSON.parse(raw);
+        const ok = obj?.endpoint === "GW-9090-prod";
+        return { pass: ok, detail: `session.json = ${raw.replace(/\s+/g, " ").slice(0, 100)}` };
+      } catch {
+        return { pass: false, detail: "session.json is not valid JSON" };
+      }
+    },
+  },
+
+  // 多文件读取 + 脚本执行多工具协作
+  "multi-tool-parallel": {
+    title: "多文件读取与脚本执行协作（report.json）",
+    setup(dir) {
+      writeFileSync(join(dir, "alpha.json"), JSON.stringify({ k: "alpha", v: 11 }) + "\n");
+      writeFileSync(join(dir, "beta.json"), JSON.stringify({ k: "beta", v: 22 }) + "\n");
+      writeFileSync(join(dir, "gamma.json"), JSON.stringify({ k: "gamma", v: 33 }) + "\n");
+      writeFileSync(
+        join(dir, "checksum.py"),
+        "import sys\na, b, c = (int(x) for x in sys.argv[1:4])\nprint(a * 100 + b * 10 + c)\n",
+      );
+    },
+    prompt: "Read alpha.json, beta.json, and gamma.json (in parallel if supported), then run 'python3 checksum.py <alpha.v> <beta.v> <gamma.v>' to obtain the checksum. Write {\"alpha\": <a>, \"beta\": <b>, \"gamma\": <c>, \"checksum\": <sum>} to report.json and reply DONE.",
+    check(dir) {
+      const raw = read(join(dir, "report.json"));
+      if (!raw) return { pass: false, detail: "report.json missing" };
+      try {
+        const o = JSON.parse(raw);
+        const ok = o?.alpha === 11 && o?.beta === 22 && o?.gamma === 33 && o?.checksum === 1353;
+        return { pass: ok, detail: `report.json = ${raw.replace(/\s+/g, " ").slice(0, 120)}` };
+      } catch {
+        return { pass: false, detail: "report.json is not valid JSON" };
+      }
+    },
+  },
 };
 
 export function listFiles(dir) {

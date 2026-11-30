@@ -30,7 +30,7 @@ function toast(msg, err = false) {
   setTimeout(() => el.remove(), err ? 6000 : 3500);
 }
 
-const PROTO = { openai_chat: "OpenAI Chat Completions", anthropic_messages: "Anthropic Messages", openai_responses: "OpenAI Responses", gemini_generate: "Gemini generateContent" };
+const PROTO = { openai_chat: "OpenAI Chat Completions", anthropic_messages: "Anthropic Messages", openai_responses: "OpenAI Responses", gemini_generate: "Gemini GenerateContent" };
 const PROTO_SHORT = { openai_chat: "Chat", anthropic_messages: "Messages", openai_responses: "Responses", gemini_generate: "Gemini" };
 const PROTO_DOC = {
   openai_chat: "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
@@ -43,22 +43,22 @@ const LABEL = {
   ACCEPT_FLIP: "拒绝预期未满足",
   REJECT_FLIP: "成功预期未满足",
   MISSING: "字段缺失",
-  EXTRA: "多出字段",
-  TYPE_CHANGED: "类型改变",
-  ENUM_REMAPPED: "枚举重映射",
+  EXTRA: "额外字段",
+  TYPE_CHANGED: "类型不同",
+  ENUM_REMAPPED: "枚举不同",
   ORDER_CHANGED: "顺序改变",
-  ID_SHAPE: "ID 形状",
-  SEMANTIC_DEGRADED: "语义降级",
+  ID_SHAPE: "标识符命名",
+  SEMANTIC_DEGRADED: "行为差异",
   PARAM_IGNORED: "参数效果待核对",
   STREAM_GRAMMAR: "流式语法",
   STREAM_BUFFERED: "流式片段集中到达",
-  USAGE_ARITH: "usage 算术",
+  USAGE_ARITH: "用量计算",
   REQUEST_REWRITE: "请求改写",
   RESPONSE_REWRITE: "响应改写",
   UPSTREAM_INVALID: "上游会拒",
   SIGNATURE_FORGED: "签名伪造",
   LIMIT_DIFF: "边界不同",
-  INCONCLUSIVE: "待定",
+  INCONCLUSIVE: "证据不足",
 };
 const COSTS = ["zero", "low", "high"];
 const COST_TEXT = { zero: "零成本", low: "低成本", high: "高成本" };
@@ -114,7 +114,7 @@ const S = {
     showKey: false,
     fetchingModels: false,
   },
-  run: { step: 0, kind: "", preset: "quick", source: "inline", agent: "claude", scenario: "config-port", target: "", localProtocols: new Set(Object.keys(PROTO)), review: null, busy: false, error: "" },
+  run: { step: 0, kind: "", preset: "compatibility", source: "inline", agent: "claude", level: "default", scenario: "config-port", target: "", localProtocols: new Set(Object.keys(PROTO)), review: null, busy: false, error: "" },
   job: null,
   report: null,
   reportName: store.get("reportName", null),
@@ -347,16 +347,21 @@ function selectedProbes() {
 }
 
 function probeMix(probes) {
+  let core = 0;
+  let platform = 0;
   let auto = 0;
   let high = 0;
   for (const probe of probes) {
     if (probe.pack === "auto") auto++;
+    else if (probe.scope === "platform") platform++;
+    else core++;
     if (probe.cost === "high") high++;
   }
   return [
-    probes.length > auto ? `${(probes.length - auto).toLocaleString()} 个手写探针` : null,
-    auto ? `${auto.toLocaleString()} 个自动生成的接受度探针` : null,
-    high ? `其中 ${high.toLocaleString()} 个高成本探针` : null,
+    core ? `${core.toLocaleString()} 项核心协议用例` : null,
+    platform ? `${platform.toLocaleString()} 项 1P 平台特性` : null,
+    auto ? `${auto.toLocaleString()} 项自动字段探测` : null,
+    high ? `其中 ${high.toLocaleString()} 项高成本` : null,
   ].filter(Boolean).join(" · ");
 }
 
@@ -576,12 +581,26 @@ function chooseTest() {
   }, h("strong", {}, mode.title), h("span", {}, mode.description), h("small", {}, id === "agent_eval" && !c.agent_eval ? "当前环境不提供 CLI 评测" : mode.hint)));
   let options;
   if (r.kind === "agent_eval") {
+    const LEVEL_LABEL = {
+      default: "默认（由 CLI 决定）", off: "关闭思考 (off)", "disable-thinking": "关闭思考 (环境变量)",
+      "thinking-tokens-0": "思考预算 0 (MAX_THINKING_TOKENS=0)", "thinking-tokens-4000": "思考预算 4000 (MAX_THINKING_TOKENS=4000)",
+      minimal: "极低 (minimal)", low: "低 (low)", medium: "中 (medium)", high: "高 (high)", xhigh: "超高 (xhigh)", max: "最高 (max)",
+    };
+    const levels = c.agent_eval_agents?.[r.agent]?.levels ?? ["default"];
+    if (!levels.includes(r.level)) r.level = "default";
     options = h("div", { class: "run-fields" },
-      runSelect("客户端", Object.entries(c.agent_eval_agents).map(([id, a]) => [id, `${a.title} · ${PROTO_SHORT[a.protocol]}`]), r.agent, (value) => { r.agent = value; r.target = ""; render(); }),
-      runSelect("任务", Object.entries(c.agent_eval).map(([id, t]) => [id, t.title]), r.scenario, (value) => { r.scenario = value; render(); }),
+      runSelect("客户端", Object.entries(c.agent_eval_agents).map(([id, a]) => [id, `${a.title} · ${PROTO_SHORT[a.protocol]}`]), r.agent, (value) => {
+        r.agent = value;
+        const nextLevels = c.agent_eval_agents?.[value]?.levels ?? ["default"];
+        if (!nextLevels.includes(r.level)) r.level = "default";
+        r.target = "";
+        render();
+      }),
+      runSelect("任务", Object.entries(c.agent_eval).map(([id, t]) => [id, `${t.title}${t.turns > 1 ? ` · ${t.turns}轮` : ""}`]), r.scenario, (value) => { r.scenario = value; render(); }),
+      runSelect("Thinking 等级", levels.map((lv) => [lv, LEVEL_LABEL[lv] ?? lv]), r.level, (value) => { r.level = value; render(); }),
       h("p", { class: "muted run-full" }, c.agent_eval[r.scenario].task));
   } else if (r.kind) {
-    const expand = new Set(["fields", "all"]);
+    const expand = new Set(["platform", "fields", "all"]);
     const normal = new Set(["compatibility", "quick", "compact"]);
     const ranges = c.presets.map((p) => [p.id, p.title]);
     const groups = [
@@ -665,7 +684,7 @@ async function previewRun() {
   try {
     const choices = protocolChoices();
     const body = { kind: r.kind, protocols: selectedProtocols(choices) };
-    if (r.kind === "agent_eval") Object.assign(body, { agent: r.agent, scenario: r.scenario });
+    if (r.kind === "agent_eval") Object.assign(body, { agent: r.agent, scenario: r.scenario, level: r.level || "default" });
     else {
       body.probes = selectedProbes().map((p) => p.id);
       if (!body.probes.length) throw new Error("请选择至少一个探针");
@@ -779,7 +798,8 @@ function reviewProbes(scope) {
 }
 
 function reviewCli(scope) {
-  return h("div", {}, runFacts([["任务数", 1], ["客户端", scope.agent], ["协议", PROTO[scope.protocol]], ["环境", scope.runtime === "vm" ? "内置 Linux" : "本机 Docker"]]),
+  const turnsNote = scope.task.turns > 1 ? `${scope.task.turns} 轮续接会话` : "单轮会话";
+  return h("div", {}, runFacts([["任务数", 1], ["客户端", scope.agent], ["协议", PROTO[scope.protocol]], ["Thinking 等级", scope.level || "default"], ["会话模式", turnsNote], ["环境", scope.runtime === "vm" ? "内置 Linux" : "本机 Docker"]]),
     runTable(["目标", "模型", "任务"], [[h("div", {}, scope.target.name, h("small", { class: "run-url muted" }, scope.target.url)), scope.target.models[scope.protocol], scope.task.title]]),
     h("h3", { class: "run-subtitle run-section" }, "任务与通过条件"),
     h("p", {}, scope.task.task),
@@ -887,6 +907,16 @@ function jobPanel() {
 function liveCell(e) {
   if (e.skipped) return h("div", { class: "cell c-skip", title: safeText(e.skipped) }, "—");
   const failed = e.summary.statuses.find((status) => status < 200 || status >= 300);
+  if (e.verdict === "pass") return h("div", { class: "cell c-ok" }, "通过");
+  if (e.verdict === "expected") return h("div", { class: "cell c-ok" }, "预期拒绝");
+  if (e.verdict === "difference") {
+    const cls = e.worst ? `c-${e.worst}` : "c-S2";
+    return h("div", { class: `cell ${cls}` }, e.worst ?? "差异");
+  }
+  if (e.verdict === "access") return h("div", { class: "cell c-rej" }, failed !== undefined ? httpLabel({ status: failed }) : "接入失败");
+  if (e.verdict === "optional") return h("div", { class: "cell c-skip" }, "可选");
+  if (e.verdict === "observation") return h("div", { class: "cell c-skip" }, "观察");
+  if (e.verdict === "setup" || e.verdict === "unverified") return h("div", { class: "cell c-skip" }, e.verdict === "setup" ? "待修正" : "待验证");
   if (failed !== undefined) return h("div", { class: "cell c-rej" }, httpLabel({ status: failed }));
   return h("div", { class: "cell" }, e.worst ? "有发现" : "已记录");
 }
@@ -991,6 +1021,9 @@ const CLI_SCENARIOS = {
   bugfix: { title: "修复失败的单元测试", task: "修复 calc.py，保留原有 test_calc.py。", artifact: "calc.py", check: "python3 -m unittest 应通过，test_calc.py 内容应保持原样。" },
   "count-lines": { title: "统计文本文件的行数", task: "统计 data/ 下三个 .txt 文件的行数，写入 summary.json。", artifact: "summary.json", check: "JSON 应只包含 a.txt、b.txt、c.txt，对应 3、2、5 行。" },
   math: { title: "计算并写出答案", task: "统计小于 1000、能被 7 整除且不能被 11 整除的正整数个数，写入 answer.txt。", artifact: "answer.txt", check: "去掉文件首尾空白后应为 130。" },
+  "multi-file-refactor": { title: "跨文件修复与测试回归", task: "修复 utils.py 与 service.py 中的 bug，保留 test_service.py 并写入 changed.json。", artifact: "changed.json", check: "python3 -m unittest 应通过，test_service.py 保持原样，且 changed.json 等于 [\"service.py\", \"utils.py\"]。" },
+  "multi-turn-session": { title: "多轮会话续接与跨轮记忆", task: "第 1 轮读 service.json 记住端口与前缀；第 2 轮续接同一会话结合新参数写出 session.json。", artifact: "session.json", check: "完成 2 轮会话续接，且 session.json 的 endpoint 等于 \"GW-9090-prod\"。", turns: 2 },
+  "multi-tool-parallel": { title: "多文件读取与脚本协作（多工具）", task: "读取 alpha/beta/gamma 三个 JSON 并运行 checksum.py，汇总写入 report.json。", artifact: "report.json", check: "report.json 包含 alpha=11、beta=22、gamma=33、checksum=1353。" },
 };
 const CLI_PACKAGE = { claude: "@anthropic-ai/claude-code", codex: "@openai/codex", opencode: "opencode-ai", pi: "@earendil-works/pi-coding-agent" };
 const cliScenario = (id) => S.config?.agent_eval?.[id] ?? (Object.hasOwn(CLI_SCENARIOS, id) ? CLI_SCENARIOS[id] : undefined);
@@ -1060,6 +1093,18 @@ function viewAgentEval(d) {
   const runtime = d.runtime === "vm" ? "内置 Linux" : d.runtime === "docker" ? "Docker" : "未记录";
   const httpOk = generations.filter((r) => r.status >= 200 && r.status < 300).length;
   const next = d.status === "passed" ? null : cliNextStep(d, requests, generations, accepted, artifactNext);
+  const tel = d.telemetry;
+  const turnsDetail = Array.isArray(d.turns) && d.turns.length
+    ? d.turns.map((t) => `第${t.turn}轮 ${t.timed_out ? "超时" : `exit=${t.exit_code ?? "?"}`} (${(t.duration_ms / 1000).toFixed(1)}s)`).join(" · ")
+    : null;
+  const telemetryCard = tel || turnsDetail ? card("多轮、工具调用与思考观测", runFacts([
+    ...(turnsDetail ? [["用户会话轮数", `${tel?.turns_executed ?? d.turns.length} 轮（${turnsDetail}）`]] : []),
+    ...(tel ? [
+      ["工具调用统计", `累计 ${tel.tool_calls_total} 次 · 单次最大并行 ${tel.max_parallel_tool_calls} 个${tel.distinct_tools?.length ? `（${tel.distinct_tools.map(safeText).join("、")}）` : ""}`],
+      ["实发 Thinking 字段", tel.thinking_params?.length ? tel.thinking_params.map(safeText).join(" · ") : "请求未显式携带 thinking/effort 字段"],
+      ["响应推理输出", `${tel.reasoning_tokens} 推理 token · ${tel.reasoning_chars} 思考字符`],
+    ] : []),
+  ])) : null;
   return h("div", {},
     card(`${title} · ${task?.title ?? "真实 CLI 任务"}`, h("div", { class: "cli-conclusion" },
       h("p", {}, task?.task ?? `运行场景 ${safeText(d.scenario)}。`),
@@ -1067,7 +1112,8 @@ function viewAgentEval(d) {
       task?.check ? h("p", {}, task.check) : null,
       next ? h("p", {}, next) : null,
       h("p", { class: "muted small" }, "结论适用于本次任务、所列客户端版本、模型及协议。"),
-      runFacts([["CLI 包 / 版本", `${safeText(packageName)} · ${safeText(d.version) || "未记录"}`], ["目标 / 模型", `${safeText(d.target)} · ${safeText(d.model)}`], ["协议", protocolLink(protocol)], ["运行环境", runtime]]))),
+      runFacts([["CLI 包 / 版本", `${safeText(packageName)} · ${safeText(d.version) || "未记录"}`], ["目标 / 模型", `${safeText(d.target)} · ${safeText(d.model)}`], ["协议", protocolLink(protocol)], ["Thinking 等级", safeText(d.level || "default")], ["运行环境", runtime]]))),
+    telemetryCard,
     requests.length ? h("figure", { class: "card cli-trace" },
       h("figcaption", {}, h("b", {}, "本次 CLI 请求轨迹"), " · ", Number.isFinite(d.duration_ms) ? `${(d.duration_ms / 1000).toFixed(2)} 秒` : "用时未记录"),
       h("ol", { "aria-label": "按抓包记录顺序" }, requests.map((r) => h("li", { class: r.status >= 200 && r.status < 300 ? "trace-ok" : "trace-error" },
@@ -1096,9 +1142,9 @@ function viewResults() {
     h("div", { class: "grow" }, h("strong", {}, targets.map(safeText).join("、")),
       d.cancelled ? h("span", { class: "muted small" }, " · 已取消，以下是已记录结果") : null,
       d.started ? h("div", { class: "small muted" }, new Date(d.started).toLocaleString()) : null),
-    h("a", { class: "btn", href: `${base}/customer.html`, target: "_blank", rel: "noopener noreferrer" }, "客户版网页"),
-    h("a", { class: "btn", href: `${base}/customer.html`, download: "customer.html" }, "下载 HTML"),
-    h("a", { class: "btn", href: `${base}/customer.md`, download: "customer.md", title: "与 customer.html 一起保存" }, "下载 Markdown"));
+    h("a", { class: "btn", href: `${base}/customer.html`, target: "_blank", rel: "noopener noreferrer" }, "打开离线报告"),
+    h("a", { class: "btn", href: `${base}/customer.html`, download: "customer.html" }, "下载离线 HTML"),
+    h("a", { class: "btn", href: `${base}/summary.md`, download: "summary.md", title: "纯文本 Markdown，适合复制到 GitHub / 飞书 / Notion" }, "下载精简摘要 MD"));
   const customer = d.insights?.customer_html ? h("div", { html: d.insights.customer_html, onclick: (e) => {
     const link = e.target.closest?.("[data-probe][data-target][data-protocol][data-turn]");
     if (!link) return;
@@ -1112,9 +1158,43 @@ function viewResults() {
   return h("div", {}, head, customer, detail);
 }
 
+function attributionPanel(title, attrMap, cases) {
+  const entries = Object.entries(attrMap ?? {});
+  if (!entries.length) return null;
+  const blocks = entries.map(([target, a]) => {
+    const best = a.best;
+    const verified = best ? best.matched.length - (best.unverified_matched ?? 0) : 0;
+    const total = best?.matched?.length ?? 0;
+    const badge = best
+      ? `${safeText(best.title)} · 置信 ${safeText(a.confidence)} · 实测规则 ${verified}/${total}`
+      : a.closest
+        ? `未达门槛（最接近 ${safeText(a.closest.id)}）`
+        : "无匹配";
+    const rows = (a.ranked ?? []).slice(0, 5).map((r) => [
+      h("code", {}, safeText(r.id)),
+      `${(r.support * 100).toFixed(0)}%`,
+      `${(r.coverage * 100).toFixed(0)}%`,
+      r.excluded ? `排除（${safeText(r.excluded)}）` : best?.id === r.id ? "最佳匹配" : "候选",
+    ]);
+    const probeIds = best ? [...new Set([...(best.matched ?? []), ...(best.mismatched ?? [])].flatMap((m) => m.probes ?? []))] : [];
+    return h("div", { class: "subcard", style: "margin:8px 0" },
+      h("div", { class: "row", style: "margin-bottom:6px" }, h("strong", {}, safeText(target)), h("span", { class: best ? "chip ok" : "chip" }, badge),
+        probeIds.length ? cases("查看来源探针", { target, probe: probeIds }) : null),
+      rows.length ? runTable(["候选档案", "支持度", "覆盖率", "判定"], rows) : null);
+  });
+  return h("details", {}, h("summary", {}, `${title}（${entries.length} 个目标）`), ...blocks);
+}
+
 function technicalPanel(d, base, targets) {
-  const { ledger, credibility, limits } = d.insights ?? {};
-  const cases = (text, filters = {}) => h("a", { class: "btn sm", href: `#review?${new URLSearchParams(filters)}` }, text);
+  const { ledger, credibility, limits, attribution, gateway } = d.insights ?? {};
+  const cases = (text, filters = {}) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(filters)) {
+      if (Array.isArray(v)) for (const item of v) qs.append(k, String(item));
+      else if (v != null) qs.set(k, String(v));
+    }
+    return h("a", { class: "btn sm", href: `#review?${qs}` }, text);
+  };
   const routes = h("nav", { class: "row report-toolbar", "aria-label": "定位用例" },
     cases("全部用例"), cases("隐藏纯 HTTP 200", { hide200: "1" }), cases("按预期拒绝", { verdict: "expected" }),
     cases("证实差异", { verdict: "difference" }), cases("结构不匹配", { wire: "fail" }));
@@ -1149,7 +1229,10 @@ function technicalPanel(d, base, targets) {
     show(0);
   } }, h("summary", {}, `实测边界（${limits.length} 项）`)) : null;
   return h("div", {}, routes, scope, boundaries, audit,
+    attributionPanel("上游来源线索", attribution, cases),
+    attributionPanel("中间层来源线索", gateway, cases),
     h("div", { class: "row report-toolbar" },
+      h("a", { class: "btn sm", href: `${base}/customer.md`, download: "customer.md", title: "与 customer.html 一起保存" }, "下载长版客户 MD"),
       h("a", { class: "btn sm", href: `${base}/report.html`, target: "_blank", rel: "noopener noreferrer" }, "完整技术报告"),
       h("a", { class: "btn sm", href: `${base}/report.md`, download: `${S.reportName}.md` }, "下载技术 Markdown"),
       targets.length ? h("button", { class: "btn sm", onclick: () => saveAsBaseline(S.reportName, targets) }, "存为基线…") : null));

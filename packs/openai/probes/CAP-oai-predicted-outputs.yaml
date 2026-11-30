@@ -3,6 +3,7 @@ group: CAP
 title: Predicted Outputs：usage 里出现 accepted_prediction_tokens
 capability: openai.predicted_outputs
 cost: low
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [openai_chat]
 mock_script: text_only

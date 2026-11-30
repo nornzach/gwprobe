@@ -5,7 +5,7 @@
 //   3) 下发随机签名并逐字节校验网关的回传
 //   4) 当严格校验器，提前报告真实上游会拒绝的请求
 //   5) 模拟缓存命中、推理量随 effort 变化、服务端搜索、自定义工具、各类上游错误
-import { inspectImages } from "./images.ts";
+import { inspectImages, inspectPdfs } from "./images.ts";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { webCitations } from "../citations.ts";
@@ -298,6 +298,7 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
 
       const summary = ADAPTERS[protocol].summarize(body);
       summary.images = inspectImages(body);
+      summary.pdfs = inspectPdfs(body);
       if (protocol === "openai_responses" && typeof body.previous_response_id === "string") {
         const prev = responses.get(body.previous_response_id);
         if (!prev) return fail(404, `Previous response with id '${body.previous_response_id}' not found.`, "previous_response_not_found");

@@ -1,9 +1,9 @@
 import type { ReportData } from "./report.ts";
-import { ACCESS_LABEL, accessEvidence, buildAgentReadiness, buildEvidenceBreakdown, buildTargetStats, replayAgent, type EvidenceBreakdown, type TargetColumnStats } from "./insights.ts";
+import { ACCESS_LABEL, accessEvidence, buildAgentReadiness, buildEvidenceBreakdown, buildTargetStats, clusterFindings, replayAgent, type EvidenceBreakdown, type TargetColumnStats } from "./insights.ts";
 import { assessProbe, effectiveFindings, reviewProbe, type Assessment, type ProbeReview } from "./probe_assessment.ts";
 import { buildCaseEntry, caseLabel, type CaseEntry } from "./casebook.ts";
 import { describeWire, wireEndpoint, type WireRow } from "./wire_contracts.ts";
-import { PROTOCOLS, type Protocol } from "./types.ts";
+import { PROTOCOLS, type Finding, type Protocol } from "./types.ts";
 
 export interface CapabilityConclusion extends Omit<Assessment, "turn"> {
   count: number;
@@ -14,11 +14,21 @@ export interface CapabilityConclusion extends Omit<Assessment, "turn"> {
 /** One named probe per comparison so each matrix cell refers to the same task on every route. */
 export const COMPARISON_CASES: Record<string, string> = {
   "A1-single-tool-roundtrip": "函数调用与结果回填",
-  "G3-parallel-reverse-results": "并行调用的结果配对",
-  "E4-json-schema-output": "按 Schema 输出 JSON",
-  "T3-custom-tool": "自由文本工具往返",
-  "T1-web-search-sync": "联网搜索与来源引用",
+  "G3-parallel-reverse-results": "并行调用与逆序回填",
+  "B1-tool-choice-none": "禁用工具（tool_choice=none）",
+  "D1-stream-tool-call": "流式工具调用与事件语法",
   "D2-stream-include-usage": "流末尾的用量统计",
+  "D3-stream-pacing": "流式输出节奏（防缓冲）",
+  "E4-json-schema-output": "按 Schema 输出 JSON",
+  "E4b-json-schema-nested-nullable": "复杂嵌套/可空 JSON Schema",
+  "C1-reasoning-signature-roundtrip": "推理签名多轮往返",
+  "R2-thinking-off": "关闭思考模式",
+  "G6-prompt-cache-multiturn": "多轮提示词缓存",
+  "P12-cache-control-effective": "cache_control 断点与缓存命中",
+  "P13b-temperature-out-of-range": "temperature 越界校验",
+  "P14b-top-p-out-of-range": "top_p 越界校验",
+  "V1-image-readback": "多模态图片输入读回",
+  "F1-invalid-key": "鉴权失败与错误信封",
 };
 
 interface CaseResult {
@@ -46,6 +56,10 @@ export interface CustomerRoute {
     severityRuns: [number, number, number, number]; unverifiedRejections: number; inconclusive: number; networkErrors: number;
     http: Record<number, number>; latencySamples: number; ttfbSamples: number; p50: number; p95: number; ttfb: number;
     streamRuns: number; bufferedRuns: number;
+    grade: TargetColumnStats["grade"];
+    coreExecuted: number; corePassed: number; coreExpected: number; coreDifferences: number; coreOptional: number;
+    coreS1: number; coreS2: number; corePositiveRate: number; coreCoverageRate: number;
+    gateFailed: string[]; gateRejected: string[];
   };
   cases: Record<string, CaseResult>;
 }
@@ -56,18 +70,56 @@ export interface CustomerAgent {
   result: string;
   explanation: string;
   next: string;
+  probes?: string[];
+  protocols?: Protocol[];
+  variantSummary?: string;
+}
+
+export interface CustomerCluster {
+  severity: "S1" | "S2" | "S3" | "S4";
+  label: string;
+  tier: string;
+  target: string;
+  protocol: Protocol;
+  feature: string;
+  count: number;
+  probes: string[];
 }
 
 export interface CustomerReport {
   summary: string[];
   routes: CustomerRoute[];
   casebook: CaseEntry[];
+  clusters?: CustomerCluster[];
   evidence: EvidenceBreakdown;
   period?: { start: number; end: number };
   agents: CustomerAgent[];
   severity: { code: string; meaning: string }[];
   limitations: string[];
 }
+
+const CLUSTER_LABELS: Record<Finding["label"], string> = {
+  ACCEPT_FLIP: "拒绝预期未满足",
+  REJECT_FLIP: "成功预期未满足",
+  MISSING: "字段缺失",
+  EXTRA: "额外字段",
+  TYPE_CHANGED: "类型不同",
+  ENUM_REMAPPED: "枚举不同",
+  ORDER_CHANGED: "顺序不同",
+  ID_SHAPE: "标识符命名",
+  SEMANTIC_DEGRADED: "行为差异",
+  PARAM_IGNORED: "参数效果待核",
+  STREAM_GRAMMAR: "流式事件结构",
+  STREAM_BUFFERED: "流式片段集中到达",
+  USAGE_ARITH: "用量计算",
+  REQUEST_REWRITE: "请求改写",
+  RESPONSE_REWRITE: "响应改写",
+  UPSTREAM_INVALID: "上游校验",
+  SIGNATURE_FORGED: "签名校验",
+  LIMIT_DIFF: "实测边界差异",
+  INCONCLUSIVE: "证据不足",
+};
+const CLUSTER_TIERS = { deterministic: "规则检查", baseline_diff: "基线对照", behavioral: "行为采样" } as const;
 
 export const CUSTOMER_SEVERITY = [
   { code: "S1", meaning: "有证据表明业务流程可能中断，例如工具结果无法与发起调用配对。" },
@@ -199,12 +251,26 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
           inconclusive: stat.runs_inconclusive, networkErrors: stat.network_errors, http: stat.http_statuses,
           latencySamples: stat.latency_samples, ttfbSamples: stat.ttfb_samples, p50: stat.p50_ms, p95: stat.p95_ms, ttfb: stat.p50_ttfb_ms,
           streamRuns: stat.stream_runs, bufferedRuns: stat.buffered_streams,
+          grade: stat.grade,
+          coreExecuted: stat.core_executed, corePassed: stat.core_passed, coreExpected: stat.core_expected,
+          coreDifferences: stat.core_differences, coreOptional: stat.core_optional,
+          coreS1: stat.core_s1, coreS2: stat.core_s2, corePositiveRate: stat.core_positive_rate,
+          coreCoverageRate: stat.core_coverage_rate,
+          gateFailed: stat.gate_checks.failed, gateRejected: stat.gate_checks.rejected,
         },
       });
       if (stat?.access === "verified") connected.push(wire.name);
       else if (!stat?.executed) missing.push(wire.name);
       else if (stat.access === "failed") notes.push(`${wire.name} 接入失败。${accessEvidence(stat)}。`);
       else notes.push(`${wire.name} 尚缺少成功生成的证据。${accessEvidence(stat)}。`);
+      if (stat?.access === "verified" && stat.grade === "limited") {
+        const reasons: string[] = [];
+        if (stat.core_s1 > 0) reasons.push(`存在 ${stat.core_s1} 项核心 S1 差异`);
+        const gates = [...stat.gate_checks.failed, ...stat.gate_checks.rejected];
+        if (gates.length) reasons.push(`必过门禁未通过（${gates.join("、")}）`);
+        if (stat.core_executed >= 4 && stat.core_coverage_rate < 0.5) reasons.push(`核心完成度仅 ${(stat.core_coverage_rate * 100).toFixed(1)}%`);
+        notes.push(`${wire.name} 虽然收到了生成响应，但评级为「核心能力受限」：${reasons.join("，") || "关键能力受限"}。`);
+      }
       const usageResults = capabilities.filter((c) => c.state === "difference" && c.feature === "流末尾的 token 用量");
       const usage = usageResults.find((c) => c.examples.some((e) => e.id === "D2-stream-include-usage")) ?? usageResults[0];
       const named = capabilities.find((c) => c.state === "rejected" && /明确|点名/.test(c.actual) && !c.feature.startsWith("自动生成"));
@@ -227,39 +293,70 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
     if (contrast) summary.push(`同一模型的${contrast.feature}在 ${contrast.works.join("、")} 上通过。${contrast.refused[0].route} 拒绝了同一场景。${contrast.refused[0].actual}`);
     const concrete = evidenceExamples.find((ex) => ex.item.feature !== contrast?.feature && ex.item.state === "difference")
       ?? evidenceExamples.find((ex) => ex.item.feature !== contrast?.feature);
-    if (concrete) summary.push(`${concrete.route} 的${concrete.item.feature}。${concrete.item.actual} ${concrete.item.impact}`);
-    if (badFixtures.size) {
-      summary.push(`有 ${badFixtures.size} 个测试用例的实发参数存在可定位的配置问题，需要修正样例后复测。` +
-        (incompleteLogprobs ? "例如，测试程序请求了候选概率，却漏发了启用概率输出的 logprobs=true。" : "") +
-        (properLogprobsRejected ? "另一个用例正确启用了概率参数，服务仍返回 input_invalid，其原因有待确认。" : ""));
-    }
+    if (concrete) summary.push(`${concrete.route} 在「${concrete.item.feature}」上：${concrete.item.actual} ${concrete.item.impact}`);
   }
   for (const read of buildAgentReadiness(data, stats)) {
+    const totalAgentProbes = read.tested_probes + read.variant_probes;
+    if (read.agent === "Cursor / Cline" && totalAgentProbes === 0) continue;
     const rejected = read.rejected_replays;
     const observed = read.generated_replays;
     const blocked = read.status === "blocked";
     let result = "尚缺客户端回放证据";
-    if (blocked) result = "本次配置的接入失败";
+    if (blocked) result = "核心回放全部被拒或接入失败";
     else if (rejected) result = "部分回放请求被拒";
-    else if (read.tested_probes && read.status === "degraded") result = "回放有差异";
-    else if (observed) result = "回放取得生成响应";
+    else if (totalAgentProbes && read.status === "degraded") result = "回放有差异";
+    else if (observed && read.status === "ready") result = "回放取得生成响应";
+    else if (read.variant_probes > 0) result = "仅记录扩展特性探测";
     const item = replayEvidence.get(`${read.target}/${read.agent}`);
     const example = item ? `${item.feature}。${item.actual}` : read.top_blockers[0];
-    const explanation = read.tested_probes
-      ? `共回放 ${read.tested_probes} 个用例，${observed} 个取得生成结果，${rejected} 个在预期成功的步骤被拒或连接失败。` + (example ? ` 例如，${example}` : "")
+    const variantSummary = read.variant_probes
+      ? `扩展特性探针 ${read.variant_probes} 个（${read.variant_passed} 个符合，${read.variant_differences} 个差异，${read.variant_optional} 个可选/方言未触发）`
+      : undefined;
+    const explanation = totalAgentProbes
+      ? (read.tested_probes
+          ? `共回放 ${read.tested_probes} 个核心用例，${observed} 个取得生成结果，${rejected} 个在预期成功的步骤被拒或连接失败`
+          : "本次未运行核心请求回放")
+        + (variantSummary ? `；另有 ${variantSummary}` : "")
+        + "。"
+        + (example ? ` 例如，${example}` : "")
       : "本报告没有记录该客户端的专属请求回放。";
-    const next = item?.next ?? `在「真实 CLI 测试」使用 ${read.agent} 执行代表性任务，核对退出码和实际产物。`;
-    agents.push({ target: read.target, name: read.agent, result, explanation, next });
+    const next = item?.next ?? (read.agent === "Cursor / Cline"
+      ? "可在客户端配置该网关地址与模型，验证多工具定义和流末尾用量。"
+      : `在「真实 CLI 测试」使用 ${read.agent} 执行代表性任务，核对退出码和实际产物。`);
+    agents.push({ target: read.target, name: read.agent, result, explanation, next, probes: read.probe_ids, protocols: read.protocols, variantSummary });
   }
+  const caseFeature = new Map<string, string>();
+  for (const c of casebook) caseFeature.set(`${c.target}|${c.protocol}|${c.id}`, c.feature);
+  const clusters: CustomerCluster[] = clusterFindings(data).map((g) => {
+    const probes = [...new Set(g.items.map((x) => caseLabel(x.probe_id)))];
+    const feature = g.items.map((x) => caseFeature.get(`${g.target}|${g.protocol}|${x.probe_id}`)).find(Boolean) ?? CLUSTER_LABELS[g.label];
+    return {
+      severity: g.severity,
+      label: CLUSTER_LABELS[g.label],
+      tier: CLUSTER_TIERS[g.evidence_tier],
+      target: caseLabel(g.target),
+      protocol: g.protocol,
+      feature,
+      count: g.count,
+      probes,
+    };
+  });
   if (!summary.length) summary.push("本次报告没有可判定的协议运行记录。");
   const limitations = [
     data.baseline ? "本次配置了对照基线。基线差异仅适用于取得可比结果的用例。" : "本次使用网关的请求和响应进行判断。要定位到网关的转发环节，需要增加匹配的直连对照或上游收件记录。",
     "原生接口定义字段的结构。托管工具、测试版功能和模型特性各有模型、部署及账户权限条件，请按实际需要的功能验收。",
     "用例按目标、协议和探针计数。同一用例可能有多条往返，也可能匹配多条结构规则。严重度按已复核的发现计数。",
   ];
+  if (casebook.some((c) => c.layer === "platform" || c.layer === "auto")) {
+    limitations.push("1P 平台托管特性（如 Computer Use、托管代码执行、联网搜索）与 SDK 自动字段探测单独展示，不计入通用协议兼容性通过率。");
+  }
+  const setupCount = casebook.filter((c) => c.verdict === "setup").length;
+  if (setupCount > 0) {
+    limitations.push(`另有 ${setupCount} 个自动/边缘样例因前提参数不完整已归类为「样例需修正」，不计入兼容性通过率。`);
+  }
   if (data.cancelled) limitations.unshift("测试已取消，结论只覆盖已经完成的请求。");
   if (data.runs.some((r) => r.mock?.length)) limitations.push("有些用例使用了模拟上游，说明中的上游日志用于检查转发过程。");
   const start = Date.parse(data.started), end = Date.parse(data.finished);
   const period = Number.isFinite(start) && Number.isFinite(end) && end >= start ? { start, end } : undefined;
-  return { summary, routes, casebook, agents, evidence: buildEvidenceBreakdown(data), period, severity: CUSTOMER_SEVERITY, limitations };
+  return { summary, routes, casebook, clusters, agents, evidence: buildEvidenceBreakdown(data), period, severity: CUSTOMER_SEVERITY, limitations };
 }

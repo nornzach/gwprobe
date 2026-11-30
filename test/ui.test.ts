@@ -83,10 +83,11 @@ test("self-check job streams progress and produces a clean report", async () => 
   const cfg = await (await fetch(`${ui.url}/api/config`)).json() as any;
   assert.ok(Array.isArray(cfg.presets) && cfg.presets.some((p: any) => p.id === "quick"));
   assert.deepEqual(cfg.agent_eval_agents, {
-    claude: { title: "Claude Code", protocol: "anthropic_messages" },
-    codex: { title: "Codex CLI", protocol: "openai_responses" },
-    opencode: { title: "opencode", protocol: "openai_chat" },
-    pi: { title: "pi", protocol: "openai_chat" },
+    claude: { title: "Claude Code", protocol: "anthropic_messages", levels: ["default", "low", "medium", "high", "xhigh", "max", "thinking-tokens-0", "thinking-tokens-4000", "disable-thinking"] },
+    codex: { title: "Codex CLI", protocol: "openai_responses", levels: ["default", "minimal", "low", "medium", "high", "xhigh"] },
+    opencode: { title: "opencode", protocol: "openai_chat", levels: ["default", "minimal", "low", "medium", "high", "max"] },
+    pi: { title: "pi", protocol: "openai_chat", levels: ["default", "off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+    gemini: { title: "Gemini CLI", protocol: "gemini_generate", levels: ["default", "minimal", "low", "medium", "high"] },
   });
 
   const report = (await (await fetch(`${ui.url}/api/reports/${done.report}`)).json()) as any;
@@ -97,6 +98,12 @@ test("self-check job streams progress and produces a clean report", async () => 
   assert.match(htmlRes.headers.get("content-type") ?? "", /text\/html/);
   const htmlText = await htmlRes.text();
   assert.match(htmlText, /<svg\b/);
+  const summaryRes = await fetch(`${ui.url}/api/reports/${done.report}/summary.md`);
+  assert.equal(summaryRes.status, 200);
+  assert.match(summaryRes.headers.get("content-type") ?? "", /text\/markdown/);
+  const summaryText = await summaryRes.text();
+  assert.match(summaryText, /# 网关兼容性评估摘要/);
+  assert.doesNotMatch(summaryText, /data:image\/svg\+xml;base64,/);
   const list = (await (await fetch(`${ui.url}/api/reports`)).json()) as any[];
   assert.ok(list.some((x: any) => x.name === done.report));
 });
@@ -212,8 +219,25 @@ test("CLI preview exposes the task and its pass condition without creating a job
   assert.equal(response.status, 200);
   const preview = await response.json() as any;
   assert.equal(preview.protocol, "openai_chat");
+  assert.equal(preview.level, "default");
   assert.equal(preview.task.artifact, "port.txt");
   assert.match(preview.task.check, /8080/);
+
+  const multi = await fetch(`${ui.url}/api/jobs/preview`, {
+    method: "POST", headers: H,
+    body: JSON.stringify({ kind: "agent_eval", agent: "claude", scenario: "multi-turn-session", level: "high", protocols: ["anthropic_messages"], inline_target: { base_url: "http://127.0.0.1:1", model: "test-model" } }),
+  });
+  assert.equal(multi.status, 200);
+  const multiPreview = await multi.json() as any;
+  assert.equal(multiPreview.level, "high");
+  assert.equal(multiPreview.task.turns, 2);
+  assert.equal(multiPreview.task.artifact, "session.json");
+
+  const badLevel = await fetch(`${ui.url}/api/jobs/preview`, {
+    method: "POST", headers: H,
+    body: JSON.stringify({ kind: "agent_eval", agent: "pi", scenario: "config-port", level: "disable-thinking", protocols: ["openai_chat"], inline_target: { base_url: "http://127.0.0.1:1", model: "test-model" } }),
+  });
+  assert.equal(badLevel.status, 400);
   assert.deepEqual(await (await fetch(`${ui.url}/api/jobs/current`)).json(), before);
 });
 

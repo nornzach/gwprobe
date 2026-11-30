@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { lint, loadCapabilities } from "../src/capabilities.ts";
 import { loadProbes } from "../src/config.ts";
 import { buildAgentReadiness, buildCredibility, buildEvidenceBreakdown, buildLimitsComparison, buildTargetStats, clusterFindings, wilsonCI } from "../src/insights.ts";
+import { evaluate } from "../src/oracle.ts";
+import { reviewProbe } from "../src/probe_assessment.ts";
 import { ADAPTERS } from "../src/protocols/index.ts";
 import { startMock } from "../src/mock/server.ts";
 import { discoverPacks } from "../src/packs.ts";
@@ -16,7 +18,7 @@ import { renderHtml, renderMarkdown, type ReportData } from "../src/report.ts";
 import { collectFeatures, enrichFeatures, normalizeMessage, type FeatureVector } from "../src/signals.ts";
 import { extractAnthropic } from "../src/spec.ts";
 import { runSuite } from "../src/suite.ts";
-import { PROTOCOLS, type Obj, type Probe, type ProbeRun, type Target } from "../src/types.ts";
+import { PROTOCOLS, type Obj, type Probe, type ProbeRun, type Protocol, type Target } from "../src/types.ts";
 import { startNaughtyGateway } from "./helpers/naughty_gateway.ts";
 import { PROBES, describeFindings, has, mockTarget, probeOnce } from "./helpers/suite.ts";
 
@@ -186,16 +188,51 @@ test("insights, presets & report rendering: clusters findings cleanly and render
   assert.ok(PROTOCOLS.length === 4);
 });
 
-test("compatibility presets cover full round trips, field acceptance, and high-cost checks at the chosen scope", () => {
+test("compatibility presets cover full round trips, platform separation, field acceptance, and high-cost checks at the chosen scope", () => {
   const catalog = loadProbes("probes", discoverPacks(["packs"]));
   const regular = matchPreset("compatibility", catalog);
   for (const protocol of PROTOCOLS) {
     const ids = new Set(regular.filter((p) => p.protocols.includes(protocol) && !p.mock_only).map((p) => p.id));
-    for (const id of ["A1-single-tool-roundtrip", "D1-stream-tool-call", "E4-json-schema-output", "F1-invalid-key", "G3-parallel-reverse-results", "T1-web-search-stream"]) {
+    for (const id of ["A1-single-tool-roundtrip", "D1-stream-tool-call", "E4-json-schema-output", "F1-invalid-key", "G3-parallel-reverse-results"]) {
       assert.ok(ids.has(id), `${id} is missing for ${protocol}`);
     }
   }
-  assert.ok(!regular.some((p) => p.pack === "auto" || p.cost === "high" || p.limit));
+  assert.ok(!regular.some((p) => p.pack === "auto" || p.pack === "identity" || p.cost === "high" || p.limit || p.scope === "platform" || p.mock_only || /^(?:K-|KR-)/.test(p.id)));
+  for (const platformId of ["T1-web-search-stream", "CAP-ant-computer-use", "CAP-ant-code-execution", "CAP-oai-code-interpreter", "CAP-gem-google-maps"]) {
+    assert.ok(!regular.some((p) => p.id === platformId), `${platformId} must not be in compatibility preset`);
+  }
+
+  const agentCursor = matchPreset("agent:cursor", catalog);
+  for (const id of ["G9-replay-cursor", "G9b-cursor-parallel-tools", "G9c-cursor-json-schema"]) {
+    assert.ok(agentCursor.some((p) => p.id === id), `${id} is missing from agent:cursor`);
+  }
+  const agentAll = matchPreset("agent:all", catalog);
+  assert.ok(agentAll.some((p) => p.id.startsWith("K-")));
+  assert.ok(agentAll.some((p) => p.id.startsWith("KR-")));
+  assert.ok(agentAll.some((p) => p.id === "G7b-claude-code-parallel-tools"));
+
+  for (const presetId of ["agent:claude", "agent:codex", "agent:opencode", "agent:pi"]) {
+    const set = matchPreset(presetId, catalog);
+    assert.ok(set.some((p) => (p.agent?.then?.length ?? 0) > 0), `${presetId} missing multi-turn (agent.then) probe`);
+    assert.ok(set.some((p) => (p.expect_first?.tool_calls_min ?? 0) >= 2 || (p.expect?.tool_calls_min ?? 0) >= 2), `${presetId} missing parallel multi-tool probe`);
+    assert.ok(set.some((p) => !!p.compare), `${presetId} missing thinking level compare probe`);
+  }
+
+  for (const boundId of [
+    "P12-cache-control-effective", "P12c-cache-control-over-limit",
+    "P13b-temperature-out-of-range", "P14b-top-p-out-of-range",
+    "P15-top-k-valid-one", "P15b-top-k-out-of-range",
+    "P1b-stop-multi-valid", "P1c-stop-over-limit",
+    "E4b-json-schema-nested-nullable", "E1b-strict-missing-required",
+  ]) {
+    assert.ok(regular.some((p) => p.id === boundId), `${boundId} is missing from compatibility preset`);
+  }
+
+  const platform = matchPreset("platform", catalog);
+  for (const platformId of ["T1-web-search-stream", "CAP-ant-computer-use", "CAP-ant-code-execution", "CAP-oai-code-interpreter", "CAP-gem-google-maps"]) {
+    assert.ok(platform.some((p) => p.id === platformId), `${platformId} is missing from platform preset`);
+  }
+  assert.ok(!platform.some((p) => p.id === "A1-single-tool-roundtrip"));
 
   const fields = matchPreset("fields", catalog);
   for (const protocol of PROTOCOLS) assert.ok(fields.some((p) => p.protocols.includes(protocol) && p.covers?.length));
@@ -228,4 +265,175 @@ test("statistics and replay readiness use evidenced cases, not old severities or
   assert.equal(s.s1, 0); assert.equal(s.s2, 1); assert.equal(s.generated, 3); assert.equal(s.latency_samples, 3);
   const agent = buildAgentReadiness(data, [s]).find(a => a.agent === "opencode")!;
   assert.equal(agent.tested_probes, 1); assert.equal(agent.status, "ready"); assert.equal(agent.rejected_replays, 0);
+  assert.equal(agent.variant_probes, 1); assert.equal(agent.variant_optional, 1);
+
+  const antBody = { model: "test", max_tokens: 128, messages: [{ role: "user", content: "hello" }] };
+  const antOk = { type: "message", id: "msg_1", role: "assistant", model: "test", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }], usage: { input_tokens: 1, output_tokens: 1 } };
+  const extraProbes: Probe[] = [
+    def("G9-replay-cursor", { expect: { ok: true, text_matches: ["OK"] } }),
+    def("K-PI5-anthropic-beta", { protocols: ["anthropic_messages"], expect: { ok: true } }),
+  ];
+  const extraRuns: ProbeRun[] = [
+    { probe_id: "G9-replay-cursor", target: "t", model: "test", protocol: "openai_chat", run_id: "g9", sent_bodies: [b], notes: [], turns: [{ exchange: { url: "https://example.test/v1/chat/completions", request_headers: {}, request_body: b, status: 200, headers: { "content-type": "application/json" }, json: ok, raw: "", latency_ms: 2, ttfb_ms: 1 }, ir: ADAPTERS.openai_chat.parse(200, ok) }] },
+    { probe_id: "K-PI5-anthropic-beta", target: "t", model: "test", protocol: "anthropic_messages", run_id: "kpi5", sent_bodies: [antBody], notes: [], turns: [{ exchange: { url: "https://example.test/v1/messages", request_headers: {}, request_body: antBody, status: 200, headers: { "content-type": "application/json" }, json: antOk, raw: "", latency_ms: 2, ttfb_ms: 1 }, ir: ADAPTERS.anthropic_messages.parse(200, antOk) }] },
+  ];
+  const extraReadiness = buildAgentReadiness({ ...data, probes: [...probes, ...extraProbes], runs: [...runs, ...extraRuns] });
+  const cursor = extraReadiness.find((a) => a.agent === "Cursor / Cline")!;
+  assert.equal(cursor.status, "ready");
+  assert.equal(cursor.tested_probes, 1);
+  const pi = extraReadiness.find((a) => a.agent === "pi")!;
+  assert.equal(pi.variant_probes, 1);
+  assert.ok(pi.probe_ids.includes("K-PI5-anthropic-beta"));
+});
+
+test("scoring prevents 400-heavy gateways from inflating rate, enforces S1/gate downgrade, and fixes agent readiness states", () => {
+  const protocol = "openai_chat", q = ADAPTERS[protocol];
+  const b = { model: "test", messages: [{ role: "user", content: "hello" }] };
+  const ok = { choices: [{ message: { role: "assistant", content: "OK" }, index: 0, finish_reason: "stop" }] };
+  const err = { error: { type: "invalid_request_error", message: "unsupported", code: null, param: null } };
+  const def = (id: string, opts: Partial<Probe> = {}): Probe => ({ id, group: "test", title: id, protocols: [protocol], cost: "low", oracle: ["shape"], request: { messages: [] }, ...opts });
+  const makeRun = (id: string, proto: Protocol, sent: Obj, status: number, json: Obj): ProbeRun => ({
+    probe_id: id, target: "gw", model: "test", protocol: proto, run_id: `${id}-${proto}`, sent_bodies: [sent], notes: [],
+    turns: [{ exchange: { url: "https://example.test/v1/chat/completions", request_headers: {}, request_body: sent, status, headers: { "content-type": "application/json" }, json, raw: "", latency_ms: 5, ttfb_ms: 2 }, ir: ADAPTERS[proto].parse(status, json) }],
+  });
+
+  // 1) 防分母失真：5 个普通文本通过 + 10 个反向测试 400 + 20 个条件工具/Schema 400（含 A1/E4 被拒，无基线）
+  const probes: Probe[] = [
+    ...Array.from({ length: 5 }, (_, i) => def(`text-${i}`)),
+    ...Array.from({ length: 10 }, (_, i) => def(`neg-${i}`, { oracle: ["should_fail"], expect: { ok: false, status: [400] } })),
+    def("A1-single-tool-roundtrip", { expect: { ok: true } }),
+    def("E4-json-schema-output", { expect: { ok: true, schema_valid: true } }),
+    ...Array.from({ length: 18 }, (_, i) => def(`cond-${i}`, { expect: { ok: true } })),
+  ];
+  const condBody = { ...b, tools: [{ type: "function", function: { name: "f", parameters: { type: "object", properties: {} } } }] };
+  const runs: ProbeRun[] = [
+    ...Array.from({ length: 5 }, (_, i) => makeRun(`text-${i}`, protocol, b, 200, ok)),
+    ...Array.from({ length: 10 }, (_, i) => makeRun(`neg-${i}`, protocol, b, 400, err)),
+    makeRun("A1-single-tool-roundtrip", protocol, condBody, 400, err),
+    makeRun("E4-json-schema-output", protocol, { ...b, response_format: { type: "json_schema", json_schema: { name: "p", strict: true, schema: { type: "object", properties: { a: { type: "string" } }, required: ["a"], additionalProperties: false } } } }, 400, err),
+    ...Array.from({ length: 18 }, (_, i) => makeRun(`cond-${i}`, protocol, condBody, 400, err)),
+  ];
+  const [gwStats] = buildTargetStats({ started: "", finished: "", targets: ["gw"], probes, runs, fingerprints: {}, findings: [] });
+  assert.equal(gwStats.core_passed, 5);
+  assert.equal(gwStats.core_expected, 10);
+  assert.equal(gwStats.core_positive_rate, 1);
+  assert.ok(gwStats.core_coverage_rate < 0.5, `expected coverage < 0.5, got ${gwStats.core_coverage_rate}`);
+  assert.ok(gwStats.gate_checks.rejected.includes("A1-single-tool-roundtrip"));
+  assert.equal(gwStats.grade, "limited");
+
+  // 2) S1 一票降级：核心 S1 差异直接判为 limited（非门禁探针 + 完成度 > 50%）
+  const s1Probes = [def("auth-bypass", { auth: "invalid", severity: "S1", oracle: ["should_fail"], expect: { ok: false, status: [401] } }), ...Array.from({ length: 5 }, (_, i) => def(`ok-${i}`))];
+  const s1Runs = [
+    makeRun("auth-bypass", protocol, b, 200, ok),
+    ...Array.from({ length: 5 }, (_, i) => makeRun(`ok-${i}`, protocol, b, 200, ok)),
+  ];
+  const [s1Stats] = buildTargetStats({ started: "", finished: "", targets: ["gw"], probes: s1Probes, runs: s1Runs, fingerprints: {}, findings: [] });
+  assert.equal(s1Stats.core_s1, 1);
+  assert.equal(s1Stats.gate_checks.failed.length, 0);
+  assert.equal(s1Stats.grade, "limited");
+
+  // 3) Agent 就绪度状态机修复：聊天已接入但 Agent 核心回放全 400 应判 blocked；仅跑 variant 不应误判 ready
+  const antBody = { model: "test", max_tokens: 128, messages: [{ role: "user", content: "hello" }] };
+  const antOk = { type: "message", id: "msg_1", role: "assistant", model: "test", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }], usage: { input_tokens: 1, output_tokens: 1 } };
+  const agentProbes: Probe[] = [
+    def("basic-ant", { protocols: ["anthropic_messages"] }),
+    def("G7-replay-claude-code", { protocols: ["anthropic_messages"], expect: { ok: true } }),
+    def("K-CC9-multiturn-session", { protocols: ["anthropic_messages"], expect: { ok: true } }),
+    def("K-CX7-parallel-tools", { protocols: ["openai_responses"], expect: { ok: true } }),
+    def("K-OC2-reasoning-dialect", { protocols: [protocol], expect: { ok: true } }),
+  ];
+  const agentRuns: ProbeRun[] = [
+    makeRun("basic-ant", "anthropic_messages", antBody, 200, antOk),
+    makeRun("G7-replay-claude-code", "anthropic_messages", antBody, 400, err),
+    makeRun("K-CC9-multiturn-session", "anthropic_messages", antBody, 400, err),
+    makeRun("K-CX7-parallel-tools", "openai_responses", b, 200, { id: "resp_1", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] }] }),
+    makeRun("K-OC2-reasoning-dialect", protocol, b, 200, ok),
+  ];
+  const readiness = buildAgentReadiness({ started: "", finished: "", targets: ["gw"], probes: agentProbes, runs: agentRuns, fingerprints: {}, findings: [] });
+  const ccReady = readiness.find((a) => a.agent === "Claude Code")!;
+  assert.equal(ccReady.status, "blocked");
+  assert.equal(ccReady.tested_probes, 2);
+  assert.equal(readiness.find((a) => a.agent === "Codex CLI")?.tested_probes, 1);
+  assert.equal(readiness.find((a) => a.agent === "opencode")?.status, "untested");
+  assert.ok(q);
+});
+
+test("twinChecks tolerates minor surface text drift while still catching truncation/missing text", () => {
+  const probe: Probe = {
+    id: "V3-twin-text", group: "V", title: "twin", protocols: ["openai_chat"], cost: "low", oracle: ["shape"], twin: true,
+    request: { messages: [{ role: "user", content: "Reply PONG-7731" }] }, expect: { ok: true, text_matches: ["PONG-7731"] },
+  };
+  const mkIr = (stream: boolean, text: string) => ({
+    protocol: "openai_chat" as const, status: 200, ok: true, text, finish: "stop" as const, tool_calls: [], server_tools: [],
+    reasoning_present: false, reasoning_chars: 0, citations: 0,
+    metrics: { input: 10, output: 5 },
+    ...(stream ? { stream: { events: 2, grammar: "delta+done", violations: [], warnings: [], done_sentinel: true, usage_chunks: 0 } } : {}),
+  });
+  const mkExchange = (status: number) => ({ url: "https://example.test/v1/chat/completions", request_headers: {}, request_body: { model: "m", messages: [] }, status, headers: {}, json: { choices: [] }, raw: "", latency_ms: 2, ttfb_ms: 1 });
+  const minorRun: ProbeRun = {
+    run_id: "t1", probe_id: probe.id, target: "t", protocol: "openai_chat", sent_bodies: [{}], notes: [],
+    turns: [{ ir: mkIr(true, "PONG-7731"), exchange: mkExchange(200) }],
+    twin: { ir: mkIr(false, "PONG-7731."), exchange: mkExchange(200) },
+  };
+  const minorFindings = evaluate(probe, minorRun);
+  assert.ok(!minorFindings.some((f) => f.label === "SEMANTIC_DEGRADED" && f.severity === "S2"), describeFindings(minorFindings));
+  assert.ok(minorFindings.some((f) => f.label === "INCONCLUSIVE" && f.severity === "S4"), describeFindings(minorFindings));
+
+  const truncRun: ProbeRun = { ...minorRun, twin: { ir: mkIr(false, ""), exchange: mkExchange(200) } };
+  const truncFindings = evaluate(probe, truncRun);
+  assert.ok(truncFindings.some((f) => f.label === "SEMANTIC_DEGRADED" && f.severity === "S2"), describeFindings(truncFindings));
+});
+
+test("parameter boundary over-limit probes emit S2 ACCEPT_FLIP on 200 and expected on 400", () => {
+  const catalog = loadProbes("probes", discoverPacks(["packs"]));
+  const cases: { id: string; protocol: Protocol; body: Obj; okJson: Obj; errJson: Obj }[] = [
+    {
+      id: "P13b-temperature-out-of-range", protocol: "openai_chat",
+      body: { model: "m", temperature: 2.5, messages: [{ role: "user", content: "hi" }] },
+      okJson: { choices: [{ message: { role: "assistant", content: "OK" }, index: 0, finish_reason: "stop" }] },
+      errJson: { error: { type: "invalid_request_error", message: "temperature must be <= 2", code: null, param: null } },
+    },
+    {
+      id: "P14b-top-p-out-of-range", protocol: "gemini_generate",
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }], generationConfig: { topP: 1.5 } },
+      okJson: { candidates: [{ content: { role: "model", parts: [{ text: "OK" }] }, finishReason: "STOP" }] },
+      errJson: { error: { code: 400, message: "topP invalid", status: "INVALID_ARGUMENT" } },
+    },
+    {
+      id: "P15b-top-k-out-of-range", protocol: "anthropic_messages",
+      body: { model: "m", max_tokens: 32, top_k: 0, messages: [{ role: "user", content: "hi" }] },
+      okJson: { type: "message", id: "m1", role: "assistant", content: [{ type: "text", text: "OK" }], stop_reason: "end_turn" },
+      errJson: { type: "error", error: { type: "invalid_request_error", message: "top_k >= 1" } },
+    },
+    {
+      id: "P1c-stop-over-limit", protocol: "openai_chat",
+      body: { model: "m", stop: ["S1", "S2", "S3", "S4", "S5"], messages: [{ role: "user", content: "hi" }] },
+      okJson: { choices: [{ message: { role: "assistant", content: "OK" }, index: 0, finish_reason: "stop" }] },
+      errJson: { error: { type: "invalid_request_error", message: "stop max 4", code: null, param: null } },
+    },
+    {
+      id: "P12c-cache-control-over-limit", protocol: "anthropic_messages",
+      body: {
+        model: "m", max_tokens: 32,
+        system: [1, 2, 3, 4, 5].map((n) => ({ type: "text", text: `b${n}`, cache_control: { type: "ephemeral" } })),
+        messages: [{ role: "user", content: "hi" }],
+      },
+      okJson: { type: "message", id: "m1", role: "assistant", content: [{ type: "text", text: "OK" }], stop_reason: "end_turn" },
+      errJson: { type: "error", error: { type: "invalid_request_error", message: "max 4 cache_control blocks" } },
+    },
+  ];
+  for (const c of cases) {
+    const probe = catalog.find((p) => p.id === c.id)!;
+    assert.ok(probe, `missing ${c.id}`);
+    const mk = (status: number, json: Obj): ProbeRun => ({
+      run_id: `${c.id}-${status}`, probe_id: c.id, target: "gw", protocol: c.protocol, sent_bodies: [c.body], notes: [],
+      turns: [{ exchange: { url: "https://example.test/v1/x", request_headers: {}, request_body: c.body, status, headers: { "content-type": "application/json" }, json, raw: "", latency_ms: 2, ttfb_ms: 1 }, ir: ADAPTERS[c.protocol].parse(status, json) }],
+    });
+    const revOk = reviewProbe(probe, mk(400, c.errJson), []);
+    assert.equal(revOk.verdict, "expected", `${c.id} should be expected on 400`);
+    const revBad = reviewProbe(probe, mk(200, c.okJson), []);
+    assert.equal(revBad.verdict, "difference", `${c.id} should be difference on 200`);
+    assert.equal(revBad.summary.issue?.label, "ACCEPT_FLIP");
+    assert.equal(revBad.summary.issue?.severity, "S2");
+  }
 });

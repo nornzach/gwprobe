@@ -6,7 +6,8 @@ import { parseArgs } from "node:util";
 import { capabilityCoverage, loadCapabilities, lint } from "./capabilities.ts";
 import { costAllowed, loadProbes, loadTargets } from "./config.ts";
 import { startMock } from "./mock/server.ts";
-import { accessEvidence, buildTargetStats } from "./insights.ts";
+import { accessEvidence, buildTargetStats, evaluateFailGate } from "./insights.ts";
+import { diffReports, loadReportInput, renderDiffMarkdown } from "./diff.ts";
 import { type ReportData, worstSeverity, writeReport, writeReportViews } from "./report.ts";
 import { runSelfcheck, runSuite, type SuiteEvent } from "./suite.ts";
 import { type Cost, PROTOCOLS, type Probe, type Protocol } from "./types.ts";
@@ -38,6 +39,8 @@ const HELP = `gwprobe — LLM 网关黑盒兼容性检测器
   gwprobe attribute --from <结果目录> [--target <名>]        用当前档案对已保存的结果重新做来源归属（不联网）
   gwprobe render    --from <结果目录> [--out <目录>] [--reattribute]
                                                              从已有 results.json 生成客户版及带技术附录的 HTML 和 Markdown
+  gwprobe diff      <before> <after> [--json] [--fail-on regression|S1|S2|S3|S4|degraded|limited|failed]
+                                                             对比两次评测结果（目录或 results.json），输出回归/修复摘要
   gwprobe profile-from-run --from <结果目录> --target <名> --id <档案id> --family <来源> [--model-family <模型>]
                            [--layer gateway --minus-from <直连结果目录> [--minus-target <名>]]   只学相对直连多出来的特征 = 中间层指纹
                                                              把一次真实运行里稳定的特征固化成实测档案
@@ -52,7 +55,7 @@ const HELP = `gwprobe — LLM 网关黑盒兼容性检测器
   --max-cost <c>       zero | low | high（默认 low，含高成本的预设默认 high）
   --concurrency <n>    同时在途的运行数（默认 4；被测服务限流敏感时调低）
   --out <目录>         输出目录（默认 out/<时间戳>）
-  --fail-on <S1|S2|S3> 接入失败或发现达到指定严重级时退出码为 1（CI 门禁）
+  --fail-on <阈值>     S1|S2|S3|S4 或 compatibility 等级 degraded|limited|failed（CI 门禁）
 `;
 
 const { positionals, values } = parseArgs({
@@ -146,8 +149,13 @@ function finish(data: ReportData, outDir: string) {
   const failed = buildTargetStats(data).filter((s) => s.access === "failed");
   for (const stats of failed) err(`接入失败 ${stats.key} · ${accessEvidence(stats)}`);
   const failOn = values["fail-on"];
-  const order = ["S1", "S2", "S3", "S4"];
-  if (failOn && (failed.length || (worst && order.indexOf(worst) <= order.indexOf(failOn)))) process.exitCode = 1;
+  if (failOn) {
+    const gate = evaluateFailGate(data, failOn);
+    if (gate.failed) {
+      for (const reason of gate.reasons) err(`门禁未通过: ${reason}`);
+      process.exitCode = 1;
+    }
+  }
 }
 
 async function cmdRun() {
@@ -433,6 +441,28 @@ function cmdRender() {
   err(`\n客户版 ${customer}\n技术报告 ${md}\n技术网页 ${html}`);
 }
 
+function cmdDiff() {
+  const beforePath = positionals[1];
+  const afterPath = positionals[2];
+  if (!beforePath || !afterPath) throw new Error("用法: gwprobe diff <before> <after> [--json] [--fail-on regression|S1|...|limited]");
+  const before = loadReportInput(beforePath);
+  const after = loadReportInput(afterPath);
+  const diff = diffReports(before, after);
+  console.log(values.json ? JSON.stringify(diff, null, 2) : renderDiffMarkdown(diff));
+  const failOn = values["fail-on"];
+  if (failOn) {
+    if (failOn.toLowerCase() === "regression") {
+      if (diff.regressed_routes > 0 || diff.regressed_probes.length > 0) process.exitCode = 1;
+    } else {
+      const gate = evaluateFailGate(after, failOn);
+      if (gate.failed) {
+        for (const reason of gate.reasons) err(`门禁未通过: ${reason}`);
+        process.exitCode = 1;
+      }
+    }
+  }
+}
+
 const COMMANDS: Record<string, () => unknown> = {
   packs: cmdPacks,
   coverage: cmdCoverage,
@@ -441,6 +471,7 @@ const COMMANDS: Record<string, () => unknown> = {
   "spec-gen": cmdSpecGen,
   attribute: cmdAttribute,
   render: cmdRender,
+  diff: cmdDiff,
   "profile-from-run": cmdProfileFromRun,
   run: cmdRun,
   baseline: cmdBaseline,

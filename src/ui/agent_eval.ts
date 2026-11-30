@@ -11,26 +11,61 @@ import type { Target } from "../types.ts";
 import { isObj } from "../util.ts";
 
 export const EVAL_AGENTS = {
-  claude: { title: "Claude Code", protocol: "anthropic_messages" },
-  codex: { title: "Codex CLI", protocol: "openai_responses" },
-  opencode: { title: "opencode", protocol: "openai_chat" },
-  pi: { title: "pi", protocol: "openai_chat" },
+  claude: {
+    title: "Claude Code",
+    protocol: "anthropic_messages",
+    levels: ["default", "low", "medium", "high", "xhigh", "max", "thinking-tokens-0", "thinking-tokens-4000", "disable-thinking"],
+  },
+  codex: {
+    title: "Codex CLI",
+    protocol: "openai_responses",
+    levels: ["default", "minimal", "low", "medium", "high", "xhigh"],
+  },
+  opencode: {
+    title: "opencode",
+    protocol: "openai_chat",
+    levels: ["default", "minimal", "low", "medium", "high", "max"],
+  },
+  pi: {
+    title: "pi",
+    protocol: "openai_chat",
+    levels: ["default", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
+  },
+  gemini: {
+    title: "Gemini CLI",
+    protocol: "gemini_generate",
+    levels: ["default", "minimal", "low", "medium", "high"],
+  },
 } as const;
 export const EVAL_SCENARIOS = {
-  "config-port": { title: "读取配置并写出端口", task: "读取 config.json，把 server.port 写入 port.txt。", artifact: "port.txt", check: "文件去掉首尾空白后等于 8080。" },
-  bugfix: { title: "修复失败的单元测试", task: "修复 calc.py 中的错误，保留 test_calc.py。", artifact: "calc.py", check: "python3 -m unittest 通过，且 test_calc.py 内容与初始文件一致。" },
-  "count-lines": { title: "统计文本文件的行数", task: "统计 data/ 下三个 .txt 文件的行数，写入 summary.json。", artifact: "summary.json", check: "JSON 对象只含 a.txt、b.txt 和 c.txt，行数分别为 3、2、5。" },
-  math: { title: "计算并写出答案", task: "计算小于 1000、能被 7 整除且不能被 11 整除的正整数个数，把答案写入 answer.txt。", artifact: "answer.txt", check: "文件去掉首尾空白后等于 130。" },
+  "config-port": { title: "读取配置并写出端口", task: "读取 config.json，把 server.port 写入 port.txt。", artifact: "port.txt", check: "文件去掉首尾空白后等于 8080。", turns: 1 },
+  bugfix: { title: "修复失败的单元测试", task: "修复 calc.py 中的错误，保留 test_calc.py。", artifact: "calc.py", check: "python3 -m unittest 通过，且 test_calc.py 内容与初始文件一致。", turns: 1 },
+  "count-lines": { title: "统计文本文件的行数", task: "统计 data/ 下三个 .txt 文件的行数，写入 summary.json。", artifact: "summary.json", check: "JSON 对象只含 a.txt、b.txt 和 c.txt，行数分别为 3、2、5。", turns: 1 },
+  math: { title: "计算并写出答案", task: "计算小于 1000、能被 7 整除且不能被 11 整除的正整数个数，把答案写入 answer.txt。", artifact: "answer.txt", check: "文件去掉首尾空白后等于 130。", turns: 1 },
+  "multi-file-refactor": { title: "跨文件修复与测试回归", task: "修复 utils.py 与 service.py 中的 bug，保留 test_service.py 并写入 changed.json。", artifact: "changed.json", check: "python3 -m unittest 通过、test_service.py 未被改动，且 changed.json 为 [\"service.py\", \"utils.py\"]。", turns: 1 },
+  "multi-turn-session": { title: "多轮会话续接与跨轮记忆", task: "第 1 轮读 service.json 记住端口与前缀；第 2 轮续接同一会话结合新参数写出 session.json。", artifact: "session.json", check: "完成 2 轮会话续接，且 session.json 的 endpoint 等于 \"GW-9090-prod\"。", turns: 2 },
+  "multi-tool-parallel": { title: "多文件读取与脚本协作（多工具）", task: "读取 alpha/beta/gamma 三个 JSON 并运行 checksum.py，汇总写入 report.json。", artifact: "report.json", check: "report.json 包含 alpha=11、beta=22、gamma=33、checksum=1353。", turns: 1 },
 } as const;
 
 type EvalAgent = keyof typeof EVAL_AGENTS;
 type EvalScenario = keyof typeof EVAL_SCENARIOS;
+
+export interface AgentEvalTelemetry {
+  turns_executed: number;
+  tool_calls_total: number;
+  max_parallel_tool_calls: number;
+  distinct_tools: string[];
+  thinking_params: string[];
+  reasoning_chars: number;
+  reasoning_tokens: number;
+}
 
 export interface AgentEvalResult {
   kind: "agent_eval";
   target: string;
   agent: EvalAgent;
   scenario: EvalScenario;
+  level?: string;
   version: string;
   status: "passed" | "failed";
   runtime: "vm" | "docker";
@@ -40,6 +75,8 @@ export interface AgentEvalResult {
   duration_ms: number;
   exit_code: number | null;
   timed_out: boolean;
+  turns?: { turn: number; exit_code: number | null; timed_out: boolean; duration_ms: number }[];
+  telemetry?: AgentEvalTelemetry;
   check: { pass: boolean; detail: string };
   requests: { method: string; path: string; status?: number }[];
   artifact?: string;
@@ -68,6 +105,10 @@ async function openGatewayRelay(target: Target, agent: EvalAgent, host: string, 
   }
   const model = target.models[protocol] ?? "";
   const nativePath = ADAPTERS[protocol].pathFor(model, true);
+  const nativeBase = nativePath.split("?")[0]!;
+  const geminiGenerateBase = protocol === "gemini_generate" ? ADAPTERS.gemini_generate.pathFor(model, false) : "";
+  const geminiCountPath = protocol === "gemini_generate" ? `/v1beta/models/${encodeURIComponent(model)}:countTokens` : "";
+  const rawCountPath = protocol === "gemini_generate" ? `/v1beta/models/${model}:countTokens` : "";
   const configuredPath = (target.paths?.[protocol] ?? nativePath).replace("{model}", encodeURIComponent(model));
   const prefix = upstream.pathname.replace(/\/+$/, "");
   const configured = new URL(upstream.origin + prefix + (configuredPath.startsWith("/") ? "" : "/") + configuredPath);
@@ -82,20 +123,35 @@ async function openGatewayRelay(target: Target, agent: EvalAgent, host: string, 
     const pathname = incoming.pathname.slice(token.length);
     if (!incoming.pathname.startsWith(token + "/")) return res.writeHead(404).end();
     const post = req.method === "POST";
-    const messages = post && pathname === nativePath;
-    const countTokens = post && protocol === "anthropic_messages" && pathname === "/v1/messages/count_tokens";
-    const models = req.method === "GET" && pathname === "/v1/models";
+    const geminiGenerateMatch = protocol === "gemini_generate" && post && (pathname === geminiGenerateBase || pathname === `/v1beta/models/${encodeURIComponent(model)}:generateContent` || pathname === `/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent`);
+    const geminiCountMatch = protocol === "gemini_generate" && post && (pathname === geminiCountPath || pathname === rawCountPath);
+    const messages = post && (pathname === nativeBase || geminiGenerateMatch);
+    const countTokens = (post && protocol === "anthropic_messages" && pathname === "/v1/messages/count_tokens") || geminiCountMatch;
+    const models = req.method === "GET" && (pathname === "/v1/models" || (protocol === "gemini_generate" && pathname === "/v1beta/models"));
     if (!messages && !countTokens && !models) return res.writeHead(404).end();
 
     const url = models ? new URL(upstream.origin + prefix + pathname) : new URL(configured);
-    if (countTokens) url.pathname += "/count_tokens";
-    for (const [key, value] of incoming.searchParams) if (!url.searchParams.has(key)) url.searchParams.append(key, value);
+    if (countTokens) {
+      if (protocol === "anthropic_messages") url.pathname += "/count_tokens";
+      else url.pathname = `${prefix}/v1beta/models/${encodeURIComponent(model)}:countTokens`;
+    } else if (geminiGenerateMatch && pathname.endsWith(":generateContent")) {
+      url.pathname = url.pathname.replace(/:streamGenerateContent$/, ":generateContent");
+      url.searchParams.delete("alt");
+    }
+    for (const [key, value] of incoming.searchParams) {
+      if (protocol === "gemini_generate" && key === "key") continue;
+      if (!url.searchParams.has(key)) url.searchParams.append(key, value);
+    }
     const headers = { ...req.headers };
     for (const key of [...HOP_HEADERS, "authorization", "x-api-key", "api-key", "x-goog-api-key", "cookie"]) delete headers[key];
     headers["accept-encoding"] = "identity";
     if (target.api_key) {
-      if (protocol === "anthropic_messages" && (req.headers["x-api-key"] || !req.headers.authorization)) headers["x-api-key"] = target.api_key;
-      if (protocol !== "anthropic_messages" || req.headers.authorization) headers.authorization = `Bearer ${target.api_key}`;
+      if (protocol === "gemini_generate") {
+        headers["x-goog-api-key"] = target.api_key;
+      } else {
+        if (protocol === "anthropic_messages" && (req.headers["x-api-key"] || !req.headers.authorization)) headers["x-api-key"] = target.api_key;
+        if (protocol !== "anthropic_messages" || req.headers.authorization) headers.authorization = `Bearer ${target.api_key}`;
+      }
     }
     if (protocol === "anthropic_messages" && target.anthropic_version) headers["anthropic-version"] = target.anthropic_version;
     for (const [name, value] of Object.entries(target.headers ?? {})) {
@@ -131,7 +187,7 @@ async function openGatewayRelay(target: Target, agent: EvalAgent, host: string, 
   };
 }
 
-async function runDocker(evalDir: string, target: Target, agent: EvalAgent, scenario: EvalScenario, model: string, signal: AbortSignal, progress: (message: string) => void) {
+async function runDocker(evalDir: string, target: Target, agent: EvalAgent, scenario: EvalScenario, level: string, model: string, signal: AbortSignal, progress: (message: string) => void) {
   progress("检查本机 Docker");
   let desktop: boolean;
   try {
@@ -165,13 +221,15 @@ async function runDocker(evalDir: string, target: Target, agent: EvalAgent, scen
     progress(`在 Docker 中运行 ${EVAL_AGENTS[agent].title}`);
     signal.throwIfAborted();
     processStarted = true;
+    const perTurnTimeout = EVAL_SCENARIOS[scenario].turns > 1 ? 180 : 120;
+    const envSuffix = agent === "claude" ? "ANTHROPIC" : agent === "gemini" ? "GEMINI" : "OPENAI";
     const { stdout } = await docker([
       "run", "--rm", "--init", "--pull=never", "--name", container,
       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256", "--memory=2g",
-      "-e", `UP_${agent === "claude" ? "ANTHROPIC" : "OPENAI"}=${relayUrl}`,
-      "-e", `MODEL_${agent === "claude" ? "ANTHROPIC" : "OPENAI"}=${model}`,
-      IMAGE, "--summary-json", "--agents", agent, "--scenarios", scenario, "--timeout", "120", "--label", "desktop",
-    ], signal, 145_000);
+      "-e", `UP_${envSuffix}=${relayUrl}`,
+      "-e", `MODEL_${envSuffix}=${model}`,
+      IMAGE, "--summary-json", "--agents", agent, "--scenarios", scenario, "--levels", level, "--timeout", String(perTurnTimeout), "--label", "desktop",
+    ], signal, perTurnTimeout * 1000 + 30_000);
     return { output: stdout.trim(), relayPath: gateway.path };
   } catch (error) {
     signal.throwIfAborted();
@@ -182,13 +240,14 @@ async function runDocker(evalDir: string, target: Target, agent: EvalAgent, scen
   }
 }
 
-async function runVM(vmDir: string, target: Target, agent: EvalAgent, scenario: EvalScenario, model: string, signal: AbortSignal, progress: (message: string) => void) {
+async function runVM(vmDir: string, target: Target, agent: EvalAgent, scenario: EvalScenario, level: string, model: string, signal: AbortSignal, progress: (message: string) => void) {
   const relay = await openGatewayRelay(target, agent, "127.0.0.1", signal);
   try {
     progress(`启动内置 Linux 环境 · ${EVAL_AGENTS[agent].title}`);
-    const job = Buffer.from(JSON.stringify({ agent, scenario, model, relayPath: relay.path })).toString("base64url");
+    const job = Buffer.from(JSON.stringify({ agent, scenario, level, model, relayPath: relay.path })).toString("base64url");
+    const timeoutMs = EVAL_SCENARIOS[scenario].turns > 1 ? 210_000 : 150_000;
     const result = await runCommand(join(vmDir, "gwprobe-eval-vm"), [join(vmDir, "kernel"), join(vmDir, "root.squashfs"), String(relay.port), job],
-      { signal, timeout: 150_000, maxBuffer: 2 * 1024 * 1024, env: {} });
+      { signal, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env: {} });
     const rows = result.stdout.split("\n");
     const line = rows.findLast((value) => value.startsWith("GWPROBE_RESULT "));
     if (!line) throw new Error(`内置 Linux 环境没有生成评测结果。${rows.slice(-8).join(" ").trim()}`);
@@ -206,7 +265,7 @@ async function runVM(vmDir: string, target: Target, agent: EvalAgent, scenario: 
 
 export async function runAgentEval(
   evalDir: string,
-  { target, agent, scenario }: { target: Target; agent: EvalAgent; scenario: EvalScenario },
+  { target, agent, scenario, level = "default" }: { target: Target; agent: EvalAgent; scenario: EvalScenario; level?: string },
   signal: AbortSignal,
   progress: (message: string) => void,
   vmDir?: string,
@@ -216,8 +275,8 @@ export async function runAgentEval(
   if (!target.protocols.includes(protocol) || !model || /^-/.test(model) || /[\u0000-\u001f]/.test(model)) throw new Error(`请为 ${protocol} 配置 Model ID`);
   const started = new Date().toISOString();
   const { output, relayPath } = vmDir
-    ? await runVM(vmDir, target, agent, scenario, model, signal, progress)
-    : await runDocker(evalDir, target, agent, scenario, model, signal, progress);
+    ? await runVM(vmDir, target, agent, scenario, level, model, signal, progress)
+    : await runDocker(evalDir, target, agent, scenario, level, model, signal, progress);
   const row = JSON.parse(output);
   if (row.agent !== agent || row.scenario !== scenario || typeof row.version !== "string" || !row.version || typeof row.check?.pass !== "boolean" || !Array.isArray(row.requests)) {
     throw new Error("隔离环境没有返回有效的 CLI 执行记录");
@@ -226,12 +285,34 @@ export async function runAgentEval(
     const noRelay = value.replaceAll(relayPath, "<gateway relay>");
     return target.api_key ? noRelay.replaceAll(target.api_key, "***") : noRelay;
   };
-  const route = ADAPTERS[protocol].pathFor(model, true);
-  const accepted = row.requests.some((r: AgentEvalResult["requests"][number]) => r.method === "POST" && r.path.split("?")[0] === route && r.status !== undefined && r.status >= 200 && r.status < 300);
+  const route = ADAPTERS[protocol].pathFor(model, true).split("?")[0];
+  const altRoute = protocol === "gemini_generate" ? ADAPTERS[protocol].pathFor(model, false).split("?")[0] : route;
+  const accepted = row.requests.some((r: AgentEvalResult["requests"][number]) => r.method === "POST" && (r.path.split("?")[0] === route || r.path.split("?")[0] === altRoute) && r.status !== undefined && r.status >= 200 && r.status < 300);
   const artifact = row.workspace?.[EVAL_SCENARIOS[scenario].artifact];
+  const safeNum = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+  const rawTelemetry = isObj(row.telemetry) ? row.telemetry : undefined;
+  const telemetry: AgentEvalTelemetry | undefined = rawTelemetry ? {
+    turns_executed: safeNum(rawTelemetry.turns_executed),
+    tool_calls_total: safeNum(rawTelemetry.tool_calls_total),
+    max_parallel_tool_calls: safeNum(rawTelemetry.max_parallel_tool_calls),
+    distinct_tools: Array.isArray(rawTelemetry.distinct_tools) ? rawTelemetry.distinct_tools.filter((x: unknown): x is string => typeof x === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(x)).slice(0, 32) : [],
+    thinking_params: Array.isArray(rawTelemetry.thinking_params) ? rawTelemetry.thinking_params.filter((x: unknown): x is string => typeof x === "string" && /^[A-Za-z0-9_.=-]{1,64}$/.test(x)).slice(0, 16) : [],
+    reasoning_chars: safeNum(rawTelemetry.reasoning_chars),
+    reasoning_tokens: safeNum(rawTelemetry.reasoning_tokens),
+  } : undefined;
+  const turns = Array.isArray(row.turns)
+    ? row.turns.filter(isObj).map((t: any, idx: number) => ({
+      turn: safeNum(t.turn) || idx + 1,
+      exit_code: typeof t.exit_code === "number" ? t.exit_code : null,
+      timed_out: Boolean(t.timed_out),
+      duration_ms: safeNum(t.duration_ms),
+    }))
+    : undefined;
   return {
-    kind: "agent_eval", target: target.name, agent, scenario, model, started, finished: new Date().toISOString(),
+    kind: "agent_eval", target: target.name, agent, scenario, level: typeof row.level === "string" ? row.level : level, model, started, finished: new Date().toISOString(),
     version: redact(row.version), duration_ms: row.duration_ms, exit_code: row.exit_code, timed_out: row.timed_out,
+    ...(turns?.length ? { turns } : {}),
+    ...(telemetry ? { telemetry } : {}),
     status: row.exit_code === 0 && !row.timed_out && row.check.pass && accepted ? "passed" : "failed",
     runtime: vmDir ? "vm" : "docker",
     check: { pass: row.check.pass, detail: redact(String(row.check.detail ?? "")) },

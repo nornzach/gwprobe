@@ -24,11 +24,11 @@ const OUTCOMES: Series[] = [
 const SCORED = "pass,expected,difference";
 const LATENCY: Series[] = [["首字节 P50", "#239182", "ttfb"], ["总耗时 P50", "#446daf", "total"], ["总耗时 P95", "#bd842f", "total"]];
 const HTTP: Series[] = [["2xx", "#397da6", "2xx"], ["4xx", "#cc9556", "4xx"], ["5xx", "#ab545d", "5xx"], ["其他状态", "#939daa", "other"], ["未收到响应", "#626175", "0"]];
-const SEVERITY: Series[] = [["S1 流程", "#ae514a", "S1"], ["S2 行为", "#c78333", "S2"], ["S3 结构", "#a69d52", "S3"], ["S4 外观", "#8897ac", "S4"]];
+const SEVERITY: Series[] = [["S1 流程", "#ae514a", "S1"], ["S2 行为", "#c78333", "S2"], ["S3 结构", "#a69d52", "S3"], ["S4 低影响", "#8897ac", "S4"]];
 const TIERS = [["协议与链路规则", "deterministic"], ["实测基线对照", "baseline_diff"], ["行为与采样", "behavioral"]] as const;
 const STRUCTURES: Series[] = [["样本均符合", "#197965", "matched"], ["部分符合", "#d29a3a", "mixed"], ["样本均有差异", "#ae6557", "different"], ["未取得样本", "#939daa", "unassessed"]];
 const pct = (fraction: number) => `${(fraction * 100).toFixed(1)}%`;
-const seconds = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
+const formatDuration = (ms: number) => ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
 
 export function reviewHref(filters: Record<string, string | number | string[]> = {}): string {
   const query = new URLSearchParams();
@@ -64,7 +64,7 @@ function dataTable(columns: string[], rows: { name: string; details: Cell[] }[],
 }
 
 function plot(title: string, series: Series[], rows: PlotRow[], unit: string, stacked: boolean, format: Format): string {
-  const left = 6, right = 489, barWidth = right - left, rowHeight = 44;
+  const left = 6, right = 614, barWidth = right - left, rowHeight = 44;
   const legendColumns = series.length <= 5 ? series.length : 3;
   const top = Math.ceil(series.length / legendColumns) * 17 + 9;
   const height = top + rows.length * rowHeight + 18;
@@ -72,7 +72,7 @@ function plot(title: string, series: Series[], rows: PlotRow[], unit: string, st
   const text = (x: number, y: number, value: string, anchor = "start", size = 13) => `<text x="${x}" y="${y}" font-size="${size}" text-anchor="${anchor}" fill="currentColor">${html(value)}</text>`;
   const ticks = [0, .5, 1].map((tick) => {
     const x = left + tick * barWidth;
-    return `<path d="M${x},${top}V${height - 23}" stroke="#92a2aa" opacity=".25" stroke-dasharray="2 4"/>${text(x, height - 5, stacked ? `${100 * tick}%` : seconds(max * tick), tick === 0 ? "start" : tick === 1 ? "end" : "middle", 11)}`;
+    return `<path d="M${x},${top}V${height - 23}" stroke="#92a2aa" opacity=".25" stroke-dasharray="2 4"/>${text(x, height - 5, stacked ? `${100 * tick}%` : formatDuration(max * tick), tick === 0 ? "start" : tick === 1 ? "end" : "middle", 11)}`;
   }).join("");
   const legend = series.map(([name, color], i) => {
     const x = left + i % legendColumns * barWidth / legendColumns, y = Math.floor(i / legendColumns) * 17 + 3;
@@ -96,7 +96,7 @@ function plot(title: string, series: Series[], rows: PlotRow[], unit: string, st
       : label;
     return text(left, y + 12, r.name) + linkedLabel + marks;
   }).join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" role="${format === "html" ? "group" : "img"}" aria-label="${html(title)}" viewBox="0 0 495 ${height}" font-family="system-ui,sans-serif" style="display:block;width:100%;height:auto"><title>${html(title)}</title><desc>${html(rows.map((r) => `${r.name} ${r.label}`).join("。"))}</desc>${ticks}${legend}${bars}</svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" role="${format === "html" ? "group" : "img"}" aria-label="${html(title)}" viewBox="0 0 620 ${height}" font-family="system-ui,sans-serif" style="display:block;width:100%;height:auto"><title>${html(title)}</title><desc>${html(rows.map((r) => `${r.name} ${r.label}`).join("。"))}</desc>${ticks}${legend}${bars}</svg>`;
 }
 
 function figure(title: string, series: Series[], rows: PlotRow[], columns: string[], note: string, format: Format, unit: string, stacked = true): string {
@@ -109,24 +109,44 @@ function figure(title: string, series: Series[], rows: PlotRow[], columns: strin
   return `<figure class="cc-figure"><h4>${html(title)}</h4><div class="cc-plot">${graphic}</div><figcaption>${html(note)}</figcaption><details><summary>查看数值与证据</summary>${table}</details></figure>`;
 }
 
-function protocolFigures(routes: CustomerRoute[], casesByProtocol: Map<string, CaseEntry[]>, format: Format): string[] {
-  const outcomes: PlotRow[] = [], timings: PlotRow[] = [], responses: PlotRow[] = [], structures: PlotRow[] = [];
+function outcomePlotRow(name: string, cases: CaseEntry[], scope: Record<string, string>): PlotRow {
+  const linksFor = (series: Series[], key: string) => series.map(([, , value]) => reviewHref({ ...scope, [key]: value }));
+  const counts = new Map<string, number>();
+  for (const c of cases) counts.set(c.verdict, (counts.get(c.verdict) ?? 0) + 1);
+  const verdicts = OUTCOMES.map(([, , id]) => counts.get(id) ?? 0), verdictLinks = linksFor(OUTCOMES, "verdict");
+  const successful = (counts.get("pass") ?? 0) + (counts.get("expected") ?? 0);
+  const scored = successful + (counts.get("difference") ?? 0), scoredHref = reviewHref({ ...scope, verdict: SCORED });
+  const scoredWithAccess = scored > 0 && cases.some((c) => c.generated);
+  return {
+    name,
+    values: verdicts,
+    links: verdictLinks,
+    label: cases.length ? `${cases.length} 个用例` : "未执行",
+    labelHref: cases.length ? reviewHref(scope) : undefined,
+    details: [
+      ...verdicts.map((n, i) => valueLink(n, verdictLinks[i]!)),
+      valueLink(scored, scoredHref),
+      scoredWithAccess ? { text: pct(successful / scored), href: scoredHref } : "—",
+      scoredWithAccess ? { text: wilsonCI(successful, scored).map(pct).join("–"), href: scoredHref } : "—",
+    ],
+  };
+}
+
+function protocolFigures(routes: CustomerRoute[], casesByProtocol: Map<string, CaseEntry[]>, format: Format, hasLayered: boolean): string[] {
+  const outcomes: PlotRow[] = [], extraOutcomes: PlotRow[] = [], timings: PlotRow[] = [], responses: PlotRow[] = [], structures: PlotRow[] = [];
   for (const route of routes) {
     const { name, target, protocol, metrics } = route;
     const scope = { target, protocol };
     const linksFor = (series: Series[], key: string) => series.map(([, , value]) => reviewHref({ ...scope, [key]: value }));
-    const cases = casesByProtocol.get(protocol) ?? [];
-    const counts = new Map<string, number>();
-    for (const c of cases) counts.set(c.verdict, (counts.get(c.verdict) ?? 0) + 1);
-    const verdicts = OUTCOMES.map(([, , id]) => counts.get(id) ?? 0), verdictLinks = linksFor(OUTCOMES, "verdict");
-    const successful = (counts.get("pass") ?? 0) + (counts.get("expected") ?? 0);
-    const scored = successful + (counts.get("difference") ?? 0), scoredHref = reviewHref({ ...scope, verdict: SCORED });
-    const scoredWithAccess = scored > 0 && cases.some((c) => c.generated);
-    outcomes.push({ name, values: verdicts, links: verdictLinks, label: cases.length ? `${cases.length} 个用例` : "未执行",
-      labelHref: cases.length ? reviewHref(scope) : undefined,
-      details: [...verdicts.map((n, i) => valueLink(n, verdictLinks[i]!)), valueLink(scored, scoredHref),
-        scoredWithAccess ? { text: pct(successful / scored), href: scoredHref } : "—",
-        scoredWithAccess ? { text: wilsonCI(successful, scored).map(pct).join("–"), href: scoredHref } : "—"] });
+    const allCases = casesByProtocol.get(protocol) ?? [];
+    const coreCases = hasLayered ? allCases.filter((c) => (c.layer ?? "core") === "core") : allCases;
+    outcomes.push(outcomePlotRow(name, coreCases, hasLayered ? { ...scope, layer: "core" } : scope));
+    if (hasLayered) {
+      const platformCases = allCases.filter((c) => c.layer === "platform");
+      const autoCases = allCases.filter((c) => c.layer === "auto");
+      if (platformCases.length) extraOutcomes.push(outcomePlotRow(`${name} · 1P 平台特性`, platformCases, { ...scope, layer: "platform" }));
+      if (autoCases.length) extraOutcomes.push(outcomePlotRow(`${name} · 自动字段探测`, autoCases, { ...scope, layer: "auto" }));
+    }
 
     const byClass = [0, 0, 0, 0, 0], statusLinks: Link[] = [];
     for (const [code, count] of Object.entries(metrics?.http ?? {}).sort(([a], [b]) => Number(a) - Number(b))) {
@@ -143,7 +163,7 @@ function protocolFigures(routes: CustomerRoute[], casesByProtocol: Map<string, C
 
     const ttfb = metrics?.ttfbSamples ? metrics.ttfb : null, median = metrics?.latencySamples ? metrics.p50 : null, p95 = metrics?.latencySamples ? metrics.p95 : null;
     const timed = [ttfb, median, p95], timeLinks = linksFor(LATENCY, "timing");
-    timings.push({ name, values: timed, links: timeLinks, label: p95 === null ? (cases.length ? "缺少有效生成计时" : "未执行") : `P95 ${seconds(p95)} · ${metrics!.latencySamples} 次`,
+    timings.push({ name, values: timed, links: timeLinks, label: p95 === null ? (allCases.length ? "缺少有效生成计时" : "未执行") : `P95 ${formatDuration(p95)} · ${metrics!.latencySamples} 次`,
       labelHref: p95 === null ? undefined : timeLinks[1],
       details: [valueLink(metrics?.latencySamples ?? 0, timeLinks[1]!), valueLink(metrics?.ttfbSamples ?? 0, timeLinks[0]!),
         ...timed.map((v, i) => v === null ? "—" : valueLink(v, timeLinks[i]!)),
@@ -154,9 +174,13 @@ function protocolFigures(routes: CustomerRoute[], casesByProtocol: Map<string, C
       labelHref: reviewHref({ ...scope, wireStatus: "all" }),
       details: [...shape.map((n, i) => valueLink(n, ruleLinks[i]!)), valueLink(route.structures.length, reviewHref({ ...scope, wireStatus: "all" }))] });
   }
-  return [
-    figure("探针结果分布", OUTCOMES, outcomes, [...OUTCOMES.map(([label]) => label), "可判定用例", "符合预期占比", "95% Wilson 区间"],
-      "每个用例只计一次，条形分母包含跳过项。可判定用例包含验证通过、拒绝符合预期和已证实差异三类。取得生成响应的路由另列前两类在可判定用例中的占比。Wilson 区间按独立试验假设计算。本次用例可能共享批次、模型和对话，区间供参考。", format, "个用例"),
+  const outcomeTitle = hasLayered ? "核心协议兼容分布" : "探针结果分布";
+  const outcomeNote = hasLayered
+    ? "仅统计通用协议与模型推理兼容用例（不含 1P 平台托管特性与自动字段探测），每个用例只计一次，条形分母包含跳过项。可判定用例包含验证通过、拒绝符合预期和已证实差异三类。Wilson 区间用于衡量样本规模充分度，异构用例请结合分档评级与必过门禁一并判断。"
+    : "每个用例只计一次，条形分母包含跳过项。可判定用例包含验证通过、拒绝符合预期和已证实差异三类。取得生成响应的路由另列前两类在可判定用例中的占比。Wilson 区间用于衡量样本规模充分度，因用例异构且可能共享批次，请结合分档评级与必过门禁一并判断。";
+  const out = [
+    figure(outcomeTitle, OUTCOMES, outcomes, [...OUTCOMES.map(([label]) => label), "可判定用例", "符合预期占比", "95% Wilson 区间"],
+      outcomeNote, format, "个用例"),
     figure("HTTP 状态分布", HTTP, responses, ["状态观测", ...HTTP.map(([label]) => label), "具体状态与次数"],
       "按往返计数，合并请求按批次去重。多轮、对照请求、追加采样和边界试验都可能产生状态记录。点击状态可查看关联用例。缺少记录时，在该路由复测一次文本请求，保留状态码或连接错误。", format, "次状态观测"),
     figure("成功生成的响应耗时", LATENCY, timings, ["总耗时样本", "首字节样本", "首字节 P50（ms）", "总耗时 P50（ms）", "总耗时 P95（ms）", "具有流计时的用例", "疑似缓冲用例"],
@@ -164,32 +188,59 @@ function protocolFigures(routes: CustomerRoute[], casesByProtocol: Map<string, C
     figure("原生协议结构核对", STRUCTURES, structures, [...STRUCTURES.map(([label]) => label), "规则总数"],
       "每项对应一条具名字段或事件规则。点击色块查看这一组的全部规则，再查看符合或有差异的具体轮次。未取得样本的规则列出触发条件与复测方法。", format, "条规则"),
   ];
+  if (extraOutcomes.length) {
+    out.push(figure("附加探测分布（1P 平台特性与自动字段探测，不计入兼容率）", OUTCOMES, extraOutcomes, [...OUTCOMES.map(([label]) => label), "可判定用例", "符合预期占比", "95% Wilson 区间"],
+      "单独展示 1P 平台托管特性与 SDK 自动字段接受度探测结果，避免挤压或拉低核心协议兼容性指标。", format, "个用例"));
+  }
+  return out;
 }
 
 function caseMatrix(routes: CustomerRoute[], casesByProtocol: Map<string, CaseEntry[]>, format: Format): string {
   const title = "核心功能实测矩阵";
-  const note = "每行使用同一个探针。未执行项可在启用对应协议与模型后按探针 ID 复测。用例范围外的组合需要先提供本协议的原生请求和验收条件。";
-  const rows = Object.entries(COMPARISON_CASES).map(([id, label]) => ({ name: `${label} · ${id}`, details: routes.map((r): Cell => {
-    const cases = (casesByProtocol.get(r.protocol) ?? []).filter((c) => c.id === id);
-    if (!cases.length) return r.cases[id]?.state === "outside" ? "用例范围外" : "未执行";
-    const verdict = cases[0]!.verdict;
-    const text = cases.every((c) => c.verdict === verdict) ? cases[0]!.label : "结果不一";
-    return { text, href: reviewHref({ target: r.target, protocol: r.protocol, probe: id }) };
-  }) }));
-  const table = dataTable(["场景与探针", ...routes.map((r) => r.name)], rows, format, title);
+  const activeRoutes = routes.filter((r) => (r.metrics?.executed ?? 0) > 0);
+  const cols = activeRoutes.length ? activeRoutes : routes;
+  const allRows = Object.entries(COMPARISON_CASES).map(([id, label]) => ({
+    name: `${label} · ${id}`,
+    details: cols.map((r): Cell => {
+      const cases = (casesByProtocol.get(r.protocol) ?? []).filter((c) => c.id === id);
+      if (!cases.length) return r.cases[id]?.state === "outside" ? "用例范围外" : "未执行";
+      const verdict = cases[0]!.verdict;
+      const text = cases.every((c) => c.verdict === verdict) ? cases[0]!.label : "结果不一";
+      return { text, href: reviewHref({ target: r.target, protocol: r.protocol, probe: id }) };
+    }),
+  }));
+  const activeRows = allRows.filter((row) => row.details.some((cell) => typeof cell !== "string"));
+  const hiddenCount = allRows.length - activeRows.length;
+  if (!activeRows.length) {
+    const emptyNote = "本次运行未包含核心功能实测矩阵的代表场景（可在运行页选择「通用兼容性」或「快速体检」套餐覆盖）。";
+    return format === "md" ? `### ${title}\n\n${emptyNote}` : `<figure class="cc-figure cc-matrix"><h4>${title}</h4><figcaption>${emptyNote}</figcaption></figure>`;
+  }
+  const note = `每行对应一项核心能力代表用例。${hiddenCount ? `已隐藏 ${hiddenCount} 项本次未执行的场景。` : ""}点击结果可直达对应轮次与证据。`;
+  const table = dataTable(["场景与探针", ...cols.map((r) => r.name)], activeRows, format, title);
   return format === "md" ? `### ${title}\n\n${note}\n\n${table}` : `<figure class="cc-figure cc-matrix">${table}<figcaption>${note}</figcaption></figure>`;
 }
 
 export function customerAnalytics(report: CustomerReport, format: Format): string {
   const cases = report.casebook ?? [];
+  const hasLayered = cases.some((c) => c.layer === "platform" || c.layer === "auto");
   const executed = cases.filter((c) => !c.skipped).length;
+  const coreExecuted = cases.filter((c) => !c.skipped && (c.layer ?? "core") === "core").length;
+  const platformExecuted = cases.filter((c) => !c.skipped && c.layer === "platform").length;
+  const autoExecuted = cases.filter((c) => !c.skipped && c.layer === "auto").length;
   const statuses = report.routes.reduce((n, r) => n + Object.values(r.metrics?.http ?? {}).reduce((a, b) => a + b, 0), 0);
-  const top = [
-    { name: "已执行用例", details: [valueLink(executed, reviewHref({ executed: 1 }))] },
-    { name: "HTTP 状态观测", details: [valueLink(statuses, reviewHref({ http: "any" }))] },
-    { name: "取得生成结果的用例", details: [valueLink(cases.filter((c) => c.generated).length, reviewHref({ generated: 1 }))] },
-    { name: "需修正的测试用例", details: [valueLink(cases.filter((c) => c.verdict === "setup").length, reviewHref({ verdict: "setup" }))] },
-  ];
+  const top = hasLayered
+    ? [
+        { name: "核心兼容用例", details: [valueLink(coreExecuted, reviewHref({ layer: "core", executed: 1 }))] },
+        { name: "1P 平台 / 自动探测", details: [[valueLink(platformExecuted, reviewHref({ layer: "platform", executed: 1 })), valueLink(autoExecuted, reviewHref({ layer: "auto", executed: 1 }))].flat() as Link[] | string] },
+        { name: "HTTP 状态观测", details: [valueLink(statuses, reviewHref({ http: "any" }))] },
+        { name: "已证实差异", details: [valueLink(cases.filter((c) => c.verdict === "difference").length, reviewHref({ verdict: "difference" }))] },
+      ]
+    : [
+        { name: "已执行用例", details: [valueLink(executed, reviewHref({ executed: 1 }))] },
+        { name: "HTTP 状态观测", details: [valueLink(statuses, reviewHref({ http: "any" }))] },
+        { name: "取得生成结果的用例", details: [valueLink(cases.filter((c) => c.generated).length, reviewHref({ generated: 1 }))] },
+        { name: "已证实差异", details: [valueLink(cases.filter((c) => c.verdict === "difference").length, reviewHref({ verdict: "difference" }))] },
+      ];
   const mdMode = format === "md";
   const parts = [mdMode ? "## 技术数据分析" : '<section class="customer-analytics"><h2>技术数据分析</h2>'];
   if (mdMode) parts.push(dataTable(["指标", "数量"], top, format, "总体样本"));
@@ -210,7 +261,7 @@ export function customerAnalytics(report: CustomerReport, format: Format): strin
       parts.push(mdMode ? text : `<p>${text}</p>`);
     }
     const byProtocol = Map.groupBy(scoped, (c) => c.protocol);
-    const panels = [...protocolFigures(routes, byProtocol, format), caseMatrix(routes, byProtocol, format)];
+    const panels = [...protocolFigures(routes, byProtocol, format, hasLayered), caseMatrix(routes, byProtocol, format)];
     parts.push(mdMode ? panels.join("\n\n") : `<div class="cc-grid">${panels.join("")}</div>`);
   }
   const tally = new Map<string, number>();

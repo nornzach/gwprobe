@@ -3,6 +3,7 @@ group: EP
 title: models/{model}:countTokens 是否存在
 capability: gemini.count_tokens
 cost: zero
+scope: platform
 oracle: [shape]
 protocols: [gemini_generate]
 request:

@@ -3,6 +3,7 @@ group: CAP
 title: code_interpreter：计算结果正确
 capability: openai.tools.code_interpreter
 cost: low
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [openai_responses]
 real_only: true

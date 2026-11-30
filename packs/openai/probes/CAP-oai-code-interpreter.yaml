@@ -3,6 +3,7 @@ group: CAP
 title: code_interpreter：真的执行了代码
 capability: openai.tools.code_interpreter
 cost: low
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [openai_responses]
 mock_script: search_answer

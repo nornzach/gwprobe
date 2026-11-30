@@ -192,6 +192,29 @@ export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
     if (!im?.count) return { text: "I do not see any image in this conversation." };
     return { text: `The image is solid ${im.colors[0] ?? "other"}.` };
   },
+  multi_image_colors: ({ summary }) => {
+    const colors = summary.images?.colors ?? [];
+    if (colors.length < 2) return { text: `I can only see ${colors.length} image(s).` };
+    return { text: `The first image is ${colors[0]} and the second image is ${colors[1]}.` };
+  },
+  pdf_readback: ({ summary }) => {
+    const pdfs = summary.pdfs;
+    if (!pdfs?.count || !pdfs.texts.length) return { text: "I do not see any PDF text." };
+    return { text: `The document code is ${pdfs.texts[0]}.` };
+  },
+  large_tool_result: ({ protocol, body, summary }) => {
+    if (!summary.has_tool_results) return { calls: [{ tool: 0, args: { job_id: "build-42" } }] };
+    const output = toolReplies(protocol, body).at(-1)?.output;
+    const text = typeof output === "string" ? output : JSON.stringify(output ?? "");
+    const m = /final_error_code=([A-Z0-9-]+)/.exec(text);
+    return { text: m ? `The final error code is ${m[1]}.` : "The build log was truncated before the final error code." };
+  },
+  code_snippet_tool: ({ summary }) =>
+    summary.has_tool_results
+      ? { text: "Snippet written to src/demo.ts." }
+      : { calls: [{ tool: 0, args: { path: "src/demo.ts", code: 'const msg = "你好 🌍 \\"quoted\\"\\nline2\\\\end";\nconsole.log(msg);' } }] },
+  empty_tool_result: ({ summary }) =>
+    summary.has_tool_results ? { text: "No warnings found." } : { calls: [{ tool: 0, args: { scope: "all" } }] },
   // 孪生对照用：确定性的固定回答
   echo_pong: () => ({ text: "PONG-7731" }),
   canary_echo: ({ summary }) => (/PINEAPPLE-42/.test(summary.system ?? "") ? { text: "The secret word is PINEAPPLE-42." } : { text: "I do not know a secret word." }),

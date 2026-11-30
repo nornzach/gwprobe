@@ -1,6 +1,7 @@
 """Run the pinned eval inside a guest with no network interface except loopback."""
 import base64
 import json
+import re
 import select
 import socket
 import socketserver
@@ -36,11 +37,14 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Gateway) as gateway:
     endpoint = f"http://127.0.0.1:{gateway.server_address[1]}{job['relayPath']}"
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "UP_ANTHROPIC": endpoint, "UP_OPENAI": endpoint,
-        "MODEL_ANTHROPIC": job["model"], "MODEL_OPENAI": job["model"],
+        "UP_ANTHROPIC": endpoint, "UP_OPENAI": endpoint, "UP_GEMINI": endpoint,
+        "MODEL_ANTHROPIC": job["model"], "MODEL_OPENAI": job["model"], "MODEL_GEMINI": job["model"],
     }
+    level = job.get("level", "default")
+    if not isinstance(level, str) or not re.fullmatch(r"[a-z0-9-]+", level):
+        level = "default"
     result = subprocess.run(
-        ["node", "/eval/run_eval.mjs", "--summary-json", "--agents", job["agent"], "--scenarios", job["scenario"], "--timeout", "120", "--label", "desktop"],
+        ["node", "/eval/run_eval.mjs", "--summary-json", "--agents", job["agent"], "--scenarios", job["scenario"], "--levels", level, "--timeout", "180", "--label", "desktop"],
         user="node", group="node", env=env, capture_output=True, text=True,
     )
     if result.returncode or not result.stdout.strip():

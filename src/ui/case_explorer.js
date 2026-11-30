@@ -5,7 +5,7 @@
   const mounted = new WeakMap(), detailsData = new WeakMap();
   const tiers = { deterministic: "规则检查", baseline_diff: "基线对照", behavioral: "行为采样" };
   const labels = { ACCEPT_FLIP: "拒绝预期未满足", REJECT_FLIP: "成功预期未满足", MISSING: "字段缺失", EXTRA: "额外字段", TYPE_CHANGED: "类型不同", ENUM_REMAPPED: "枚举不同", ORDER_CHANGED: "顺序不同", ID_SHAPE: "标识符命名观察", SEMANTIC_DEGRADED: "行为差异", PARAM_IGNORED: "参数效果待核", STREAM_GRAMMAR: "流式事件结构", STREAM_BUFFERED: "流式片段集中到达", USAGE_ARITH: "用量计算", REQUEST_REWRITE: "请求改写", RESPONSE_REWRITE: "响应改写", UPSTREAM_INVALID: "上游校验", SIGNATURE_FORGED: "签名校验", LIMIT_DIFF: "实测边界差异", INCONCLUSIVE: "证据不足" };
-  const names = { target: "目标", protocol: "协议", http: "HTTP", verdict: "用例结论", sev: "记录等级", tier: "证据类型", rule: "规则索引", wire: "结构核对", turn: "轮次", twin: "流式对照", sample: "采样序号", trial: "边界试验", probe: "探针", outcome: "图表分组", timing: "计时", q: "搜索", hide200: "隐藏纯 HTTP 200", group: "探针组", capability: "能力索引", generated: "成功生成", executed: "执行状态" };
+  const names = { target: "目标", protocol: "协议", http: "HTTP", verdict: "用例结论", sev: "记录等级", tier: "证据类型", rule: "规则索引", wire: "结构核对", turn: "轮次", twin: "流式对照", sample: "采样序号", trial: "边界试验", probe: "探针", outcome: "图表分组", timing: "计时", q: "搜索", hide200: "隐藏纯 HTTP 200", group: "探针组", layer: "探针分层", capability: "能力索引", generated: "成功生成", executed: "执行状态" };
   const isReview = hash => hash === "#review" || hash.startsWith("#review?");
   const paramsOf = hash => new URLSearchParams(isReview(hash) ? hash.slice(8) : "");
   function caseHref(params, changes) {
@@ -38,6 +38,7 @@
   }
   function hit(row, f) {
     if ((f.target && row.target !== f.target) || (f.protocol && row.protocol !== f.protocol) || (f.group && row.group !== f.group) ||
+        (f.layer && (row.layer ?? "core") !== f.layer) ||
         (f.probes.size && !f.probes.has(row.id)) || (f.verdicts.size && !f.verdicts.has(row.verdict)) || (f.outcome && row.outcome !== f.outcome) ||
         (f.executed && f.executed !== (row.skipped ? "0" : "1")) || (f.generated && f.generated !== (row.generated ? "1" : "0")) ||
         (f.capability && !row.capabilities?.some(i => String(i) === f.capability)) ||

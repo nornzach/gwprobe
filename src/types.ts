@@ -80,6 +80,10 @@ export interface SemanticRequest {
   stop?: string[];
   temperature?: number;
   top_p?: number;
+  top_k?: number;
+  presence_penalty?: number;
+  frequency_penalty?: number;
+  seed?: number;
   stream?: boolean;
   include_usage?: boolean;
   /** Responses：输入用带类型的 item（{type:"message",content:[{type:"input_text"}]}，Codex 的写法） */
@@ -298,6 +302,8 @@ export interface Probe {
   protocols: Protocol[];
   oracle: OracleKind[];
   cost: Cost;
+  /** 评测分层：protocol（默认，通用协议与模型推理兼容） | platform（厂商 1P 托管/平台特性，不作为通用兼容判定点） */
+  scope?: "protocol" | "platform";
   /** 覆盖默认严重级（主要用于 ACCEPT_FLIP） */
   severity?: Severity;
   /** mock 上游按哪个剧本回复 */

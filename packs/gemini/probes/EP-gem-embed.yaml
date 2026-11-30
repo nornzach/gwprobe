@@ -4,6 +4,7 @@ title: EmbedContent POST 只观察路由拒绝
 capability: gemini.embed_content
 description: 不带鉴权且省略必填的 content，避免生成计费向量。拒绝状态不能证明模型支持嵌入。
 cost: zero
+scope: platform
 oracle: [shape]
 protocols: [gemini_generate]
 request:

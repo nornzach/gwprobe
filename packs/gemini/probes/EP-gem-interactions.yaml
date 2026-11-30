@@ -4,6 +4,7 @@ title: Interactions POST 只观察路由拒绝
 capability: gemini.interactions_api
 description: 不带鉴权且省略 model、agent 与 input，避免创建交互或触发计费。拒绝状态不能证明交互功能可用。
 cost: zero
+scope: platform
 oracle: [shape]
 protocols: [gemini_generate]
 request:

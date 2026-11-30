@@ -4,6 +4,7 @@ title: 1M 上下文 beta：25 万 token 的请求被接受
 description: 约 25 万 token 的输入：超过 200K 窗口的模型/网关会拒绝（context 超限）；成本高，默认不跑。
 capability: anthropic.context_1m
 cost: high
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [anthropic_messages]
 mock_script: text_only

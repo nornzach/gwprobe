@@ -4,6 +4,7 @@ title: 图像生成 POST 只观察路由拒绝
 capability: openai.images
 description: 不带鉴权且省略必填的 prompt，避免生成计费图像。拒绝状态不能证明模型支持图像生成。
 cost: zero
+scope: platform
 oracle: [shape]
 protocols: [openai_chat]
 request:

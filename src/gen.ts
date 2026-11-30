@@ -161,21 +161,41 @@ registerGenerator("images", (a): Attachment[] => {
     w = h = side;
     noise = true;
   }
-  return Array.from({ length: num(a.count, 1) }, (_, i) => ({
-    kind: "image" as const,
-    media_type: "image/png",
-    data: makePng(w, h, { noise, seed: i + 1 + num(a.seed, 0), rgb: COLORS[String(a.color ?? "")] }).toString("base64"),
-    name: `img${i}.png`,
-  }));
+  const colors = Array.isArray(a.colors) ? a.colors.map((c) => String(c)) : undefined;
+  return Array.from({ length: num(a.count, 1) }, (_, i) => {
+    const colorName = colors ? (colors[i] ?? "") : String(a.color ?? "");
+    return {
+      kind: "image" as const,
+      media_type: "image/png",
+      data: makePng(w, h, { noise, seed: i + 1 + num(a.seed, 0), rgb: COLORS[colorName] }).toString("base64"),
+      name: `img${i}.png`,
+    };
+  });
 });
 
-/** 最小合法 PDF：pages 页空白页 */
-export function makePdf(pages: number, mediaBox = "[0 0 200 200]"): Buffer {
+/** 最小合法 PDF：pages 页（可选在首页绘制一行可读文本，供多模态 PDF 回读测试） */
+export function makePdf(pages: number, mediaBox = "[0 0 200 200]", text?: string): Buffer {
+  const safeText = text ? text.replaceAll("\\", "\\\\").replaceAll("(", "\\(").replaceAll(")", "\\)") : "";
+  const streamBody = safeText ? `BT /F1 18 Tf 20 120 Td (${safeText}) Tj ET\n` : "";
   const objs: string[] = [];
   objs.push("<< /Type /Catalog /Pages 2 0 R >>");
-  const kids = Array.from({ length: pages }, (_, i) => `${3 + i} 0 R`).join(" ");
-  objs.push(`<< /Type /Pages /Kids [${kids}] /Count ${pages} >>`);
-  for (let i = 0; i < pages; i++) objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox ${mediaBox} >>`);
+  const firstPageId = 3;
+  const pageCount = Math.max(1, pages);
+  const kids = Array.from({ length: pageCount }, (_, i) => `${firstPageId + i} 0 R`).join(" ");
+  objs.push(`<< /Type /Pages /Kids [${kids}] /Count ${pageCount} >>`);
+  const fontObjId = firstPageId + pageCount;
+  const streamObjId = fontObjId + 1;
+  for (let i = 0; i < pageCount; i++) {
+    if (i === 0 && streamBody) {
+      objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox ${mediaBox} /Resources << /Font << /F1 ${fontObjId} 0 R >> >> /Contents ${streamObjId} 0 R >>`);
+    } else {
+      objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox ${mediaBox} >>`);
+    }
+  }
+  if (streamBody) {
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    objs.push(`<< /Length ${Buffer.byteLength(streamBody, "latin1")} >>\nstream\n${streamBody}endstream`);
+  }
   let out = "%PDF-1.4\n";
   const offsets: number[] = [];
   objs.forEach((o, i) => {
@@ -187,7 +207,7 @@ export function makePdf(pages: number, mediaBox = "[0 0 200 200]"): Buffer {
   out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(out, "latin1");
 }
-registerGenerator("pdf", (a): Attachment[] => [{ kind: "document", media_type: "application/pdf", data: makePdf(num(a.pages, 1)).toString("base64"), name: "doc.pdf" }]);
+registerGenerator("pdf", (a): Attachment[] => [{ kind: "document", media_type: "application/pdf", data: makePdf(num(a.pages, 1), "[0 0 200 200]", typeof a.text === "string" ? a.text : undefined).toString("base64"), name: "doc.pdf" }]);
 /** 把若干附件列表拼起来：[{$gen: images,...}, {$gen: pdf,...}] */
 registerGenerator("concat", (a) => (Array.isArray(a.lists) ? a.lists.flat() : []));
 

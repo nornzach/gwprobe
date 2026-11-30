@@ -7,6 +7,7 @@ description: >
 protocols: ${protocols}
 oracle: [shape, baseline_diff]
 cost: low
+scope: platform
 mock_script: mixed_tool_answer
 request:
   max_tokens: 2000

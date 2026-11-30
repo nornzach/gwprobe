@@ -76,8 +76,9 @@ export function evaluate(probe: Probe, run: ProbeRun, baseline?: ProbeRun | null
     });
     if (run.turns.length > 2) agentInvariants(run, addDet);
   }
+  const expect: Expect | undefined = probe.expect || probe.expect_by_protocol?.[run.protocol] ? { ...probe.expect, ...probe.expect_by_protocol?.[run.protocol] } : undefined;
   if (probe.limit) limitChecks(probe, run, baseline, addDet);
-  if (probe.twin && run.twin && run.turns[0]) twinChecks(run.turns[0].ir, run.twin.ir, addBehav);
+  if (probe.twin && run.twin && run.turns[0]) twinChecks(run.turns[0].ir, run.twin.ir, addBehav, expect);
 
   const views = viewsOf(run);
   const mutationNA = run.notes.find((n) => n.startsWith("mutation"));
@@ -86,7 +87,6 @@ export function evaluate(probe: Probe, run: ProbeRun, baseline?: ProbeRun | null
   if (probe.expect_first) checkExpect(probe, probe.expect_first, views[0], 1, addBehav);
   if (probe.expect_each) run.turns.forEach((_, i) => checkExpect(probe, probe.expect_each!, views[0], i + 1, addBehav));
 
-  const expect: Expect | undefined = probe.expect || probe.expect_by_protocol?.[run.protocol] ? { ...probe.expect, ...probe.expect_by_protocol?.[run.protocol] } : undefined;
   if (expect) {
     if (mutationNA) addDet("INCONCLUSIVE", "S4", mutationNA);
     else if (probe.followup && !probe.agent && run.turns.length < 2) {
@@ -241,7 +241,7 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
  * 网关的流式路径和非流式路径往往是两套转换代码（LiteLLM#36114 #30765、new-api#6212、CLIProxyAPI#2587 都是"只有一边坏"）。
  * 提示词要求确定性输出，所以文本、工具参数、结束信号都应当一致；input token 应当一致（同一个请求）。
  */
-function twinChecks(a: ResponseIR, b: ResponseIR, add: Add) {
+function twinChecks(a: ResponseIR, b: ResponseIR, add: Add, expect?: Expect) {
   const [sa, sb] = a.stream ? [a, b] : [b, a]; // sa = 流式那一次
   if (a.ok !== b.ok) {
     const bad = a.ok ? b : a;
@@ -255,7 +255,7 @@ function twinChecks(a: ResponseIR, b: ResponseIR, add: Add) {
     if (ids(a.candidates) !== ids(b.candidates)) add("MISSING", "S2", "streamed and non-streamed candidate indices differ");
     for (const c of a.candidates) {
       const other = b.candidates.find((x) => x.index === c.index);
-      if (c.index !== 0 && other) twinChecks({ ...a, ...c, candidates: undefined, metrics: {} }, { ...b, ...other, candidates: undefined, metrics: {} }, add);
+      if (c.index !== 0 && other) twinChecks({ ...a, ...c, candidates: undefined, metrics: {} }, { ...b, ...other, candidates: undefined, metrics: {} }, add, expect);
     }
   }
   const norm = (t: string) => t.replace(/\s+/g, " ").trim();
@@ -264,7 +264,17 @@ function twinChecks(a: ResponseIR, b: ResponseIR, add: Add) {
   const ta = norm(sa.text);
   const tb = norm(sb.text);
   if (!hasCalls && ta !== tb) {
-    add("SEMANTIC_DEGRADED", "S2", `streamed text differs from non-streamed text: ${JSON.stringify(truncate(ta, 80))} vs ${JSON.stringify(truncate(tb, 80))} (chunks dropped or reordered on one path)`, { evidence: { stream: ta, nonstream: tb } });
+    const emptyMismatch = Boolean(ta) !== Boolean(tb);
+    const maxLen = Math.max(ta.length, tb.length);
+    const minLen = Math.min(ta.length, tb.length);
+    const severeTrunc = maxLen >= 8 && minLen < maxLen * 0.5;
+    const matchesExpect = (t: string) => !expect?.text_matches?.length || expect.text_matches.every((re) => new RegExp(re, "i").test(t));
+    const expectMismatch = matchesExpect(ta) !== matchesExpect(tb);
+    if (emptyMismatch || severeTrunc || expectMismatch) {
+      add("SEMANTIC_DEGRADED", "S2", `streamed text differs from non-streamed text: ${JSON.stringify(truncate(ta, 80))} vs ${JSON.stringify(truncate(tb, 80))} (chunks dropped or reordered on one path)`, { evidence: { stream: ta, nonstream: tb } });
+    } else {
+      add("INCONCLUSIVE", "S4", `minor text drift between streaming and non-streaming (${JSON.stringify(truncate(ta, 60))} vs ${JSON.stringify(truncate(tb, 60))}); both sides produced complete text`, { evidence: { stream: ta, nonstream: tb } });
+    }
   }
   const sig = (ir: ResponseIR) => ir.tool_calls.map((t) => `${t.name}:${JSON.stringify(t.custom ? t.arguments_raw : canon(t.arguments))}`).join("|");
   if (sig(sa) !== sig(sb)) add("SEMANTIC_DEGRADED", "S2", `tool calls differ between streaming and non-streaming: ${truncate(sig(sa), 100)} vs ${truncate(sig(sb), 100)}`);

@@ -4,6 +4,7 @@ title: image_generation 内置工具：出现 image_generation_call
 description: 会产生图片生成费用，所以标 high。
 capability: openai.tools.image_generation
 cost: high
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [openai_responses]
 real_only: true

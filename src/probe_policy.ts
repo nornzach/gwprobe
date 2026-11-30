@@ -29,6 +29,22 @@ export function generationProbe(p: Probe | undefined, r: ProbeRun): boolean {
   return !auxiliary(p, r) && !errorFingerprint(p, r.probe_id) && !negative(p, { ...p?.expect, ...p?.expect_by_protocol?.[r.protocol] }) && ![p?.expect_first, p?.expect_each].some(e => e && negative(undefined, e));
 }
 
+export type ProbeLayer = "core" | "platform" | "auto";
+
+const LEGACY_PLATFORM_ID = /^(?:CAP-ant-(?:computer-use|code-execution(?:-result)?|skills|web-fetch|fast-mode|inference-geo|service-tier|context-1m)|CAP-oai-(?:code-interpreter(?:-result)?|image-generation|background|audio-out|predicted-outputs)|CAP-gem-(?:code-execution|google-maps|url-context|image-generation|tts|service-tier|tool-combination)|EP-(?:oai|gem)-|T1-web-search-|T2-pause-turn|T4-anthropic-builtin-client-tool|T5-previous-response-id|T6-previous-response-id-bogus|T7-|T8-search-)/;
+
+export function isPlatformProbe(p: Probe | undefined, id = p?.id ?? ""): boolean {
+  if (p?.scope === "platform") return true;
+  if (p?.scope === "protocol") return false;
+  return LEGACY_PLATFORM_ID.test(id);
+}
+
+export function probeLayer(p: Probe | undefined, id = p?.id ?? ""): ProbeLayer {
+  if (p?.pack === "auto" || /^AUTO-/.test(id)) return "auto";
+  if (isPlatformProbe(p, id)) return "platform";
+  return "core";
+}
+
 // Only name known schema keywords in prose. Saved schema keys can be arbitrary customer data.
 const commonKeys = "type properties title description required additionalProperties enum items";
 const keys = (s: string) => new Set((commonKeys + " " + s).split(" "));
@@ -97,6 +113,41 @@ export function inputRule(p: Probe | undefined, q: Protocol, b: Obj, headers?: R
     const removed = ["temperature", "top_p", "top_k"].find(k => Object.hasOwn(b, k));
     if (removed) return { scope: "outside", detail: `实发 anthropic-version=2026-10-21。此版本已移除 ${removed}，即使传默认值也会拒绝。旧版请求不能代替这个版本的对照。`, source: "https://platform.claude.com/docs/en/api/migration-2026-10-21#sampling-parameters-are-removed" };
   }
+  const gc = q === "gemini_generate" ? (b.generationConfig ?? b.generation_config) : undefined;
+  const maxTokens = q === "gemini_generate" ? (gc?.maxOutputTokens ?? gc?.max_output_tokens) : q === "openai_responses" ? b.max_output_tokens : (b.max_completion_tokens ?? b.max_tokens);
+  if (typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens < 1) {
+    return { scope: "outside", detail: `实发输出上限=${maxTokens} 小于最小值 1。按规范应拒绝，放行属于未校验或被静默改写成默认值。`, source: toolDoc(q) };
+  }
+  const temp = q === "gemini_generate" ? gc?.temperature : b.temperature;
+  if (typeof temp === "number" && Number.isFinite(temp)) {
+    const maxTemp = q === "anthropic_messages" ? 1 : 2;
+    if (temp < 0 || temp > maxTemp) return { scope: "outside", detail: `实发 temperature=${temp} 超出该协议原生范围 [0, ${maxTemp}]。按规范应拒绝，放行属于宽松或参数被改写。`, source: toolDoc(q) };
+  }
+  const topP = q === "gemini_generate" ? gc?.topP : b.top_p;
+  if (typeof topP === "number" && Number.isFinite(topP) && (topP < 0 || topP > 1)) {
+    return { scope: "outside", detail: `实发 top_p=${topP} 超出原生范围 [0, 1]。按规范应拒绝。`, source: toolDoc(q) };
+  }
+  const topK = q === "gemini_generate" ? gc?.topK : b.top_k;
+  if ((q === "anthropic_messages" || q === "gemini_generate") && typeof topK === "number" && Number.isFinite(topK) && (!Number.isInteger(topK) || topK < 1)) {
+    return { scope: "outside", detail: `实发 top_k=${topK} 不是有效的正整数（需 ≥ 1）。按规范应拒绝。`, source: toolDoc(q) };
+  }
+  const pp = q === "gemini_generate" ? gc?.presencePenalty : b.presence_penalty;
+  if ((q === "openai_chat" || q === "gemini_generate") && typeof pp === "number" && Number.isFinite(pp) && (pp < -2 || pp > 2)) {
+    return { scope: "outside", detail: `实发 presence_penalty=${pp} 超出原生范围 [-2, 2]。按规范应拒绝。`, source: toolDoc(q) };
+  }
+  const fp = q === "gemini_generate" ? gc?.frequencyPenalty : b.frequency_penalty;
+  if ((q === "openai_chat" || q === "gemini_generate") && typeof fp === "number" && Number.isFinite(fp) && (fp < -2 || fp > 2)) {
+    return { scope: "outside", detail: `实发 frequency_penalty=${fp} 超出原生范围 [-2, 2]。按规范应拒绝。`, source: toolDoc(q) };
+  }
+  if (q === "openai_chat" && Array.isArray(b.stop) && b.stop.length > 4) {
+    return { scope: "outside", detail: `OpenAI Chat 的 stop 数组最多 4 个序列，本例实发 ${b.stop.length} 个。按规范应拒绝。`, source: "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create" };
+  }
+  if (q === "gemini_generate" && Array.isArray(gc?.stopSequences) && gc.stopSequences.length > 5) {
+    return { scope: "outside", detail: `Gemini 的 stopSequences 最多 5 个序列，本例实发 ${gc.stopSequences.length} 个。按规范应拒绝。`, source: "https://ai.google.dev/api-reference/generate-content/generate-content" };
+  }
+  if (q === "anthropic_messages" && (JSON.stringify([b.system, b.tools, b.messages]).match(/"cache_control"/g) ?? []).length > 4) {
+    return { scope: "outside", detail: "Anthropic Messages 单次请求最多允许 4 个 cache_control 断点，超出应返回 HTTP 400。", source: "https://platform.claude.com/docs/en/build-with-claude/prompt-caching" };
+  }
   return undefined;
 }
 
@@ -110,9 +161,10 @@ export function policyKind(p: Probe | undefined, r: ProbeRun, b: Obj, e: Expect,
   if (auxiliary(p, r)) return "resource";
   if (p?.raw || /^KR-/.test(r.probe_id)) return "capture";
   if (/^AUTO-/.test(r.probe_id) || !!p?.covers?.length && !p.agent && !p.followup) return "sample";
+  if (isPlatformProbe(p, r.probe_id)) return "platform";
   if (rule) return rule.scope === "supported" ? "conditional" : rule.scope;
   if (r.protocol === "openai_chat" && chatDialect(b)) return "dialect";
-  if (p?.compare || p?.classify || p?.oracle?.includes("stat") || p?.sequential_ms || /^ID-/.test(r.probe_id) || e.input_tokens_max !== undefined || e.input_tokens_range || e.cache_stable) return "observe";
+  if (p?.compare || p?.classify || p?.oracle?.includes("stat") || (p?.sequential_ms && !/^P12\b/.test(r.probe_id)) || /^ID-/.test(r.probe_id) || e.input_tokens_max !== undefined || e.input_tokens_range || (e.cache_stable && !/^P12\b/.test(r.probe_id))) return "observe";
   if (p?.raw || p?.agent || p?.followup || p?.capability || p?.headers || /^K-/.test(r.probe_id) || ["tools", "thinking", "reasoning", "reasoning_effort", "response_format", "tool_choice", "audio", "modalities", "web_search_options", "logprobs", "prediction", "service_tier", "stop", "background", "n", "output_config", "generationConfig", "generation_config"].some(k => b[k] !== undefined)) return "conditional";
   return "native";
 }
@@ -129,6 +181,7 @@ export const POLICY = {
   capture: "回放一份历史请求，不运行真实客户端。历史资源、密文与权限可能失效，需要同一环境的新请求作对照。",
   sample: "这是从 SDK 类型生成的字段样例。先核实实发结构与字段依赖，受理不证明字段生效，拒绝也不证明服务有错。",
   dialect: "这是特定客户端或厂商的扩展写法，原生端点没有普遍接受它的义务。",
+  platform: "这是厂商 1P 托管或平台专属特性（如 Computer Use、托管代码执行、联网搜索、Skills、异步后台任务等），并非通用协议兼容性的判定点；即便是 AWS Bedrock、Vertex 等官方云渠道也不一定提供。未支持或未触发不计入通用兼容性故障。",
   observe: "本例测量模型选择、分布、用量或参考行为。样例阈值不是协议保证，没有对照时不据此扣分。",
 } as const;
 

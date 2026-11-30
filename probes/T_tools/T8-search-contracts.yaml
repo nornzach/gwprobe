@@ -4,6 +4,7 @@ title: ${title}
 protocols: ${protocols}
 oracle: [shape, baseline_diff]
 cost: low
+scope: platform
 mock_script: ${script}
 request:
   max_tokens: 1024

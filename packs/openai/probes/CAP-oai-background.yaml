@@ -3,6 +3,7 @@ group: CAP
 title: background=true：立即返回 queued / in_progress
 capability: openai.responses.background
 cost: low
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [openai_responses]
 mock_script: text_only

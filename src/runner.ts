@@ -276,7 +276,12 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
   } else {
     results = await Promise.all(Array.from({ length: k }, (_, i) => runScenario(probe, target, protocol, run.model!, i === 0 ? run.run_id : `${run.run_id}s${i}`)));
   }
-  const [first, ...rest] = results;
+  const [first, ...initialRest] = results;
+  let rest = initialRest;
+  if (k === 1 && !target.upstream_mock && !probe.raw && probe.sequential_ms === undefined && needsBehavioralResample(probe, protocol, first)) {
+    rest = await Promise.all([1, 2].map((i) => runScenario(probe, target, protocol, run.model!, `${run.run_id}r${i}`)));
+    first.notes.push("auto_resampled_on_behavioral_miss");
+  }
   run.turns = first.turns;
   run.sent_bodies = first.sent;
   run.notes = first.notes;
@@ -290,7 +295,7 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
       }),
     );
   }
-  run.outcome = classify(probe, results.map((r) => r.turns.map((t) => t.ir)));
+  run.outcome = classify(probe, [first, ...rest].map((r) => r.turns.map((t) => t.ir)));
   if (probe.twin) {
     const t = await runScenario(probe, target, protocol, run.model!, `${run.run_id}t`, true);
     run.twin = t.turns[0];
@@ -298,6 +303,20 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
   if (target.upstream_mock) run.mock = await fetchJournal(target.upstream_mock.journal_url, run.run_id);
   run.signals = extractSignals(probe, run);
   return run;
+}
+
+function needsBehavioralResample(probe: Probe, protocol: Protocol, first: ScenarioResult): boolean {
+  if (!first.turns.length || first.turns.some((t) => !t.ir.ok)) return false;
+  const e = { ...probe.expect, ...probe.expect_by_protocol?.[protocol] };
+  if (e.ok === false) return false;
+  const last = first.turns.at(-1)!.ir;
+  if (first.incomplete) return true;
+  if (e.tool_calls_min !== undefined && last.tool_calls.length < e.tool_calls_min) return true;
+  if (probe.expect_first?.tool_calls_min !== undefined && (first.turns[0]?.ir.tool_calls.length ?? 0) < probe.expect_first.tool_calls_min) return true;
+  if (e.called_tools?.length && e.called_tools.some((n) => !first.called.includes(n))) return true;
+  if (e.text_matches?.length && e.text_matches.some((re) => !new RegExp(re, "i").test(last.text ?? ""))) return true;
+  if ((e.schema_valid || e.json_text) && !tryJson((last.text ?? "").trim()).ok) return true;
+  return false;
 }
 
 async function fetchJournal(url: string, run: string): Promise<MockJournalEntry[]> {

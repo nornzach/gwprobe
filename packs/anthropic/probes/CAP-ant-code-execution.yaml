@@ -3,6 +3,7 @@ group: CAP
 title: code_execution 服务端工具：真的执行了代码
 capability: anthropic.tool.code_execution
 cost: low
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [anthropic_messages]
 mock_script: search_answer

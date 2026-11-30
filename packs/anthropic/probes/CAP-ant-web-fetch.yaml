@@ -3,6 +3,7 @@ group: CAP
 title: web_fetch 服务端工具：真的去取了页面
 capability: anthropic.tool.web_fetch
 cost: low
+scope: platform
 oracle: [shape, baseline_diff]
 protocols: [anthropic_messages]
 mock_script: search_answer
