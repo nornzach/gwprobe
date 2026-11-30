@@ -82,6 +82,9 @@ function loadProbeDir(dir: string, toolsets: Record<string, SemanticTool[]>, see
       }
       if (p.raw && (!isObj(p.raw.body) || !PROTOCOLS.includes(p.raw.protocol))) throw new Error(`${where}: raw needs protocol and body`);
       if (p.compare && !p.compare.against) throw new Error(`${where}: compare.against is required`);
+      if (p.classify !== undefined && !["schema", "tool_name", "sampling_conflict"].includes(p.classify)) {
+        throw new Error(`${where}: unknown classify "${p.classify}"`);
+      }
       probes.push({ group: "", cost: "low", ...p, protocols, oracle, file: where, ...(pack ? { pack } : {}) } as Probe);
     }
   }

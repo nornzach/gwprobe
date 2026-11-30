@@ -461,11 +461,18 @@ async function runOne(agentName, scenarioId, level, rep) {
 const agents = A.agents.split(",");
 const scenarios = A.scenarios.split(",");
 mkdirSync(A.out, { recursive: true });
+let hasFailure = false;
 for (const a of agents) {
   if (!AGENTS[a]) throw new Error(`unknown agent ${a}`);
   const levels = A.levels === "all" ? AGENTS[a].levels : A.levels.split(",").filter((l) => AGENTS[a].levels.includes(l));
   for (const s of scenarios) {
     if (!SCENARIOS[s]) throw new Error(`unknown scenario ${s}`);
-    for (const l of levels) for (let i = 1; i <= Number(A.repeat); i++) await runOne(a, s, l, i);
+    for (const l of levels) {
+      for (let i = 1; i <= Number(A.repeat); i++) {
+        const meta = await runOne(a, s, l, i);
+        if (meta?.error || !meta?.check?.pass || meta?.exit_code !== 0 || meta?.timed_out) hasFailure = true;
+      }
+    }
   }
 }
+if (hasFailure && !A["summary-json"]) process.exitCode = 1;

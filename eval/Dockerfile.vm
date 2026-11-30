@@ -5,6 +5,7 @@ ARG CLAUDE_CODE_VERSION=2.1.332
 ARG CODEX_VERSION=0.172.0
 ARG OPENCODE_VERSION=1.19.6
 ARG PI_VERSION=1.6.1
+ARG GEMINI_CLI_VERSION=0.25.0
 RUN apt-get update \
  && apt-get install -y --no-install-recommends kmod util-linux iproute2 python3 git ripgrep ca-certificates busybox squashfs-tools \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
@@ -13,6 +14,7 @@ RUN npm install -g \
       @openai/codex@${CODEX_VERSION} \
       opencode-ai@${OPENCODE_VERSION} \
       @earendil-works/pi-coding-agent@${PI_VERSION} \
+      @google/gemini-cli@${GEMINI_CLI_VERSION} \
  && npm cache clean --force
 WORKDIR /eval
 COPY tap.ts scenarios.mjs run_eval.mjs vm_init.py /eval/

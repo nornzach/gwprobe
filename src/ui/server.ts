@@ -200,13 +200,33 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
   const jobs = new Map<string, Job>();
   let active: Job | undefined;
 
+  const SEC_HEADERS: Record<string, string> = {
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+  };
+  const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+  const boundLoopback = LOOPBACK_HOSTS.has(o.host);
+  const hostNameOf = (rawHost: string | undefined): string => {
+    if (!rawHost) return "";
+    if (rawHost.startsWith("[")) return rawHost.slice(1, rawHost.indexOf("]") > 0 ? rawHost.indexOf("]") : undefined).toLowerCase();
+    return rawHost.split(":")[0]!.toLowerCase();
+  };
+
   const send = (res: http.ServerResponse, status: number, body: unknown) => {
-    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.writeHead(status, { ...SEC_HEADERS, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
     res.end(JSON.stringify(body));
   };
+  const MAX_BODY_BYTES = 2 * 1024 * 1024;
   const readBody = async (req: http.IncomingMessage): Promise<any> => {
-    let raw = "";
-    for await (const c of req) raw += c;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const c of req) {
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      total += buf.length;
+      if (total > MAX_BODY_BYTES) throw Object.assign(new Error("request body too large (max 2 MiB)"), { status: 413 });
+      chunks.push(buf);
+    }
+    const raw = Buffer.concat(chunks).toString("utf8");
     return raw ? JSON.parse(raw) : {};
   };
 
@@ -481,6 +501,16 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     const p = url.pathname;
     const m = req.method ?? "GET";
     try {
+      const reqHost = hostNameOf(req.headers.host);
+      if (boundLoopback && reqHost && !LOOPBACK_HOSTS.has(reqHost)) {
+        return send(res, 403, { error: "forbidden host header" });
+      }
+      if (typeof req.headers.origin === "string" && req.headers.origin) {
+        let originHost = "";
+        try { originHost = new URL(req.headers.origin).hostname.toLowerCase(); } catch {}
+        const allowed = boundLoopback ? LOOPBACK_HOSTS.has(originHost) : Boolean(reqHost && originHost === reqHost);
+        if (!allowed) return send(res, 403, { error: "cross-origin request blocked" });
+      }
       if (m !== "GET" && req.headers["x-gwprobe"] !== "1") return send(res, 403, { error: "missing x-gwprobe header" });
 
       // 静态页面

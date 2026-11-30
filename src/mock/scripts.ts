@@ -51,10 +51,11 @@ const SOURCES = [
 /** thinking:"auto" 的长度：随 reasoning 设置变化，供"effort 是否真的生效"这类探针使用 */
 export function autoThinkingLength(s: RequestSummary): number {
   const r = s.reasoning;
-  if (r?.off || r?.effort === "none") return 0;
+  const effort = r?.effort?.toLowerCase();
+  if (r?.off || effort === "none") return 0;
   if (r?.budget) return Math.min(Math.max(Math.round(r.budget / 4), 40), 1200);
   const by: Record<string, number> = { minimal: 40, low: 80, medium: 240, high: 480, xhigh: 800, max: 800 };
-  return by[r?.effort ?? "medium"] ?? 240;
+  return by[effort ?? "medium"] ?? 240;
 }
 
 /** 会被 mock 当成"服务端执行了一次工具"的原生工具类型（web_search / web_fetch / code_execution / urlContext …） */

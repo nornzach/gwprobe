@@ -67,11 +67,12 @@ node src/cli.ts attribute --from examples/results/litellm --target litellm-anth
 
 **自己搭网关测试床**：`targets.gateways.example.yaml` 对应 [eval/](eval/) 里的 Docker 网关（LiteLLM / CLIProxyAPI / new-api，上游同一个 DeepSeek），步骤见 [eval/README.md](eval/README.md)。
 
-直连基线可以存成快照复用，不必每次重复花钱：
+直连基线可以存成快照复用，不必每次重复花钱；也支持 CI 门禁与跨版本回归对比：
 
 ```bash
 node src/cli.ts baseline --target openai --out baselines/openai
-node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
+node src/cli.ts run --target my-gateway --baseline-dir baselines/openai --fail-on limited
+node src/cli.ts diff out/before out/after --fail-on regression
 ```
 
 ## 能力一览
@@ -84,7 +85,7 @@ node src/cli.ts run --target my-gateway --baseline-dir baselines/openai
 - **可插拔**：新能力 = 往 `packs/` 加 YAML（探针、能力清单、来源档案，必要时一个 `plugin.mjs`），不改核心代码。
 - **mock 上游**：会说四种协议，确定性地吐出各种边界响应、下发并校验推理签名、模拟缓存，还能扮演 `anthropic-1p`、`bedrock-claude`、`azure-openai` 等"人格"来验证检测机制本身。
 - **Web 控制台**：差异矩阵、证据抽屉（脱敏的请求、一键复制的 curl、SSE 时间线）、实测边界表、来源归属、历史与基线管理。
-- **评测镜像**（[eval/](eval/)）：Docker 里跑真实的 Claude Code、Codex、opencode、pi，经抓包代理记录它们真正发出的请求，再放到不同网关后面对比。
+- **评测镜像**（[eval/](eval/)）：Docker 里跑真实的 Claude Code、Codex、opencode、pi、Gemini CLI，经抓包代理记录它们真正发出的请求，再放到不同网关后面对比。
 
 ## 能扫出什么，取决于你站在哪
 

@@ -8,11 +8,11 @@ import { parseArgs } from "node:util";
 
 const { positionals: [dir, out], values: A } = parseArgs({ allowPositionals: true, options: { scenarios: { type: "string", default: "config-port,bugfix" }, label: { type: "string", default: "direct" } } });
 mkdirSync(out, { recursive: true });
-const PROTO = (p = "") => (/\/v1\/messages/.test(p) ? "anthropic_messages" : /\/responses/.test(p) ? "openai_responses" : /\/chat\/completions/.test(p) ? "openai_chat" : undefined);
+const PROTO = (p = "") => (/\/v1\/messages/.test(p) ? "anthropic_messages" : /\/responses/.test(p) ? "openai_responses" : /\/chat\/completions/.test(p) ? "openai_chat" : /\/models\/[^/:]+:(?:stream)?[gG]enerateContent/.test(p) ? "gemini_generate" : undefined);
 const want = new Set(A.scenarios.split(","));
 let n = 0;
 for (const name of readdirSync(dir).sort()) {
-  const m = /^(.+?)-(claude|codex|opencode|pi)-(.+)-default(?:-r\d+)?$/.exec(name);
+  const m = /^(.+?)-(claude|codex|opencode|pi|gemini)-(.+)-default(?:-r\d+)?$/.exec(name);
   if (!m || m[1] !== A.label || !want.has(m[3])) continue;
   const [, , agent, scenario] = m;
   const tap = join(dir, name, "tap.jsonl");
@@ -24,7 +24,7 @@ for (const name of readdirSync(dir).sort()) {
     const proto = PROTO(r.path);
     if (!proto) continue;
     const headers = Object.fromEntries(Object.entries(r.request_headers).filter(([k, v]) => v !== "***" && !/^(host|content-length|connection|accept-encoding|x-stainless-|content-type|accept$)/i.test(k)));
-    const turns = Array.isArray(r.request_body.messages) ? r.request_body.messages.length : Array.isArray(r.request_body.input) ? r.request_body.input.length : 0;
+    const turns = Array.isArray(r.request_body.messages) ? r.request_body.messages.length : Array.isArray(r.request_body.input) ? r.request_body.input.length : Array.isArray(r.request_body.contents) ? r.request_body.contents.length : 0;
     const id = `KR-${agent}-${scenario}-${pos}`;
     const yaml = `id: ${id}
 group: KR 真实流量回放

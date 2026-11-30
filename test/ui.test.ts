@@ -326,3 +326,19 @@ test("ui app.js passes syntax check and is served cleanly", async () => {
   assert.equal(body, readFileSync(appJsPath, "utf8"));
   assert.ok(body.length > 0);
 });
+
+test("ui enforces Origin check, body size cap, and security headers", async () => {
+  const crossOrigin = await fetch(`${ui.url}/api/config`, { headers: { origin: "https://evil.example" } });
+  assert.equal(crossOrigin.status, 403);
+
+  const sameOrigin = await fetch(`${ui.url}/api/config`, { headers: { origin: ui.url } });
+  assert.equal(sameOrigin.status, 200);
+  assert.equal(sameOrigin.headers.get("x-content-type-options"), "nosniff");
+
+  const huge = await fetch(`${ui.url}/api/probe-models`, {
+    method: "POST",
+    headers: { ...H, origin: ui.url },
+    body: JSON.stringify({ base_url: "http://127.0.0.1:9", padding: "x".repeat(2 * 1024 * 1024 + 64) }),
+  });
+  assert.equal(huge.status, 413);
+});

@@ -131,6 +131,7 @@ function classify(probe: Probe, samples: ResponseIR[][]): string | undefined {
     if (!call) return "not_called";
     return call.name === sent ? "accepted" : `renamed:${call.name}`;
   }
+  if (probe.classify === "sampling_conflict") return "accepted";
   const schema = probe.request.response_format?.schema;
   for (const s of samples) {
     const ir = s.at(-1);
@@ -211,9 +212,12 @@ async function runLimit(probe: Probe, target: Target, protocol: Protocol, model:
     if (t.ir.ok && spec.verify && !verifies(spec.verify, t.ir, concrete)) {
       return { status: t.ir.status, ok: false, ignored: true, message: `2xx but the response does not satisfy verify:${spec.verify} — the feature is silently ignored (or the model declined), so no boundary can be measured` };
     }
+    const rejectStatuses = spec.reject_status ?? [400, 413, 422];
     if (t.ir.ok) {
       if (!ok || n > ok.n) ok = { n, sc };
-    } else if (!bad || n < bad.n) bad = { n, sc };
+    } else if (rejectStatuses.includes(t.ir.status)) {
+      if (!bad || n < bad.n) bad = { n, sc };
+    }
     return { status: t.ir.status, ok: t.ir.ok, message };
   });
   const pick = [ok, bad].filter((x): x is { n: number; sc: ScenarioResult } => !!x);
@@ -258,7 +262,14 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
       run.limit = r.limit;
     }
     // 边界搜索会发几十次请求：mock 日志按 run 聚合，全部拉回来既没意义又会撑爆结果文件
-    if (target.upstream_mock && !probe.limit) run.mock = await fetchJournal(target.upstream_mock.journal_url, run.run_id);
+    if (target.upstream_mock && !probe.limit) {
+      const j = await fetchJournal(target.upstream_mock.journal_url, run.run_id);
+      run.mock = j.entries;
+      if (j.error) {
+        run.journal_error = j.error;
+        run.notes.push(`journal_error:${j.error}`);
+      }
+    }
     run.signals = extractSignals(probe, run);
     return run;
   }
@@ -296,34 +307,51 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol)
     );
   }
   run.outcome = classify(probe, [first, ...rest].map((r) => r.turns.map((t) => t.ir)));
+  const extraSampleIds = rest.map((_, idx) => `${run.run_id}${run.notes.includes("auto_resampled_on_behavioral_miss") ? `r${idx + 1}` : `s${idx + 1}`}`);
   if (probe.twin) {
     const t = await runScenario(probe, target, protocol, run.model!, `${run.run_id}t`, true);
     run.twin = t.turns[0];
   }
-  if (target.upstream_mock) run.mock = await fetchJournal(target.upstream_mock.journal_url, run.run_id);
+  if (target.upstream_mock) {
+    const mainJournal = await fetchJournal(target.upstream_mock.journal_url, run.run_id);
+    run.mock = mainJournal.entries;
+    if (mainJournal.error) {
+      run.journal_error = mainJournal.error;
+      run.notes.push(`journal_error:${mainJournal.error}`);
+    }
+    if (probe.twin) {
+      const twinJournal = await fetchJournal(target.upstream_mock.journal_url, `${run.run_id}t`);
+      if (twinJournal.entries.length) run.twin_mock = twinJournal.entries;
+    }
+    if (extraSampleIds.length) {
+      const sampleJournals = await Promise.all(extraSampleIds.map((id) => fetchJournal(target.upstream_mock!.journal_url, id)));
+      if (sampleJournals.some((j) => j.entries.length)) run.sample_mocks = sampleJournals.map((j) => j.entries);
+    }
+  }
   run.signals = extractSignals(probe, run);
   return run;
 }
 
 function needsBehavioralResample(probe: Probe, protocol: Protocol, first: ScenarioResult): boolean {
   if (!first.turns.length || first.turns.some((t) => !t.ir.ok)) return false;
+  if (first.turns.some((t) => (t.ir.stream?.violations?.length ?? 0) > 0 || t.ir.tool_calls.some((tc) => !tc.arguments_valid))) return false;
   const e = { ...probe.expect, ...probe.expect_by_protocol?.[protocol] };
-  if (e.ok === false) return false;
+  if (e.ok === false || e.schema_valid || e.json_text) return false;
   const last = first.turns.at(-1)!.ir;
   if (first.incomplete) return true;
   if (e.tool_calls_min !== undefined && last.tool_calls.length < e.tool_calls_min) return true;
   if (probe.expect_first?.tool_calls_min !== undefined && (first.turns[0]?.ir.tool_calls.length ?? 0) < probe.expect_first.tool_calls_min) return true;
   if (e.called_tools?.length && e.called_tools.some((n) => !first.called.includes(n))) return true;
   if (e.text_matches?.length && e.text_matches.some((re) => !new RegExp(re, "i").test(last.text ?? ""))) return true;
-  if ((e.schema_valid || e.json_text) && !tryJson((last.text ?? "").trim()).ok) return true;
   return false;
 }
 
-async function fetchJournal(url: string, run: string): Promise<MockJournalEntry[]> {
+async function fetchJournal(url: string, run: string): Promise<{ entries: MockJournalEntry[]; error?: string }> {
   try {
-    const r = await fetch(`${url.replace(/\/+$/, "")}/_mock/journal?run=${run}`);
-    return r.ok ? ((await r.json()) as MockJournalEntry[]) : [];
-  } catch {
-    return [];
+    const r = await fetch(`${url.replace(/\/+$/, "")}/_mock/journal?run=${run}`, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return { entries: [], error: `HTTP ${r.status}` };
+    return { entries: (await r.json()) as MockJournalEntry[] };
+  } catch (e) {
+    return { entries: [], error: e instanceof Error ? e.message : String(e) };
   }
 }

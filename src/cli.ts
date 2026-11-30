@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { capabilityCoverage, loadCapabilities, lint } from "./capabilities.ts";
 import { costAllowed, loadProbes, loadTargets } from "./config.ts";
 import { startMock } from "./mock/server.ts";
-import { accessEvidence, buildTargetStats, evaluateFailGate } from "./insights.ts";
+import { accessEvidence, buildTargetStats, confirmedFindings, evaluateFailGate } from "./insights.ts";
 import { diffReports, loadReportInput, renderDiffMarkdown } from "./diff.ts";
 import { type ReportData, worstSeverity, writeReport, writeReportViews } from "./report.ts";
 import { runSelfcheck, runSuite, type SuiteEvent } from "./suite.ts";
@@ -144,7 +144,7 @@ function progress(e: SuiteEvent) {
 
 function finish(data: ReportData, outDir: string) {
   const { md, html, json } = writeReport(outDir, data);
-  const worst = worstSeverity(data.findings);
+  const worst = worstSeverity([...confirmedFindings(data)]);
   err(`\n报告: ${md}\n网页: ${html}\n数据: ${json}\n最严重: ${worst ?? "无"}`);
   const failed = buildTargetStats(data).filter((s) => s.access === "failed");
   for (const stats of failed) err(`接入失败 ${stats.key} · ${accessEvidence(stats)}`);

@@ -351,7 +351,7 @@ export interface Probe {
   /** 来自哪个包 */
   pack?: string;
   /** profile 探针：把结果归类为 rejected / enforced / violated，报告里作为矩阵展示 */
-  classify?: "schema" | "tool_name";
+  classify?: "schema" | "tool_name" | "sampling_conflict";
   /** 官方参考行为（来自调研，部分未经实测），不一致只记 S4 */
   reference?: Partial<Record<Protocol, string>>;
   /** 静态检查中容忍的标签 */
@@ -562,6 +562,9 @@ export interface ProbeRun {
   /** 整个 agent 过程调用过的工具名（第 1 次采样） */
   called_tools?: string[];
   mock?: MockJournalEntry[];
+  twin_mock?: MockJournalEntry[];
+  sample_mocks?: MockJournalEntry[][];
+  journal_error?: string;
   /** twin 探针：以相反的 stream 设置发出的第二次请求（第一次是 turns[0]） */
   twin?: Turn;
   batch?: { id: string; size: number; bisected?: boolean };

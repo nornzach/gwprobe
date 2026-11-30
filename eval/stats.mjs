@@ -35,10 +35,14 @@ for (const agent of agents) {
   const vals = {};
   for (const l of lv) {
     const rs = merged[l];
-    const rt = rs.map((r) => sum(r.requests.map((q) => q.resp.reasoning_tokens)));
+    const reported = rs.filter((r) => r.requests.some((q) => typeof q.resp?.reasoning_tokens === "number"));
+    const rt = reported.map((r) => sum(r.requests.map((q) => q.resp.reasoning_tokens)));
     vals[l] = rt;
     const first = rs[0].requests.find((q) => q.main) ?? rs[0].requests[0];
-    out.push(`| ${l} | ${rs.length} | ${rs.filter((r) => r.check?.pass).length}/${rs.length} | ${mean(rt).toFixed(0)} | ${sd(rt).toFixed(0)} | ${median(rt)} | ${Math.min(...rt)}–${Math.max(...rt)} | \`${JSON.stringify(first?.thinking ?? {})}\` |`);
+    const statsCell = rt.length
+      ? `${mean(rt).toFixed(0)} | ${sd(rt).toFixed(0)} | ${median(rt)} | ${Math.min(...rt)}–${Math.max(...rt)}`
+      : "— | — | — | —";
+    out.push(`| ${l} | ${rs.length} | ${rs.filter((r) => r.check?.pass).length}/${rs.length} | ${statsCell} | \`${JSON.stringify(first?.thinking ?? {})}\` |`);
   }
   out.push("", "两两比较（均值差，排列检验 p；p<0.05 才视为样本里有可见差异）：", "");
   const pairs = [["low", "high"], ["low", "xhigh"], ["low", "max"], ["minimal", "high"], ["default", "low"], ["off", "high"], ["off", "low"], ["thinking-tokens-0", "default"], ["disable-thinking", "default"]];

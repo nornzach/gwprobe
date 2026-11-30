@@ -325,7 +325,9 @@ export const openaiResponses: Adapter = {
       .filter((i) => i.type === "function_call" || i.type === "custom_tool_call")
       .map((i) => {
         const custom = i.type === "custom_tool_call";
-        const r = resolve({ id: i.call_id, name: i.name, arguments_raw: custom ? i.input : i.arguments, arguments_type: "string", arguments: tryJson(String(custom ? "" : i.arguments)).ok ? JSON.parse(i.arguments) : undefined, arguments_valid: !custom, custom });
+        const parsed = custom ? undefined : tryJson(String(i.arguments ?? ""));
+        const args = parsed?.ok && isObj(parsed.value) ? parsed.value : undefined;
+        const r = resolve({ id: i.call_id, name: i.name, arguments_raw: custom ? i.input : i.arguments, arguments_type: "string", arguments: args, arguments_valid: custom ? true : args !== undefined, custom });
         const text = resultText(r);
         return { type: custom ? "custom_tool_call_output" : "function_call_output", call_id: i.call_id, output: opts.tool_output === "array" ? [{ type: "input_text", text }] : text };
       });

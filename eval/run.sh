@@ -13,9 +13,11 @@ VOL="gwprobe-out-$$"
 docker volume create "$VOL" >/dev/null
 trap 'docker volume rm -f "$VOL" >/dev/null 2>&1 || true' EXIT
 EXTRA=()
-for v in UP_ANTHROPIC UP_OPENAI UP_KEY MODEL_ANTHROPIC MODEL_OPENAI UP_TAP_ANTHROPIC UP_TAP_OPENAI; do
+for v in UP_ANTHROPIC UP_OPENAI UP_GEMINI UP_KEY MODEL_ANTHROPIC MODEL_OPENAI MODEL_GEMINI UP_TAP_ANTHROPIC UP_TAP_OPENAI UP_TAP_GEMINI; do
   if [ -n "${!v:-}" ]; then EXTRA+=(-e "$v=${!v}"); fi
 done
-docker run --rm ${GWPROBE_DOCKER_ARGS:-} -e DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY" ${EXTRA[@]+"${EXTRA[@]}"} -v "$VOL:/out" gwprobe-eval --out /out "$@" || true
+RC=0
+docker run --rm ${GWPROBE_DOCKER_ARGS:-} -e DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY" ${EXTRA[@]+"${EXTRA[@]}"} -v "$VOL:/out" gwprobe-eval --out /out "$@" || RC=$?
 docker run --rm --entrypoint tar -v "$VOL:/out:ro" gwprobe-eval -C /out -cf - . | tar -C "$OUT" -xf -
 echo "结果已导出到 $OUT"
+exit "$RC"

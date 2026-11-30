@@ -17,6 +17,8 @@ function protoOf(path = "") {
   if (/\/v1\/messages(\/count_tokens)?(\?|$)/.test(path)) return path.includes("count_tokens") ? "anthropic:count_tokens" : "anthropic";
   if (/\/responses(\?|$)/.test(path)) return "responses";
   if (/\/chat\/completions(\?|$)/.test(path)) return "chat";
+  if (/\/models\/[^/:]+:(stream)?[gG]enerateContent(\?|$)/.test(path)) return "gemini";
+  if (/\/models\/[^/:]+:countTokens(\?|$)/.test(path)) return "gemini:countTokens";
   if (/\/models/.test(path)) return "models";
   return "other:" + path.split("?")[0];
 }
@@ -32,10 +34,10 @@ function responseFacts(rec, proto) {
   }
   const usage = (u) => {
     if (!isObj(u)) return;
-    f.output_tokens = u.output_tokens ?? u.completion_tokens ?? f.output_tokens;
-    f.input_tokens = u.input_tokens ?? u.prompt_tokens ?? f.input_tokens;
-    f.reasoning_tokens = u.output_tokens_details?.thinking_tokens ?? u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? f.reasoning_tokens;
-    f.cached = u.cache_read_input_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? f.cached;
+    f.output_tokens = u.output_tokens ?? u.completion_tokens ?? u.candidatesTokenCount ?? f.output_tokens;
+    f.input_tokens = u.input_tokens ?? u.prompt_tokens ?? u.promptTokenCount ?? f.input_tokens;
+    f.reasoning_tokens = u.output_tokens_details?.thinking_tokens ?? u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? u.thoughtsTokenCount ?? f.reasoning_tokens;
+    f.cached = u.cache_read_input_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cachedContentTokenCount ?? f.cached;
   };
   if (events) {
     const toolAcc = {};
@@ -76,6 +78,17 @@ function responseFacts(rec, proto) {
           usage(d.response?.usage);
           f.finish = d.response?.status;
         }
+      } else if (proto === "gemini") {
+        const cand = d.candidates?.[0];
+        for (const p of cand?.content?.parts ?? []) {
+          if (p?.thought && typeof p.text === "string" && p.text.length) {
+            f.reasoning_blocks++;
+            f.reasoning_chars += p.text.length;
+          }
+          if (p?.functionCall?.name) f.tool_calls.push(p.functionCall.name);
+        }
+        if (cand?.finishReason) f.finish = cand.finishReason;
+        if (d.usageMetadata) usage(d.usageMetadata);
       }
     }
   } else if (isObj(body)) {
@@ -103,6 +116,17 @@ function responseFacts(rec, proto) {
       }
       usage(body.usage);
       f.finish = body.status;
+    } else if (proto === "gemini") {
+      const cand = body.candidates?.[0];
+      for (const p of cand?.content?.parts ?? []) {
+        if (p?.thought && typeof p.text === "string" && p.text.length) {
+          f.reasoning_blocks++;
+          f.reasoning_chars += p.text.length;
+        }
+        if (p?.functionCall?.name) f.tool_calls.push(p.functionCall.name);
+      }
+      usage(body.usageMetadata);
+      f.finish = cand?.finishReason;
     }
   }
   return f;
@@ -113,12 +137,13 @@ function thinkingFields(b) {
   if (!isObj(b)) return {};
   const out = {};
   for (const k of ["thinking", "output_config", "reasoning", "reasoning_effort", "chat_template_kwargs", "enable_thinking", "thinking_budget", "thinking_token_budget", "include", "text", "verbosity", "service_tier"]) if (b[k] !== undefined) out[k] = b[k];
+  if (isObj(b.generationConfig?.thinkingConfig)) out.thinkingConfig = b.generationConfig.thinkingConfig;
   return out;
 }
 
 function toolNames(b) {
   if (!isObj(b) || !Array.isArray(b.tools)) return [];
-  return b.tools.map((t) => t.name ?? t.function?.name ?? t.type);
+  return b.tools.flatMap((t) => Array.isArray(t.functionDeclarations) ? t.functionDeclarations.map((d) => d.name) : [t.name ?? t.function?.name ?? t.type]);
 }
 
 function parseTap(path) {
@@ -126,7 +151,7 @@ function parseTap(path) {
   return recs.map((r) => {
     const proto = protoOf(r.path);
     const b = isObj(r.request_body) ? r.request_body : {};
-    return { id: r.id, proto, method: r.method, path: r.path, status: r.status, stream: b.stream === true, model: b.model, body_keys: Object.keys(b), thinking: thinkingFields(b), tools: toolNames(b), main: toolNames(b).length > 0, max_tokens: b.max_tokens ?? b.max_completion_tokens ?? b.max_output_tokens, header_names: Object.keys(r.request_headers ?? {}), headers: r.request_headers ?? {}, roles: Array.isArray(b.messages) ? b.messages.map((m) => m.role) : Array.isArray(b.input) ? b.input.map((m) => m.role ?? m.type) : [], system: b.system !== undefined ? (typeof b.system === "string" ? "string" : `array[${b.system.length}]`) : undefined, resp: responseFacts(r, proto), latency_ms: r.latency_ms };
+    return { id: r.id, proto, method: r.method, path: r.path, status: r.status, stream: b.stream === true || /streamGenerateContent/.test(r.path ?? ""), model: b.model, body_keys: Object.keys(b), thinking: thinkingFields(b), tools: toolNames(b), main: toolNames(b).length > 0, max_tokens: b.max_tokens ?? b.max_completion_tokens ?? b.max_output_tokens ?? b.generationConfig?.maxOutputTokens, header_names: Object.keys(r.request_headers ?? {}), headers: r.request_headers ?? {}, roles: Array.isArray(b.messages) ? b.messages.map((m) => m.role) : Array.isArray(b.input) ? b.input.map((m) => m.role ?? m.type) : Array.isArray(b.contents) ? b.contents.map((c) => c.role ?? "user") : [], system: b.system !== undefined ? (typeof b.system === "string" ? "string" : `array[${b.system.length}]`) : undefined, resp: responseFacts(r, proto), latency_ms: r.latency_ms };
   });
 }
 

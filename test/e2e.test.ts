@@ -2,9 +2,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { fingerprint } from "../src/fingerprint.ts";
+import { loadProbes } from "../src/config.ts";
+import { discoverPacks } from "../src/packs.ts";
 import { startMock, type MockServer } from "../src/mock/server.ts";
 import { evaluate } from "../src/oracle.ts";
 import { runProbe } from "../src/runner.ts";
+import { runSuite } from "../src/suite.ts";
 import { startNaughtyGateway, type Naughty } from "./helpers/naughty_gateway.ts";
 import { PROBES, describeFindings, has, mockTarget, probeOnce } from "./helpers/suite.ts";
 
@@ -136,5 +139,20 @@ describe("naughty gateway: each rewrite is detected", () => {
     } finally {
       await gw.close();
     }
+  });
+
+  test("suite path covers pack bad-role probes and cross-probe reasoning compare cleanly", async () => {
+    const allProbes = loadProbes("probes", discoverPacks(["packs"]));
+    const wanted = new Set(["ID-ant-err-bad-role", "ID-oai-err-bad-role", "R1-effort-low", "R1-effort-high"]);
+    const probes = allProbes.filter((p) => wanted.has(p.id));
+    assert.equal(probes.length, 4);
+    const data = await runSuite({
+      targets: { direct: mockTarget("direct", mock.url, mock.url) },
+      targetNames: ["direct"],
+      probes,
+      protocols: ["openai_chat", "anthropic_messages", "openai_responses", "gemini_generate"],
+    });
+    const real = data.findings.filter((f) => f.label !== "INCONCLUSIVE");
+    assert.equal(real.length, 0, describeFindings(real));
   });
 });

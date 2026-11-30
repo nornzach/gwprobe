@@ -376,6 +376,6 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
   return {
     url: `http://${addr.address}:${addr.port}`,
     journal,
-    close: () => new Promise<void>((ok) => server.close(() => ok())),
+    close: () => new Promise<void>((ok) => { server.close(() => ok()); server.closeAllConnections(); }),
   };
 }

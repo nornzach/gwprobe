@@ -45,15 +45,17 @@ export interface ReportDiff {
   improved_routes: number;
   regressed_probes: ProbeDiffItem[];
   fixed_probes: ProbeDiffItem[];
+  added_probes: ProbeDiffItem[];
+  removed_probes: ProbeDiffItem[];
 }
 
 const GRADE_RANK: Record<CompatibilityGrade, number> = {
   untested: -1,
-  unverified: 0,
   compatible: 0,
-  degraded: 1,
-  limited: 2,
-  failed: 3,
+  unverified: 1,
+  degraded: 2,
+  limited: 3,
+  failed: 4,
 };
 
 const SEV_RANK: Record<Severity, number> = { S4: 2, S3: 3, S2: 4, S1: 5 };
@@ -168,10 +170,36 @@ export function diffReports(before: ReportData, after: ReportData): ReportDiff {
 
   const regressed_probes: ProbeDiffItem[] = [];
   const fixed_probes: ProbeDiffItem[] = [];
+  const added_probes: ProbeDiffItem[] = [];
+  const removed_probes: ProbeDiffItem[] = [];
 
   for (const pk of allProbeKeys) {
     const b = revBefore.get(pk);
     const a = revAfter.get(pk);
+    if (!b && a) {
+      added_probes.push({
+        route: a.route,
+        probe_id: a.probe_id,
+        protocol: a.protocol,
+        before_verdict: "missing",
+        after_verdict: a.verdict,
+        after_severity: a.severity,
+        summary: a.summary.slice(0, 160),
+      });
+      continue;
+    }
+    if (b && !a) {
+      removed_probes.push({
+        route: b.route,
+        probe_id: b.probe_id,
+        protocol: b.protocol,
+        before_verdict: b.verdict,
+        after_verdict: "missing",
+        before_severity: b.severity,
+        summary: b.summary.slice(0, 160),
+      });
+      continue;
+    }
     if (!b || !a) continue;
     const rb = verdictRank(b.verdict, b.severity);
     const ra = verdictRank(a.verdict, a.severity);
@@ -208,6 +236,8 @@ export function diffReports(before: ReportData, after: ReportData): ReportDiff {
     improved_routes,
     regressed_probes,
     fixed_probes,
+    added_probes,
+    removed_probes,
   };
 }
 
@@ -220,7 +250,7 @@ export function renderDiffMarkdown(diff: ReportDiff): string {
   lines.push("");
   lines.push(`- **基线 (before)**: ${diff.before.targets.join(", ") || "—"} (${diff.before.finished}, ${diff.before.runs} runs)`);
   lines.push(`- **新版 (after)**: ${diff.after.targets.join(", ") || "—"} (${diff.after.finished}, ${diff.after.runs} runs)`);
-  lines.push(`- **总结**: 路由降级 **${diff.regressed_routes}** · 路由改善 **${diff.improved_routes}** · 新增回归探针 **${diff.regressed_probes.length}** · 已修复探针 **${diff.fixed_probes.length}**`);
+  lines.push(`- **总结**: 路由降级 **${diff.regressed_routes}** · 路由改善 **${diff.improved_routes}** · 新增回归探针 **${diff.regressed_probes.length}** · 已修复探针 **${diff.fixed_probes.length}** · 新增探针 **${diff.added_probes.length}** · 移除探针 **${diff.removed_probes.length}**`);
   lines.push("");
   lines.push("## 路由对比");
   lines.push("");
@@ -259,6 +289,19 @@ export function renderDiffMarkdown(diff: ReportDiff): string {
       const b = p.before_severity ? `${p.before_verdict}(${p.before_severity})` : p.before_verdict;
       const a = p.after_severity ? `${p.after_verdict}(${p.after_severity})` : p.after_verdict;
       lines.push(`| ${p.route} | ${p.probe_id} | ${b} → ${a} |`);
+    }
+  }
+
+  const addedFailing = diff.added_probes.filter((p) => p.after_verdict === "difference" || p.after_verdict === "access");
+  if (addedFailing.length) {
+    lines.push("");
+    lines.push("## 新增探针中的失败项");
+    lines.push("");
+    lines.push("| 路由 | 探针 | 判定 | 说明 |");
+    lines.push("| :--- | :--- | :--- | :--- |");
+    for (const p of addedFailing) {
+      const a = p.after_severity ? `${p.after_verdict}(${p.after_severity})` : p.after_verdict;
+      lines.push(`| ${p.route} | ${p.probe_id} | ${a} | ${p.summary.replaceAll("|", "\\|")} |`);
     }
   }
 

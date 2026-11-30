@@ -1,6 +1,7 @@
 // mock 作为"严格协议校验器"：按官方规则检查网关发来的上游请求。
 // error = 真实上游会 400 的问题；warn = 可疑但未证实会被拒。标 UNVERIFIED 的规则尚未实测。
 import { checkAnthropicStrict, checkOpenAIStrict, type Violation } from "../schema_rules.ts";
+import { PROTOCOL_ROLES } from "../wire_contracts.ts";
 import type { Obj, Protocol } from "../types.ts";
 import { isObj } from "../util.ts";
 
@@ -43,6 +44,10 @@ type Pre = (vs: Violation[], p: string) => void;
 function chat(b: Obj, E: Fn, W: Fn, pre: Pre) {
   const msgs: Obj[] = Array.isArray(b.messages) ? b.messages : [];
   if (!msgs.length) E("messages must be a non-empty array");
+  const CHAT_ROLES: ReadonlySet<string> = new Set(PROTOCOL_ROLES.openai_chat);
+  msgs.forEach((m, i) => {
+    if (typeof m?.role !== "string" || !CHAT_ROLES.has(m.role)) E(`messages[${i}].role: invalid value "${m?.role}"`);
+  });
   (Array.isArray(b.tools) ? b.tools : []).forEach((t: Obj, i: number) => {
     if (t.type !== "function" && t.type !== "custom") E(`tools[${i}].type must be "function" or "custom"`);
     if (t.type !== "function") return;
@@ -83,6 +88,10 @@ function anthropic(b: Obj, E: Fn, W: Fn, pre: Pre) {
   else if (b.max_tokens < 1) E("max_tokens: Input should be greater than or equal to 1");
   const msgs: Obj[] = Array.isArray(b.messages) ? b.messages : [];
   if (!msgs.length) E("messages must be a non-empty array");
+  const ANT_ROLES: ReadonlySet<string> = new Set(PROTOCOL_ROLES.anthropic_messages);
+  msgs.forEach((m, i) => {
+    if (typeof m?.role !== "string" || !ANT_ROLES.has(m.role)) E(`messages.${i}.role: Input should be 'user', 'assistant' or 'system'`);
+  });
   for (const f of OPENAI_ONLY) if (f in b) E(`${f}: Extra inputs are not permitted`);
   if ("disable_parallel_tool_use" in b) E("disable_parallel_tool_use: Extra inputs are not permitted (it belongs inside tool_choice)");
   (Array.isArray(b.tools) ? b.tools : []).forEach((t: Obj, i: number) => {
@@ -155,6 +164,12 @@ function responses(b: Obj, E: Fn, W: Fn, pre: Pre) {
   const fmt = b.text?.format;
   if (isObj(fmt) && fmt.type === "json_schema" && fmt.strict === true) pre(checkOpenAIStrict(fmt.schema), "text.format");
   const input: Obj[] = Array.isArray(b.input) ? b.input : [];
+  const RESP_ROLES: ReadonlySet<string> = new Set(PROTOCOL_ROLES.openai_responses);
+  input.forEach((x, i) => {
+    if (isObj(x) && (x.type === undefined || x.type === "message") && (typeof x.role !== "string" || !RESP_ROLES.has(x.role))) {
+      E(`input[${i}].role: invalid value "${x.role}"`);
+    }
+  });
   const calls = new Set(input.filter((x) => x.type === "function_call" || x.type === "custom_tool_call").map((x) => x.call_id));
   // 链式续写时历史在服务端，这里看不到前一轮的 function_call
   for (const o of b.previous_response_id ? [] : input.filter((x) => x.type === "function_call_output" || x.type === "custom_tool_call_output")) {
@@ -171,8 +186,9 @@ function gemini(b: Obj, E: Fn, W: Fn, pre: Pre) {
   if (!contents.length) E("contents is required");
   for (const key of ["tools", "safetySettings"]) if (key in b && !Array.isArray(b[key])) E(`${key} must be an array`);
   for (const f of ["messages", "model", "max_tokens", "tool_choice"]) if (f in b) E(`Invalid JSON payload received. Unknown name "${f}": Cannot find field.`);
+  const GEM_ROLES: ReadonlySet<string> = new Set(PROTOCOL_ROLES.gemini_generate);
   contents.forEach((c, i) => {
-    if (c.role !== undefined && !["user", "model"].includes(c.role)) E(`contents[${i}].role: must be "user" or "model"`);
+    if (c.role !== undefined && (typeof c.role !== "string" || !GEM_ROLES.has(c.role))) E(`contents[${i}].role: must be "user" or "model"`);
     if (!Array.isArray(c.parts) || !c.parts.length) E(`contents[${i}].parts must not be empty`);
   });
   (Array.isArray(b.tools) ? b.tools : []).forEach((t: Obj, ti: number) => {

@@ -211,8 +211,15 @@ const equals = (...values: string[]): Shape => ({ test: (v) => string(v) && valu
 const assistant = equals("assistant");
 const toolCallTypes = equals("function", "custom");
 const summaryText = equals("summary_text");
-const chatRoles = equals("developer", "system", "user", "assistant", "tool", "function");
-const claudeRoles = equals("system", "user", "assistant");
+export const PROTOCOL_ROLES = {
+  openai_chat: ["developer", "system", "user", "assistant", "tool", "function"],
+  anthropic_messages: ["system", "user", "assistant"],
+  openai_responses: ["system", "developer", "user", "assistant"],
+  gemini_generate: ["user", "model"],
+} as const;
+
+const chatRoles = equals(...PROTOCOL_ROLES.openai_chat);
+const claudeRoles = equals(...PROTOCOL_ROLES.anthropic_messages);
 const textOrParts: Shape = { test: (v) => string(v) || Array.isArray(v), expected: "字符串或内容数组" };
 const assistantContent: Shape = { test: (v) => v === null || string(v) || Array.isArray(v), expected: "字符串、内容数组或 null" };
 const chatCompletion = equals("chat.completion");

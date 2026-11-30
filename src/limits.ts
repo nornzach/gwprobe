@@ -96,7 +96,7 @@ export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise
       }
       hi = next;
     }
-    if (lo === undefined) return done({ first_reject: hi, bounded: "below_min" });
+    if (lo === undefined) return done({ first_reject: hi, bounded: hi <= spec.min ? "below_min" : "range" });
   }
 
   while (hi - lo > 1 && room()) {

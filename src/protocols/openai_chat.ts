@@ -32,7 +32,11 @@ function parseChoice(ch: Obj, fallbackIndex: number): CandidateIR {
   const msg = ch.message ?? {};
   const reasoning_field = REASONING_FIELDS.find((f) => msg[f] != null);
   const reasoning_chars = reasoning_field ? charLen(msg[reasoning_field]) : 0;
-  const tool_calls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : []).map((tc: Obj) =>
+  const tool_calls = (Array.isArray(msg.tool_calls) && msg.tool_calls.length
+    ? msg.tool_calls
+    : isObj(msg.function_call)
+      ? [{ id: undefined, type: "function", function: msg.function_call }]
+      : []).map((tc: Obj) =>
     tc.type === "custom" || (tc.custom && !tc.function)
       ? makeToolCall(tc.id, tc.custom?.name, tc.custom?.input, { custom: true })
       : makeToolCall(tc.id, tc.function?.name, tc.function?.arguments, { signature: tc.extra_content?.google?.thought_signature }),

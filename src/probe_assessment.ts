@@ -683,17 +683,20 @@ export interface ProbeReview {
 
 function autoResampleRecovered(probe: Probe | undefined, run: ProbeRun, e: Expect): { total: number; ok: number } | undefined {
   if (!run.notes?.includes("auto_resampled_on_behavioral_miss") || !Array.isArray(run.samples) || !run.samples.length) return;
+  if (negative(probe, e) || e.schema_valid || e.json_text) return;
+  if (run.turns.some(t => (t.ir.stream?.violations?.length ?? 0) > 0 || t.ir.tool_calls.some(tc => !tc.arguments_valid))) return;
   const ok = run.samples.filter(s => {
     if (!Array.isArray(s?.ir) || !s.ir.length || s.ir.some(ir => !ir?.ok) || s.incomplete) return false;
+    if (s.ir.some(ir => (ir.stream?.violations?.length ?? 0) > 0 || ir.tool_calls.some(tc => !tc.arguments_valid))) return false;
     const last = s.ir.at(-1)!;
     if (e.tool_calls_min !== undefined && last.tool_calls.length < e.tool_calls_min) return false;
     if (probe?.expect_first?.tool_calls_min !== undefined && (s.ir[0]?.tool_calls.length ?? 0) < probe.expect_first.tool_calls_min) return false;
     if (e.called_tools?.length && e.called_tools.some(n => !s.called.includes(n))) return false;
     if (e.text_matches?.length && e.text_matches.some(re => !new RegExp(re, "i").test(last.text ?? ""))) return false;
-    if ((e.schema_valid || e.json_text) && !tryJson((last.text ?? "").trim()).ok) return false;
     return true;
   }).length;
-  return ok > 0 ? { total: run.samples.length, ok } : undefined;
+  // Majority recovery across total 3 attempts (initial miss + >=2 passing resamples).
+  return ok >= Math.min(2, run.samples.length) ? { total: run.samples.length, ok } : undefined;
 }
 
 export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: readonly Finding[]): Assessment[] {
