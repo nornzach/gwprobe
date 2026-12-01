@@ -580,7 +580,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
         res.writeHead(200, { "content-type": MIME[".css"] });
         return res.end(customerCss);
       }
-      if (m === "GET" && (p === "/" || /^\/(app\.js|app\.css|case_explorer\.js|ui_utils\.js|ui_targets\.js)$/.test(p))) {
+      if (m === "GET" && (p === "/" || /^\/(app\.js|app\.css|case_explorer\.js|ui_utils\.js|ui_targets\.js|ui_run\.js|ui_results\.js|ui_drawer\.js)$/.test(p))) {
         const file = join(STATIC_DIR, p === "/" ? "index.html" : p.slice(1));
         res.writeHead(200, { "content-type": MIME[extname(file)] ?? "text/plain", "cache-control": "no-store" });
         return res.end(readFileSync(file));

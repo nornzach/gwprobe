@@ -102,8 +102,8 @@ node src/cli.ts diff out/before out/after --fail-on regression
 ## 诚实性
 
 - **没有实测的东西不会被当成结论。** 来自厂商文档、没有对真实服务测过的规则，在档案里一律 `verified: false`，报告里标 ◌；对真实服务跑一次后用 `profile-from-run` 才会变成实测规则（✔）。
-- **OpenRouter 与 sub2api 目前没有实测档案**，只有少量响应特征规则（多数标为 weak）；它们在上游 issue 里暴露的缺陷已写进召回测试的故障目录，但没有对真实服务跑过。
-- 仓库里的**实测档案只有 DeepSeek 与三个网关**（`examples/results/` 是产生它们的真实运行结果）（`profiles/measured/`）。Anthropic 官方 / Bedrock / Vertex / Azure / OpenAI / Gemini 的档案目前都是文档假设——欢迎有这些服务访问权限的人跑一遍、提交实测档案。
+- **OpenRouter 目前没有实测档案**，只有少量响应特征规则（多数标为 weak）；它在上游 issue 里暴露的缺陷已写进召回测试的故障目录，但没有对真实服务跑过。
+- 仓库里的**实测档案涵盖 DeepSeek 与四个网关**（`profiles/measured/`：其中 `examples/results/` 收录了 DeepSeek 直连与 LiteLLM / CLIProxyAPI / new-api 的离线实测结果，`gateway-sub2api` 为单实例实测的手工精简档案）。Anthropic 官方 / Bedrock / Vertex / Azure / OpenAI / Gemini 的档案目前都是文档假设——欢迎有这些服务访问权限的人跑一遍、提交实测档案。
 - "语义探针"（带可判定预期）与"接受度探针"（只说明字段被接受/转发）在 `gwprobe coverage` 里分开统计，后者不证明功能生效。
 - 响应头指纹会随网关版本变化；`spec-diff` 的"覆盖"按名字匹配，会高估。
 

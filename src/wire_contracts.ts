@@ -1,180 +1,32 @@
 import { SseParser } from "./sse.ts";
 import type { Exchange, Obj, Probe, ProbeRun, Protocol, SseEvent } from "./types.ts";
-import { isObj, tryJson } from "./util.ts";
+import { isObj } from "./util.ts";
 import {
   DIFF, MATCH, MISSING, PROTOCOL_ROLES, REQUIRED, WRONG,
-  array, assistant, assistantContent, bodyRule, boolean, catalog, chat, chatChunk, chatCompletion,
-  chatHttpError, chatRoles, claudeMessage, claudeRoles, claudeStop, contentType, errorType,
-  finishReason, geminiRoles, google, int, integer, itemStatus, jsonSchema, messages, number, object,
-  objectOrArray, openaiAuth, responseObject, responseStatus, responses, responsesHttpError, responsesRoles,
-  searchName, sections, string, summaryText, text, textOrNull, textOrParts, tokens, toolCallTypes,
-  topLogprobs,
-  type Emit, type Presence, type Rule, type Shape, type WireGuide, type WireRow,
+  bodyRule, catalog, chat, chatHttpError, contentType, google, integer, messages,
+  object, openaiAuth, responses, responsesHttpError, sections, string, text,
+  type Emit, type Rule, type Shape, type WireGuide, type WireRow,
 } from "./wire_catalog.ts";
+import {
+  bearer, credential, decodedJson, describeField, field, hasWireBody, header, httpErrorRule, httpUrl,
+  inspectError, inspectHttpError, items, jsonMime, sseMime, validMethod, type StreamContext, type UsageCoverage,
+} from "./wire/common.ts";
+import { inspectChatRequest, inspectChatResponse, inspectChatStream } from "./wire/openai_chat.ts";
+import { inspectResponsesRequest, inspectResponsesResponse, inspectResponsesStream } from "./wire/openai_responses.ts";
+import { inspectMessagesRequest, inspectMessagesResponse, inspectMessagesStream } from "./wire/anthropic_messages.ts";
+import { inspectGeminiRequest, inspectGeminiResponse, inspectGeminiStream } from "./wire/gemini_generate.ts";
 
 export { PROTOCOL_ROLES, type WireGuide, type WireRow };
-
-function field(emit: Emit, rule: Rule, path: string, value: unknown, shape: Shape, presence: Presence = "required"): boolean {
-  if (presence === "optional" && value === undefined || presence === "ifNonNull" && value == null) return false;
-  const state = value === undefined ? MISSING : shape.test(value) ? MATCH : WRONG;
-  emit(rule, state, path, value, shape);
-  return state === MATCH;
-}
-
-function items(emit: Emit, rule: Rule, path: string, value: unknown, visit: (item: Obj, path: string) => void, presence: Presence = "required"): void {
-  if (!field(emit, rule, path, value, array, presence) || !Array.isArray(value)) return;
-  for (const item of value) {
-    if (isObj(item)) visit(item, `${path}[]`);
-    else field(emit, rule, `${path}[]`, item, object);
-  }
-}
-
-function content(emit: Emit, rule: Rule, path: string, value: unknown, allowedNull = false): void {
-  if (string(value)) { field(emit, rule, path, value, text); return; }
-  if (allowedNull && value === null) { field(emit, rule, path, value, assistantContent); return; }
-  if (!Array.isArray(value)) { field(emit, rule, path, value, textOrParts); return; }
-  items(emit, rule, path, value, (part, key) => {
-    field(emit, rule, `${key}.type`, part.type, text);
-    if (part.type === "text" || part.type === "input_text") field(emit, rule, `${key}.text`, part.text, text);
-    if (part.type === "refusal") field(emit, rule, `${key}.refusal`, part.refusal, text);
-  });
-}
-
-// Protobuf JSON 也接受字段原名（snake_case）。
-function g(body: unknown, camel: string, snake: string): unknown {
-  return isObj(body) ? (Object.hasOwn(body, camel) ? body[camel] : body[snake]) : undefined;
-}
-
-function hasWireBody(body: unknown): boolean {
-  return body !== undefined && !(isObj(body) && typeof body.__omitted_bytes === "number" && Object.keys(body).length === 1);
-}
 
 function inspectRequest(protocol: Protocol, body: unknown, emit: Emit): void {
   if (!hasWireBody(body)) return;
   field(emit, bodyRule, "请求体", body, object);
   if (!isObj(body)) return;
   switch (protocol) {
-    case "openai_chat": {
-      field(emit, chat.model, "model", body.model, text);
-      items(emit, chat.messages, "messages", body.messages, (message, path) => {
-        field(emit, chat.messages, `${path}.role`, message.role, chatRoles);
-        const hasCall = message.role === "assistant" && (Array.isArray(message.tool_calls) || isObj(message.function_call));
-        if (message.content !== undefined || !hasCall) content(emit, chat.messages, `${path}.content`, message.content, message.role === "assistant" || message.role === "function");
-      });
-      if (body.tools != null && !Array.isArray(body.tools)) field(emit, chat.function, "tools", body.tools, array);
-      if (Array.isArray(body.tools)) for (const tool of body.tools) {
-        if (!isObj(tool)) { field(emit, chat.function, "tools[]", tool, object); continue; }
-        if (!string(tool.type)) field(emit, chat.function, "tools[].type", tool.type, text);
-        if (tool.type === "function" && field(emit, chat.function, "tools[type=function].function", tool.function, object)) {
-          field(emit, chat.function, "tools[type=function].function.name", tool.function.name, text);
-          field(emit, chat.function, "tools[type=function].function.parameters", tool.function.parameters, object, "optional");
-        }
-      }
-      const format: unknown = body.response_format?.json_schema;
-      if (body.response_format?.type === "json_schema" && field(emit, chat.format, "response_format.json_schema", format, object) && isObj(format)) {
-        field(emit, chat.format, "response_format.json_schema.name", format.name, text);
-        field(emit, chat.format, "response_format.json_schema.schema", format.schema, object, "optional");
-      }
-      field(emit, chat.search, "web_search_options", body.web_search_options, object, "ifNonNull");
-      field(emit, chat.reasoning, "reasoning_effort", body.reasoning_effort, text, "ifNonNull");
-      field(emit, chat.logprobs, "logprobs", body.logprobs, boolean, "ifNonNull");
-      if (body.top_logprobs != null) {
-        field(emit, chat.logprobs, "top_logprobs", body.top_logprobs, topLogprobs);
-        if (body.logprobs !== true) emit(chat.logprobs, WRONG, "top_logprobs 需要同时设置 logprobs=true");
-      }
-      field(emit, chat.streamRequest, "stream", body.stream, boolean, "ifNonNull");
-      if (field(emit, chat.streamRequest, "stream_options", body.stream_options, object, "ifNonNull")) {
-        field(emit, chat.streamRequest, "stream_options.include_usage", body.stream_options.include_usage, boolean, "optional");
-        if (body.stream !== true) emit(chat.streamRequest, WRONG, "只有 stream=true 才能设置 stream_options");
-      }
-      break;
-    }
-    case "openai_responses": {
-      field(emit, responses.model, "model", body.model, text, "ifNonNull");
-      if (string(body.input)) field(emit, responses.input, "input", body.input, text);
-      else items(emit, responses.input, "input", body.input, (item, path) => {
-        if (item.role !== undefined || item.type === "message") field(emit, responses.input, `${path}.role`, item.role, responsesRoles);
-        if (item.type !== "function_call_output") return;
-        field(emit, responses.callResult, "input[type=function_call_output].call_id", item.call_id, textOrNull, "optional");
-        content(emit, responses.callResult, "input[type=function_call_output].output", item.output);
-      }, "optional");
-      if (body.tools != null && !Array.isArray(body.tools)) field(emit, responses.function, "tools", body.tools, array);
-      if (Array.isArray(body.tools)) for (const tool of body.tools) {
-        if (!isObj(tool)) { field(emit, responses.function, "tools[]", tool, object); continue; }
-        if (!string(tool.type)) field(emit, responses.function, "tools[].type", tool.type, text);
-        if (tool.type === "function") {
-          field(emit, responses.function, "tools[type=function].name", tool.name, text);
-          field(emit, responses.function, "tools[type=function].parameters", tool.parameters, object, "ifNonNull");
-        }
-        if (tool.type === "web_search" || tool.type === "web_search_preview") emit(responses.search, MATCH, `tools 包含 type=${tool.type}`);
-      }
-      const format = body.text?.format;
-      if (format?.type === "json_schema") {
-        field(emit, responses.format, "text.format.name", format.name, text);
-        field(emit, responses.format, "text.format.schema", format.schema, object);
-      }
-      if (field(emit, responses.reasoning, "reasoning", body.reasoning, object, "ifNonNull")) {
-        field(emit, responses.reasoning, "reasoning.effort", body.reasoning.effort, text, "ifNonNull");
-        field(emit, responses.reasoning, "reasoning.summary", body.reasoning.summary, text, "ifNonNull");
-      }
-      field(emit, responses.streamRequest, "stream", body.stream, boolean, "ifNonNull");
-      break;
-    }
-    case "anthropic_messages":
-      field(emit, messages.model, "model", body.model, text);
-      field(emit, messages.tokens, "max_tokens", body.max_tokens, tokens);
-      items(emit, messages.messages, "messages", body.messages, (message, path) => {
-        field(emit, messages.messages, `${path}.role`, message.role, claudeRoles);
-        // 部分 beta system 消息只携带配置，省略 content。
-        if (message.role !== "system" || message.content != null) content(emit, messages.messages, `${path}.content`, message.content);
-      });
-      if (body.system != null) content(emit, messages.messages, "system", body.system);
-      if (body.tools != null && !Array.isArray(body.tools)) field(emit, messages.function, "tools", body.tools, array);
-      if (Array.isArray(body.tools)) for (const tool of body.tools) {
-        if (!isObj(tool)) { field(emit, messages.function, "tools[]", tool, object); continue; }
-        if (tool.type === "custom" || tool.type === undefined) {
-          field(emit, messages.function, "tools[].name", tool.name, text);
-          field(emit, messages.function, "tools[].input_schema", tool.input_schema, object);
-        } else if (string(tool.type) && tool.type.startsWith("web_search_")) {
-          field(emit, messages.search, "tools[type=web_search_*].name", tool.name, searchName);
-        }
-      }
-      if (body.output_config?.format?.type === "json_schema") field(emit, messages.format, "output_config.format.schema", body.output_config.format.schema, object);
-      field(emit, messages.reasoning, "thinking", body.thinking, object, "ifNonNull");
-      field(emit, messages.reasoning, "output_config.effort", body.output_config?.effort, text, "ifNonNull");
-      field(emit, messages.streamRequest, "stream", body.stream, boolean, "ifNonNull");
-      break;
-    case "gemini_generate": {
-      items(emit, google.contents, "contents", body.contents, (item, path) => {
-        field(emit, google.contents, `${path}.role`, item.role, geminiRoles, "ifNonNull");
-        items(emit, google.contents, `${path}.parts`, item.parts, (part, partPath) => field(emit, google.contents, `${partPath}.text`, part.text, text, "ifNonNull"));
-      });
-      if (body.tools != null && !Array.isArray(body.tools)) field(emit, google.function, "tools", body.tools, array);
-      if (Array.isArray(body.tools)) for (const tool of body.tools) {
-        if (!isObj(tool)) { field(emit, google.function, "tools[]", tool, object); continue; }
-        items(emit, google.function, "tools[].functionDeclarations", g(tool, "functionDeclarations", "function_declarations"), (decl, path) => {
-          const schema = g(decl, "parametersJsonSchema", "parameters_json_schema");
-          field(emit, google.function, `${path}.name`, decl.name, text);
-          field(emit, google.function, `${path}.description`, decl.description, text);
-          field(emit, google.function, `${path}.parameters`, decl.parameters, object, "ifNonNull");
-          field(emit, google.function, `${path}.parametersJsonSchema`, schema, jsonSchema, "ifNonNull");
-          if (decl.parameters != null && schema != null) emit(google.function, WRONG, "同一个函数同时声明了 parameters 和 parametersJsonSchema，应只保留其中一种");
-        }, "ifNonNull");
-        field(emit, google.search, "tools[].googleSearch", g(tool, "googleSearch", "google_search"), object, "ifNonNull");
-      }
-      const config = g(body, "generationConfig", "generation_config");
-      const format = g(config, "responseFormat", "response_format");
-      field(emit, google.format, "generationConfig.responseMimeType", g(config, "responseMimeType", "response_mime_type"), text, "ifNonNull");
-      field(emit, google.format, "generationConfig.responseSchema", g(config, "responseSchema", "response_schema"), object, "ifNonNull");
-      field(emit, google.format, "generationConfig.responseJsonSchema", g(config, "responseJsonSchema", "response_json_schema"), jsonSchema, "ifNonNull");
-      if (field(emit, google.format, "generationConfig.responseFormat", format, object, "ifNonNull") && isObj(format) &&
-        field(emit, google.format, "generationConfig.responseFormat.text", format.text, object, "ifNonNull")) {
-        field(emit, google.format, "generationConfig.responseFormat.text.mimeType", g(format.text, "mimeType", "mime_type"), text, "ifNonNull");
-        field(emit, google.format, "generationConfig.responseFormat.text.schema", format.text.schema, jsonSchema, "ifNonNull");
-      }
-      field(emit, google.reasoning, "generationConfig.thinkingConfig", g(config, "thinkingConfig", "thinking_config"), object, "ifNonNull");
-      break;
-    }
+    case "openai_chat": inspectChatRequest(body, emit); break;
+    case "openai_responses": inspectResponsesRequest(body, emit); break;
+    case "anthropic_messages": inspectMessagesRequest(body, emit); break;
+    case "gemini_generate": inspectGeminiRequest(body, emit); break;
   }
 }
 
@@ -185,25 +37,6 @@ export function requestIssues(protocol: Protocol, body: unknown): string[] {
     if (rule.proof && state & DIFF) issues.add(`${rule.path}：${describeField(path, value, shape, state)}`);
   });
   return Array.from(issues);
-}
-
-function header(headers: unknown, key: string): unknown {
-  if (!isObj(headers)) return undefined;
-  if (Object.hasOwn(headers, key)) return headers[key];
-  for (const candidate in headers) if (Object.hasOwn(headers, candidate) && candidate.toLowerCase() === key) return headers[candidate];
-  return undefined;
-}
-
-function httpUrl(value: unknown): URL | undefined {
-  if (typeof value !== "string") return undefined;
-  const url = URL.parse(value);
-  return url?.protocol === "https:" || url?.protocol === "http:" ? url : undefined;
-}
-
-function validMethod(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const method = value.toUpperCase();
-  return /^(GET|POST|HEAD|DELETE|PUT|PATCH|OPTIONS)$/.test(method) ? method : undefined;
 }
 
 const authName = /^(?:x[-_](?:goog[-_])?|proxy[-_])?(?:api[-_]?keys?|keys?|(?:access|auth|refresh|oauth)[-_]?tokens?|tokens?|secrets?|authorization|bearer|credentials?|cookie)$/i;
@@ -244,14 +77,6 @@ export function wireEndpoint(run: ProbeRun, probe?: Probe, turn = 1): string | u
   return `${method} ${url.origin}${url.pathname.split("/").map(redact).join("/")}`;
 }
 
-const mime = (v: unknown): string | undefined => string(v) ? v.split(";", 1)[0]?.trim().toLowerCase() : undefined;
-const mimeValues: Readonly<Record<string, true>> = { "application/json": true, "text/plain": true, "text/html": true, "text/event-stream": true, "application/x-ndjson": true };
-const showMime = (v: unknown): string | undefined => { const type = mime(v); return type && Object.hasOwn(mimeValues, type) ? type : undefined; };
-const jsonMime: Shape = { test: (v) => mime(v) === "application/json", expected: "application/json", show: showMime };
-const sseMime: Shape = { test: (v) => mime(v) === "text/event-stream", expected: "text/event-stream", show: showMime };
-const bearer: Shape = { test: (v) => v === "***" || string(v) && /^Bearer\s+\S+$/i.test(v), expected: "Bearer 鉴权头" };
-const credential: Shape = { test: (v) => string(v) && v.trim().length > 0, expected: "非空鉴权值" };
-
 function inspectHeaders(protocol: Protocol, headers: Obj, url: URL | undefined, emit: Emit): void {
   field(emit, contentType, "Content-Type", header(headers, "content-type"), jsonMime);
   const authorization = header(headers, "authorization");
@@ -273,57 +98,6 @@ function inspectHeaders(protocol: Protocol, headers: Obj, url: URL | undefined, 
   } else field(emit, openaiAuth, "Authorization", authorization, bearer);
 }
 
-function counts(emit: Emit, rule: Rule, usage: unknown, input: string, output: string, total = false, prefix = "usage"): void {
-  if (field(emit, rule, prefix, usage, object) && isObj(usage)) {
-    field(emit, rule, `${prefix}.${input}`, usage[input], tokens);
-    field(emit, rule, `${prefix}.${output}`, usage[output], tokens);
-    if (total) field(emit, rule, `${prefix}.total_tokens`, usage.total_tokens, tokens);
-  }
-}
-
-function inspectError(rule: Rule, body: unknown, emit: Emit, status?: number): void {
-  if (status !== undefined) emit(rule, MATCH, `HTTP ${status}`);
-  if (!isObj(body)) { field(emit, rule, "响应体", body, object); return; }
-  if (rule === messages.error) field(emit, rule, "type", body.type, errorType);
-  if (!field(emit, rule, "error", body.error, object)) return;
-  const error: Obj = body.error;
-  field(emit, rule, "error.message", error.message, text);
-  if (rule === google.error) {
-    field(emit, rule, "error.code", error.code, int);
-    if (status !== undefined && integer(error.code) && error.code !== status) emit(rule, WRONG, `error.code=${error.code}，应与 HTTP ${status} 相同`);
-    field(emit, rule, "error.status", error.status, text);
-    field(emit, rule, "error.details", error.details, array, "optional");
-  } else {
-    field(emit, rule, "error.type", error.type, text);
-    if (rule === messages.error) field(emit, rule, "request_id", body.request_id, textOrNull, "optional");
-    else {
-      field(emit, rule, "error.code", error.code, textOrNull);
-      field(emit, rule, "error.param", error.param, textOrNull);
-    }
-  }
-}
-
-function httpErrorRule(protocol: Protocol, status: number, contentType: unknown, url?: URL): Rule | undefined {
-  if (!integer(status) || status < 400 || status > 599) return;
-  if (protocol === "anthropic_messages") return messages.error;
-  if (protocol === "gemini_generate") return google.error;
-  const path = url?.pathname;
-  if (protocol === "openai_chat" && path && /\/v1\/chat\/completions\/?$/.test(path) &&
-    (status === 400 || status === 401 && mime(contentType) !== "text/plain" || status === 404 || status === 429 || status === 500 || status === 503)) return chatHttpError;
-  if (protocol === "openai_responses" && path && /\/v1\/responses\/?$/.test(path) &&
-    (status === 400 || status === 404 || status === 429 || status === 503)) return responsesHttpError;
-  return undefined;
-}
-
-function inspectHttpError(protocol: Protocol, body: unknown, status: number, contentType: unknown, url: URL | undefined, emit: Emit): boolean {
-  const rule = httpErrorRule(protocol, status, contentType, url);
-  // MIME 已为 JSON，或确实保存了 JSON 容器。空的路由 404 和代理 HTML 不足以确认 API 错误体。
-  if (!rule || body === undefined || !jsonMime.test(contentType) && !isObj(body) && !Array.isArray(body)) return false;
-  inspectError(rule, body, emit, status);
-  if (contentType !== undefined) field(emit, rule, "Content-Type", contentType, jsonMime);
-  return true;
-}
-
 /** HTTP 错误形状只在该 API 状态绑定结构且留有可以检查的响应体时核对。 */
 export function errorIssues(protocol: Protocol, body: unknown, status: number, contentType: unknown, url?: string): string[] {
   const issues = new Set<string>();
@@ -333,403 +107,13 @@ export function errorIssues(protocol: Protocol, body: unknown, status: number, c
   return Array.from(issues);
 }
 
-function citation(emit: Emit, rule: Rule, path: string, mark: Obj): void {
-  field(emit, rule, `${path}.url`, mark.url, text);
-  field(emit, rule, `${path}.title`, mark.title, text);
-  field(emit, rule, `${path}.start_index`, mark.start_index, int);
-  field(emit, rule, `${path}.end_index`, mark.end_index, int);
-}
-
-function chatCall(emit: Emit, rule: Rule, path: string, call: Obj, kind: "function" | "custom", presence: Presence): void {
-  const setting = call[kind];
-  if (field(emit, rule, `${path}.${kind}`, setting, object, presence)) {
-    field(emit, rule, `${path}.${kind}.name`, setting.name, text, presence);
-    const argument = kind === "function" ? "arguments" : "input";
-    field(emit, rule, `${path}.${kind}.${argument}`, setting[argument], text, presence);
+function inspectStream(protocol: Protocol, events: readonly unknown[], ctx: StreamContext, emit: Emit): void {
+  switch (protocol) {
+    case "openai_chat": inspectChatStream(events, ctx, emit); break;
+    case "openai_responses": inspectResponsesStream(events, ctx, emit); break;
+    case "anthropic_messages": inspectMessagesStream(events, ctx, emit); break;
+    case "gemini_generate": inspectGeminiStream(events, ctx, emit); break;
   }
-}
-
-function inspectChat(body: Obj, emit: Emit): void {
-  field(emit, chat.envelope, "object", body.object, chatCompletion);
-  field(emit, chat.envelope, "id", body.id, text);
-  field(emit, chat.envelope, "model", body.model, text);
-  field(emit, chat.envelope, "created", body.created, int);
-  items(emit, chat.envelope, "choices", body.choices, (choice, path) => {
-    field(emit, chat.choice, `${path}.index`, choice.index, int);
-    field(emit, chat.choice, `${path}.finish_reason`, choice.finish_reason, finishReason);
-    if (!field(emit, chat.choice, `${path}.message`, choice.message, object)) return;
-    const msg: Obj = choice.message;
-    field(emit, chat.choice, `${path}.message.role`, msg.role, assistant);
-    field(emit, chat.text, `${path}.message.content`, msg.content, textOrNull);
-    field(emit, chat.refusal, `${path}.message.refusal`, msg.refusal, text, "ifNonNull");
-    if (choice.finish_reason === "length" || choice.finish_reason === "content_filter") emit(chat.refusal, MATCH, `${path}.finish_reason=${choice.finish_reason}`);
-    const callPath = `${path}.message.tool_calls`;
-    if (!Array.isArray(msg.tool_calls) || msg.tool_calls.length || choice.finish_reason === "tool_calls") {
-      items(emit, chat.call, callPath, msg.tool_calls, (call, key) => {
-        field(emit, chat.call, `${key}.id`, call.id, text);
-        if (call.type === "function" || call.type === "custom") chatCall(emit, chat.call, key, call, call.type, "required");
-        else field(emit, chat.call, `${key}.type`, call.type, toolCallTypes);
-      }, choice.finish_reason === "tool_calls" ? "required" : "ifNonNull");
-    }
-    if (choice.finish_reason === "tool_calls" && Array.isArray(msg.tool_calls) && !msg.tool_calls.length) {
-      emit(chat.call, WRONG, "finish_reason=tool_calls，但 choices[].message.tool_calls 为空数组");
-    }
-    if (field(emit, chat.call, `${path}.message.function_call`, msg.function_call, object, choice.finish_reason === "function_call" ? "required" : "ifNonNull")) {
-      field(emit, chat.call, `${path}.message.function_call.name`, msg.function_call.name, text);
-      field(emit, chat.call, `${path}.message.function_call.arguments`, msg.function_call.arguments, text);
-    }
-    const annotations = msg.annotations;
-    if (Array.isArray(annotations)) for (const ann of annotations) {
-      const key = `${path}.message.annotations[]`;
-      if (!isObj(ann)) field(emit, chat.citations, key, ann, object);
-      else if (ann.type === "url_citation" && field(emit, chat.citations, `${key}.url_citation`, ann.url_citation, object)) {
-        citation(emit, chat.citations, `${key}.url_citation`, ann.url_citation);
-      } else if (ann.type !== "url_citation") field(emit, chat.citations, `${key}.type`, ann.type, text);
-    } else field(emit, chat.citations, `${path}.message.annotations`, annotations, array, "ifNonNull");
-  });
-  if (body.usage != null) counts(emit, chat.usage, body.usage, "prompt_tokens", "completion_tokens", true);
-  field(emit, chat.reasoningTokens, "usage.completion_tokens_details.reasoning_tokens", body.usage?.completion_tokens_details?.reasoning_tokens, tokens, "ifNonNull");
-}
-
-function inspectResponses(body: Obj, emit: Emit, failed = false, errorsOnly = false): void {
-  const error: unknown = body.error;
-  if (failed || body.status === "failed" || error != null) {
-    if (field(emit, responses.failed, "error", error, object) && isObj(error)) {
-      field(emit, responses.failed, "error.code", error.code, text);
-      field(emit, responses.failed, "error.message", error.message, text);
-      field(emit, responses.failed, "error.type", error.type, textOrNull, "optional");
-      field(emit, responses.failed, "error.param", error.param, textOrNull, "optional");
-    }
-    return;
-  }
-  if (errorsOnly) return;
-  field(emit, responses.status, "status", body.status, responseStatus, "optional");
-  if (field(emit, responses.status, "incomplete_details", body.incomplete_details, object, "ifNonNull")) {
-    field(emit, responses.status, "incomplete_details.reason", body.incomplete_details.reason, text, "optional");
-  }
-  field(emit, responses.envelope, "object", body.object, responseObject);
-  field(emit, responses.envelope, "id", body.id, text);
-  field(emit, responses.envelope, "model", body.model, text);
-  field(emit, responses.envelope, "created_at", body.created_at, number);
-  items(emit, responses.envelope, "output", body.output, (item, path) => {
-    field(emit, responses.envelope, `${path}.type`, item.type, text);
-    switch (item.type) {
-      case "message":
-        field(emit, responses.message, "output[type=message].id", item.id, text);
-        field(emit, responses.message, "output[type=message].role", item.role, assistant);
-        field(emit, responses.message, "output[type=message].status", item.status, itemStatus);
-        items(emit, responses.message, "output[type=message].content", item.content, (part, key) => {
-          field(emit, responses.message, `${key}.type`, part.type, text);
-          if (part.type === "output_text") {
-            field(emit, responses.text, "output[].content[type=output_text].text", part.text, text);
-            if (Array.isArray(part.annotations)) for (const ann of part.annotations) {
-              const path = "output[].content[type=output_text].annotations[]";
-              if (!isObj(ann)) field(emit, responses.citations, path, ann, object);
-              else if (ann.type === "url_citation") citation(emit, responses.citations, path, ann);
-            } else field(emit, responses.citations, "output[].content[type=output_text].annotations", part.annotations, array, "ifNonNull");
-          } else if (part.type === "refusal") field(emit, responses.refusal, "output[].content[type=refusal].refusal", part.refusal, text);
-        });
-        break;
-      case "function_call":
-        field(emit, responses.call, "output[type=function_call].name", item.name, text);
-        field(emit, responses.call, "output[type=function_call].call_id", item.call_id, text);
-        field(emit, responses.call, "output[type=function_call].arguments", item.arguments, text);
-        field(emit, responses.call, "output[type=function_call].id", item.id, text, "optional");
-        break;
-      case "web_search_call":
-        field(emit, responses.searchCall, "output[type=web_search_call].id", item.id, text);
-        field(emit, responses.searchCall, "output[type=web_search_call].status", item.status, text);
-        field(emit, responses.searchCall, "output[type=web_search_call].action", item.action, object, "optional");
-        break;
-      case "reasoning":
-        field(emit, responses.thoughts, "output[type=reasoning].id", item.id, text);
-        items(emit, responses.thoughts, "output[type=reasoning].summary", item.summary, (part, key) => {
-          field(emit, responses.thoughts, `${key}.type`, part.type, summaryText);
-          field(emit, responses.thoughts, `${key}.text`, part.text, text);
-        });
-        field(emit, responses.thoughts, "output[type=reasoning].encrypted_content", item.encrypted_content, textOrNull, "optional");
-        break;
-    }
-  });
-  if (body.usage != null) counts(emit, responses.usage, body.usage, "input_tokens", "output_tokens", true);
-}
-
-function inspectMessageBlock(block: Obj, path: string, emit: Emit, partial: boolean): void {
-  switch (block.type) {
-    case "text":
-      field(emit, messages.text, `${path}.text`, block.text, text);
-      if (!Array.isArray(block.citations) || block.citations.length) {
-        items(emit, messages.citations, `${path}.citations`, block.citations, (mar, key) => field(emit, messages.citations, `${key}.type`, mar.type, text), "ifNonNull");
-      }
-      break;
-    case "tool_use":
-      field(emit, messages.call, `${path}.id`, block.id, text);
-      field(emit, messages.call, `${path}.name`, block.name, text);
-      field(emit, messages.call, `${path}.input`, block.input, object);
-      break;
-    case "thinking":
-      field(emit, messages.thoughts, `${path}.thinking`, block.thinking, text);
-      field(emit, messages.thoughts, `${path}.signature`, block.signature, text, partial ? "optional" : "required");
-      break;
-    case "redacted_thinking":
-      field(emit, messages.thoughts, `${path}.data`, block.data, text);
-      break;
-    case "web_search_tool_result":
-      field(emit, messages.citations, `${path}.tool_use_id`, block.tool_use_id, text);
-      field(emit, messages.citations, `${path}.content`, block.content, objectOrArray);
-      break;
-  }
-}
-
-function inspectMessage(body: Obj, path: string, emit: Emit, partial: boolean): void {
-  field(emit, messages.envelope, `${path}type`, body.type, claudeMessage);
-  field(emit, messages.envelope, `${path}role`, body.role, assistant);
-  field(emit, messages.envelope, `${path}id`, body.id, text);
-  field(emit, messages.envelope, `${path}model`, body.model, text);
-  items(emit, messages.envelope, `${path}content`, body.content, (block, key) => {
-    field(emit, messages.envelope, `${key}.type`, block.type, text);
-    inspectMessageBlock(block, key, emit, partial);
-  });
-  if (!partial) {
-    field(emit, messages.stop, "stop_reason", body.stop_reason, claudeStop);
-    field(emit, messages.stop, "stop_details", body.stop_details, object, "ifNonNull");
-  }
-  counts(emit, messages.usage, body.usage, "input_tokens", "output_tokens", false, `${path}usage`);
-}
-
-const isBlocked = (value: unknown): boolean => string(value) && !!value && value !== "BLOCK_REASON_UNSPECIFIED";
-const gemFinished = (value: unknown): boolean => string(value) && !!value && value !== "FINISH_REASON_UNSPECIFIED";
-function inspectGemini(body: Obj, emit: Emit, partial: boolean, onCandidate?: (candidate: Obj, finish: unknown, index: number) => void): void {
-  const feedback = g(body, "promptFeedback", "prompt_feedback");
-  const blocked = g(feedback, "blockReason", "block_reason");
-  const usage = g(body, "usageMetadata", "usage_metadata");
-  field(emit, google.candidates, "promptFeedback", feedback, object, "ifNonNull");
-  field(emit, google.candidates, "promptFeedback.blockReason", blocked, text, "ifNonNull");
-  let index = 0;
-  items(emit, google.candidates, "candidates", body.candidates, (candidate, path) => {
-    const finish = g(candidate, "finishReason", "finish_reason");
-    onCandidate?.(candidate, finish, index++);
-    field(emit, google.finish, `${path}.finishReason`, finish, text, "ifNonNull");
-    const content: unknown = candidate.content;
-    if (isObj(content)) {
-      if (!Array.isArray(content.parts)) field(emit, google.text, `${path}.content.parts`, content.parts, array, "ifNonNull");
-      else for (const part of content.parts) {
-        const key = `${path}.content.parts[]`;
-        if (!isObj(part)) { field(emit, google.text, key, part, object); continue; }
-        field(emit, google.text, `${key}.text`, part.text, text, "ifNonNull");
-        const call = g(part, "functionCall", "function_call");
-        if (field(emit, google.call, `${key}.functionCall`, call, object, "ifNonNull") && isObj(call)) {
-          field(emit, google.call, `${key}.functionCall.name`, call.name, text);
-          field(emit, google.call, `${key}.functionCall.args`, call.args, object, "ifNonNull");
-          field(emit, google.call, `${key}.functionCall.id`, call.id, text, "ifNonNull");
-        }
-        field(emit, google.thoughts, `${key}.thought`, part.thought, boolean, "ifNonNull");
-        field(emit, google.thoughts, `${key}.thoughtSignature`, g(part, "thoughtSignature", "thought_signature"), text, "ifNonNull");
-      }
-    } else if (content != null) field(emit, google.text, `${path}.content`, content, object);
-    const grounding = g(candidate, "groundingMetadata", "grounding_metadata");
-    if (field(emit, google.citations, `${path}.groundingMetadata`, grounding, object, "ifNonNull")) {
-      field(emit, google.citations, `${path}.groundingMetadata.groundingChunks`, g(grounding, "groundingChunks", "grounding_chunks"), array, "ifNonNull");
-      field(emit, google.citations, `${path}.groundingMetadata.groundingSupports`, g(grounding, "groundingSupports", "grounding_supports"), array, "ifNonNull");
-    }
-  }, partial || isBlocked(blocked) ? "optional" : "required");
-  if (field(emit, google.usage, "usageMetadata", usage, object, "ifNonNull")) {
-    field(emit, google.usage, "usageMetadata.promptTokenCount", g(usage, "promptTokenCount", "prompt_token_count"), tokens, "ifNonNull");
-    field(emit, google.usage, "usageMetadata.candidatesTokenCount", g(usage, "candidatesTokenCount", "candidates_token_count"), tokens, "ifNonNull");
-    field(emit, google.usage, "usageMetadata.totalTokenCount", g(usage, "totalTokenCount", "total_token_count"), tokens, "ifNonNull");
-  }
-}
-
-const responsesTerminal: Readonly<Record<string, true>> = { "response.completed": true, "response.incomplete": true, "response.failed": true };
-const responsesDelta: Readonly<Record<string, true>> = { "response.output_text.delta": true, "response.refusal.delta": true, "response.function_call_arguments.delta": true };
-const messageDeltaFields: Readonly<Record<string, string>> = {
-  text_delta: "text", input_json_delta: "partial_json", thinking_delta: "thinking", signature_delta: "signature",
-};
-type UsageCoverage = { interrupted: number; unrequested: number; unknown: number };
-
-function inspectStream(protocol: Protocol, events: readonly unknown[], requestBody: unknown, interrupted: boolean, emit: Emit, usageCoverage: UsageCoverage, errorsOnly: boolean): void {
-  const finished = new Map<number, boolean>();
-  let doneCount = 0;
-  let doneAt = -1;
-  let failed = false;
-  let started = 0;
-  let stopped = 0;
-  let stopReason: unknown;
-  let messageDelta = 0;
-  let blocked = false;
-  let terminal = 0;
-  let lastChunk: Obj | undefined;
-  let lastChunkIndex = -1;
-  let badChatFinish: unknown;
-  let nonNullUsage = 0;
-  let usageWithChoices = 0;
-  let usageWithoutChoicesArray = 0;
-  let omittedUsage = 0;
-  const frameRule = protocol === "openai_chat" ? chat.chunk : protocol === "openai_responses" ? responses.event : protocol === "anthropic_messages" ? messages.event : google.chunk;
-  const usageRequested = isObj(requestBody) && requestBody.stream_options?.include_usage === true;
-  for (const [i, event] of events.entries()) {
-    const data = isObj(event) ? event.data : undefined;
-    const eventName = isObj(event) ? event.event : undefined;
-    if (data === "[DONE]") {
-      doneCount++;
-      doneAt = i;
-      if (!errorsOnly && (protocol === "anthropic_messages" || protocol === "gemini_generate")) emit(frameRule, WRONG, "收到未在此协议定义的 [DONE] 数据帧");
-      continue;
-    }
-    const value = string(data) ? decodedJson(data) : undefined;
-    const type = isObj(value) ? value.type : undefined;
-    const error = eventName === "error" || type === "error" || isObj(value) && value.error != null;
-    const failedResponse = protocol === "openai_responses" && type === "response.failed";
-    if (error) failed = true;
-    if (errorsOnly && !error && !failedResponse) continue;
-    if (error) {
-      if (protocol === "anthropic_messages") inspectError(messages.error, value, emit);
-      else if (protocol === "gemini_generate") inspectError(google.error, value, emit);
-      else if (protocol === "openai_responses" && (type === "error" || eventName === "error")) {
-        if (isObj(value)) {
-          field(emit, responses.streamError, "data.type", type, errorType);
-          field(emit, responses.streamError, "data.message", value.message, text);
-          field(emit, responses.streamError, "data.code", value.code, textOrNull);
-          field(emit, responses.streamError, "data.param", value.param, textOrNull);
-          field(emit, responses.streamError, "data.sequence_number", value.sequence_number, int);
-        } else field(emit, responses.streamError, "data", value, object);
-      }
-      // Chat 的 HTTP ErrorResponse 未绑定 SSE 错误帧。
-      if (protocol !== "anthropic_messages" || errorsOnly) continue;
-    }
-    if (!isObj(value)) { field(emit, frameRule, "data", value, object); continue; }
-    if (protocol === "openai_chat") {
-      lastChunk = value;
-      lastChunkIndex = i;
-      if (value.usage != null) {
-        nonNullUsage++;
-        if (!Array.isArray(value.choices)) usageWithoutChoicesArray++;
-        else if (value.choices.length) usageWithChoices++;
-        field(emit, chat.reasoningTokens, "usage.completion_tokens_details.reasoning_tokens", value.usage?.completion_tokens_details?.reasoning_tokens, tokens, "ifNonNull");
-      } else if (value.usage === undefined) omittedUsage++;
-      field(emit, chat.chunk, "data.object", value.object, chatChunk);
-      field(emit, chat.chunk, "data.id", value.id, text);
-      field(emit, chat.chunk, "data.model", value.model, text);
-      field(emit, chat.chunk, "data.created", value.created, int);
-      items(emit, chat.chunk, "data.choices", value.choices, (choice, path) => {
-        const { index, finish_reason: reason, delta } = choice;
-        if (integer(index)) finished.set(index, !!finished.get(index) || finishReason.test(reason));
-        if (reason === "error") failed = true;
-        else if (reason != null && !finishReason.test(reason)) badChatFinish ??= reason;
-        field(emit, chat.chunk, `${path}.index`, index, int);
-        if (!field(emit, chat.chunk, `${path}.delta`, delta, object)) return;
-        field(emit, chat.delta, `${path}.delta.content`, delta.content, text, "ifNonNull");
-        field(emit, chat.delta, `${path}.delta.refusal`, delta.refusal, text, "ifNonNull");
-        items(emit, chat.delta, `${path}.delta.tool_calls`, delta.tool_calls, (call, key) => {
-          field(emit, chat.delta, `${key}.index`, call.index, int);
-          field(emit, chat.delta, `${key}.id`, call.id, text, "optional");
-          chatCall(emit, chat.delta, key, call, call.type === "custom" || isObj(call.custom) ? "custom" : "function", "optional");
-        }, "ifNonNull");
-        if (field(emit, chat.delta, `${path}.delta.function_call`, delta.function_call, object, "ifNonNull")) {
-          field(emit, chat.delta, `${path}.delta.function_call.name`, delta.function_call.name, text, "optional");
-          field(emit, chat.delta, `${path}.delta.function_call.arguments`, delta.function_call.arguments, text, "optional");
-        }
-      });
-    } else if (protocol === "openai_responses") {
-      if (!errorsOnly) {
-        field(emit, responses.event, "data.type", type, text);
-        field(emit, responses.event, "data.sequence_number", value.sequence_number, int);
-        if (eventName !== undefined && eventName !== "message" && eventName !== type) emit(responses.event, WRONG, "SSE event 名与 data.type 不一致");
-      }
-      if (!errorsOnly && string(type) && Object.hasOwn(responsesDelta, type)) field(emit, responses.delta, `${type}.delta`, value.delta, text);
-      if (string(type) && Object.hasOwn(responsesTerminal, type)) {
-        terminal++;
-        if (!errorsOnly) emit(responses.end, MATCH, `收到终止事件 ${type}`);
-        const rule = errorsOnly ? responses.failed : responses.end;
-        if (field(emit, rule, `${type}.response`, value.response, object)) inspectResponses(value.response, emit, failedResponse, errorsOnly);
-      }
-    } else if (protocol === "anthropic_messages") {
-      if (!errorsOnly) {
-        field(emit, messages.event, "data.type", type, text);
-        if (eventName === undefined) emit(messages.event, MISSING, "未出现 SSE event 名，Claude 事件需要显式命名");
-        else if (eventName !== type) emit(messages.event, WRONG, "SSE event 名与 data.type 不一致");
-      }
-      if (error) continue;
-      if (type === "message_start") {
-        if (started || messageDelta || stopped) emit(messages.end, WRONG, "message_start 重复或出现在 message_delta / message_stop 之后");
-        started++;
-        if (field(emit, messages.envelope, "message_start.message", value.message, object)) inspectMessage(value.message, "message_start.message.", emit, true);
-      } else if (type === "message_delta") {
-        if (!started || stopped) emit(messages.end, WRONG, "message_delta 应位于 message_start 与 message_stop 之间");
-        messageDelta++;
-        if (value.delta?.stop_reason != null) stopReason = value.delta.stop_reason;
-        field(emit, messages.stop, "message_delta.delta.stop_details", value.delta?.stop_details, object, "ifNonNull");
-        field(emit, messages.streamUsage, "message_delta.usage.output_tokens", value.usage?.output_tokens, tokens);
-      } else if (type === "message_stop") {
-        if (stopped || !started || !messageDelta) emit(messages.end, WRONG, "message_stop 重复，或此前没有 message_start / message_delta");
-        stopped++;
-      } else if (type === "content_block_start") {
-        field(emit, messages.event, "content_block_start.index", value.index, int);
-        if (field(emit, messages.event, "content_block_start.content_block", value.content_block, object)) {
-          field(emit, messages.event, "content_block_start.content_block.type", value.content_block.type, text);
-          inspectMessageBlock(value.content_block, "content_block_start.content_block", emit, true);
-        }
-      } else if (type === "content_block_delta") {
-        const delta: unknown = value.delta;
-        field(emit, messages.delta, "content_block_delta.index", value.index, int);
-        if (field(emit, messages.delta, "content_block_delta.delta", delta, object) && isObj(delta)) {
-          field(emit, messages.delta, "content_block_delta.delta.type", delta.type, text);
-          if (string(delta.type) && Object.hasOwn(messageDeltaFields, delta.type)) {
-            const key = messageDeltaFields[delta.type]!;
-            field(emit, messages.delta, `content_block_delta.delta.${key}`, delta[key], text);
-          }
-          if (delta.type === "citations_delta") field(emit, messages.citations, "content_block_delta.delta.citation", delta.citation, object);
-        }
-      }
-    } else {
-      field(emit, google.chunk, "data", value, object);
-      blocked ||= isBlocked(g(g(value, "promptFeedback", "prompt_feedback"), "blockReason", "block_reason"));
-      inspectGemini(value, emit, true, (candidate, finish, position) => {
-        // 同一候选跨帧按 index 关联，索引省略时保留数组位置。
-        const index = integer(candidate.index) ? candidate.index : position;
-        finished.set(index, !!finished.get(index) || gemFinished(finish));
-      });
-    }
-  }
-  if (errorsOnly) return;
-  let incomplete = 0;
-  for (const complete of finished.values()) if (!complete) incomplete++;
-  if (protocol === "openai_chat") {
-    const complete = !interrupted && !failed && doneCount === 1 && doneAt === events.length - 1;
-    if (!failed && !interrupted) {
-      field(emit, chat.end, "data.choices[].finish_reason", badChatFinish, finishReason, "optional");
-      emit(chat.end, doneCount === 0 || incomplete ? MISSING : complete ? MATCH : WRONG,
-        `已记录 ${doneCount} 个 [DONE]，${finished.size} 个候选中 ${incomplete} 个没有有效 finish_reason。预期 [DONE] 只出现一次且位于数据末尾`);
-    }
-    if (usageRequested && complete) {
-      const last = lastChunk?.usage;
-      const choices = lastChunk?.choices;
-      const lastHasUsage = last != null && lastChunkIndex === doneAt - 1;
-      const final = !lastHasUsage ? "没有非 null usage" : Array.isArray(choices) && choices.length === 0 ? "有 choices=[]（空数组）" : `的 choices ${display(choices)}`;
-      const summary = `include_usage=true。${nonNullUsage} 个帧的 usage 非 null，其中 ${usageWithChoices} 个同时带有非空 choices${usageWithoutChoicesArray ? `，另有 ${usageWithoutChoicesArray} 个未提供 choices 数组` : ""}。[DONE] 前一帧${final}`;
-      emit(chat.streamUsage, nonNullUsage === 0 ? MISSING : nonNullUsage !== 1 || !lastHasUsage || !Array.isArray(choices) || choices.length > 0 ? WRONG : MATCH, summary);
-      if (lastHasUsage) counts(emit, chat.streamUsage, last, "prompt_tokens", "completion_tokens", true, "末帧 usage");
-      if (omittedUsage) emit(chat.streamUsage, MISSING, `${omittedUsage} 个数据帧没有 usage 键，开启 include_usage 后中间帧应显式给出 null`);
-    } else if (usageRequested) usageCoverage.interrupted++;
-    else if (!hasWireBody(requestBody)) usageCoverage.unknown++;
-    else usageCoverage.unrequested++;
-  } else if (protocol === "openai_responses") {
-    if (!interrupted && !failed && !terminal) emit(responses.end, MISSING, "已保存的数据中没有 response.completed、response.incomplete 或 response.failed 终止事件");
-  } else if (protocol === "anthropic_messages") {
-    if (!interrupted && !failed) {
-      const state = !started || !messageDelta || !stopped ? MISSING : started !== 1 || stopped !== 1 ? WRONG : MATCH;
-      emit(messages.end, state, `message_start ${started} 个，message_delta ${messageDelta} 个，message_stop ${stopped} 个`);
-      if (stopped) field(emit, messages.stop, "message_delta.delta.stop_reason", stopReason, claudeStop);
-    }
-  } else if (!interrupted && !failed) {
-    emit(google.end, blocked || finished.size > 0 && !incomplete ? MATCH : MISSING,
-      `读到 EOF。${finished.size} 个候选中 ${incomplete} 个没有有效 finishReason${blocked ? "。收到 promptFeedback.blockReason 拦截反馈" : ""}`);
-  }
-}
-
-function decodedJson(raw: string): unknown {
-  const parsed = tryJson(raw);
-  return parsed.ok ? parsed.value : raw;
 }
 
 function auxiliary(probe: Probe | undefined, run: ProbeRun, ex: Obj, url: URL | undefined): boolean {
@@ -797,11 +181,13 @@ function inspectExchange(protocol: Protocol, turn: unknown, run: ProbeRun, probe
   const error = isObj(json) && (json.error != null || json.type === "error");
   const nativeFailure = protocol === "openai_responses" && isObj(json) && (json.object === "response" || json.status === "failed" && json.error != null);
   const interrupted = ex.error != null;
+  const streamCtx = (errorsOnly: boolean): StreamContext => ({ interrupted, usageCoverage: coverage.usage, errorsOnly, requestBody });
+
   if (status >= 400) {
     coverage.error++;
     // 辅助端点没有生成端点的 OpenAI 路径绑定。Claude 错误格式覆盖 API，Gemini 引用只覆盖生成。
     const rule = aux && (protocol !== "anthropic_messages" || !error) ? undefined : httpErrorRule(protocol, status, type, url);
-    if (events && !aux) inspectStream(protocol, events, requestBody, interrupted, emit, coverage.usage, true);
+    if (events && !aux) inspectStream(protocol, events, streamCtx(true), emit);
     if (!rule) coverage.unboundError++;
     else if (!inspectHttpError(protocol, json, status, type, url, emit)) coverage.missingErrorBody++;
     return;
@@ -815,14 +201,14 @@ function inspectExchange(protocol: Protocol, turn: unknown, run: ProbeRun, probe
     return;
   }
   if (negative) {
-    if (events) inspectStream(protocol, events, requestBody, interrupted, emit, coverage.usage, true);
-    else if (nativeFailure && isObj(json)) inspectResponses(json, emit, false, true);
+    if (events) inspectStream(protocol, events, streamCtx(true), emit);
+    else if (nativeFailure && isObj(json)) inspectResponsesResponse(json, emit, false, true);
     return;
   }
   if (geminiStreamRoute && url?.searchParams.get("alt") !== "sse" && !sse && !events?.length) {
     if (Array.isArray(json)) {
       coverage.jsonStreams++;
-      items(emit, google.candidates, "流式 JSON 响应", json, (body) => inspectGemini(body, emit, true));
+      items(emit, google.candidates, "流式 JSON 响应", json, (body) => inspectGeminiResponse(body, emit, true));
     }
     return;
   }
@@ -833,7 +219,7 @@ function inspectExchange(protocol: Protocol, turn: unknown, run: ProbeRun, probe
     if (events?.length) {
       coverage.frames++;
       if (interrupted) coverage.interrupted++;
-      inspectStream(protocol, events, requestBody, interrupted, emit, coverage.usage, false);
+      inspectStream(protocol, events, streamCtx(false), emit);
     } else if (protocol === "openai_chat" && isObj(requestBody) && requestBody.stream_options?.include_usage === true) coverage.usage.interrupted++;
     return;
   }
@@ -844,26 +230,10 @@ function inspectExchange(protocol: Protocol, turn: unknown, run: ProbeRun, probe
     field(emit, protocol === "openai_chat" ? chat.envelope : protocol === "openai_responses" ? responses.envelope : protocol === "anthropic_messages" ? messages.envelope : google.candidates, "响应体", json, object);
     return;
   }
-  if (protocol === "openai_chat") inspectChat(json, emit);
-  else if (protocol === "openai_responses") inspectResponses(json, emit);
-  else if (protocol === "anthropic_messages") inspectMessage(json, "", emit, false);
-  else inspectGemini(json, emit, false);
-}
-
-function display(value: unknown): string {
-  if (value === undefined) return "未出现";
-  if (value === null) return "为 null";
-  if (typeof value === "boolean") return `为 ${value}`;
-  if (typeof value === "number") return integer(value) ? "是整数" : "是数字";
-  if (string(value)) return value.length ? "是字符串" : "是空字符串";
-  if (Array.isArray(value)) return `是数组（${value.length} 项）`;
-  return isObj(value) ? "是对象" : "无法读取类型";
-}
-
-function describeField(path: string, value: unknown, shape: Shape | undefined, state: number): string {
-  if (!shape) return path;
-  const show = shape.show?.(value);
-  return `${path}${show === undefined ? ` ${display(value)}` : `=${show}`}${state & DIFF ? `，应为${shape.expected}` : ""}`;
+  if (protocol === "openai_chat") inspectChatResponse(json, emit);
+  else if (protocol === "openai_responses") inspectResponsesResponse(json, emit);
+  else if (protocol === "anthropic_messages") inspectMessagesResponse(json, "", emit, false);
+  else inspectGeminiResponse(json, emit, false);
 }
 
 function zeroReason(rule: Rule, c: Coverage): string {

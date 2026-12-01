@@ -142,8 +142,10 @@ function protocolFigures(routes: CustomerRoute[], casesByProtocol: Map<string, C
     const coreCases = hasLayered ? allCases.filter((c) => (c.layer ?? "core") === "core") : allCases;
     outcomes.push(outcomePlotRow(name, coreCases, hasLayered ? { ...scope, layer: "core" } : scope));
     if (hasLayered) {
+      const edgeCases = allCases.filter((c) => c.layer === "edge");
       const platformCases = allCases.filter((c) => c.layer === "platform");
       const autoCases = allCases.filter((c) => c.layer === "auto");
+      if (edgeCases.length) extraOutcomes.push(outcomePlotRow(`${name} · 边缘特性与严格校验`, edgeCases, { ...scope, layer: "edge" }));
       if (platformCases.length) extraOutcomes.push(outcomePlotRow(`${name} · 1P 平台特性`, platformCases, { ...scope, layer: "platform" }));
       if (autoCases.length) extraOutcomes.push(outcomePlotRow(`${name} · 自动字段探测`, autoCases, { ...scope, layer: "auto" }));
     }
@@ -176,8 +178,9 @@ function protocolFigures(routes: CustomerRoute[], casesByProtocol: Map<string, C
   }
   const outcomeTitle = hasLayered ? "核心协议兼容分布" : "探针结果分布";
   const outcomeNote = hasLayered
-    ? "仅统计通用协议与模型推理兼容用例（不含 1P 平台托管特性与自动字段探测），每个用例只计一次，条形分母包含跳过项。可判定用例包含验证通过、拒绝符合预期和已证实差异三类。Wilson 区间用于衡量样本规模充分度，异构用例请结合分档评级与必过门禁一并判断。"
+    ? "仅统计日常核心协议与业务能力用例（不含边缘严格校验/观测项、1P 平台托管特性与自动字段探测），每个用例只计一次。可判定用例包含验证通过、拒绝符合预期和已证实差异三类。Wilson 区间用于衡量样本规模充分度，异构用例请结合分档评级与必过门禁一并判断。"
     : "每个用例只计一次，条形分母包含跳过项。可判定用例包含验证通过、拒绝符合预期和已证实差异三类。取得生成响应的路由另列前两类在可判定用例中的占比。Wilson 区间用于衡量样本规模充分度，因用例异构且可能共享批次，请结合分档评级与必过门禁一并判断。";
+  const hasEdgeCases = casesByProtocol.size > 0 && [...casesByProtocol.values()].some((xs) => xs.some((c) => c.layer === "edge"));
   const out = [
     figure(outcomeTitle, OUTCOMES, outcomes, [...OUTCOMES.map(([label]) => label), "可判定用例", "符合预期占比", "95% Wilson 区间"],
       outcomeNote, format, "个用例"),
@@ -189,8 +192,14 @@ function protocolFigures(routes: CustomerRoute[], casesByProtocol: Map<string, C
       "每项对应一条具名字段或事件规则。点击色块查看这一组的全部规则，再查看符合或有差异的具体轮次。未取得样本的规则列出触发条件与复测方法。", format, "条规则"),
   ];
   if (extraOutcomes.length) {
-    out.push(figure("附加探测分布（1P 平台特性与自动字段探测，不计入兼容率）", OUTCOMES, extraOutcomes, [...OUTCOMES.map(([label]) => label), "可判定用例", "符合预期占比", "95% Wilson 区间"],
-      "单独展示 1P 平台托管特性与 SDK 自动字段接受度探测结果，避免挤压或拉低核心协议兼容性指标。", format, "个用例"));
+    const extraTitle = hasEdgeCases
+      ? "附加探测分布（边缘特性、1P 平台与自动探测，不计入核心兼容率）"
+      : "附加探测分布（1P 平台特性与自动字段探测，不计入兼容率）";
+    const extraNote = hasEdgeCases
+      ? "单独展示边缘特性/严格校验（Schema 矩阵、超界参数宽进校验等）、1P 平台特性与自动字段探测结果，不拉低核心协议兼容性评级。"
+      : "单独展示 1P 平台托管特性与 SDK 自动字段接受度探测结果，避免挤压或拉低核心协议兼容性指标。";
+    out.push(figure(extraTitle, OUTCOMES, extraOutcomes, [...OUTCOMES.map(([label]) => label), "可判定用例", "符合预期占比", "95% Wilson 区间"],
+      extraNote, format, "个用例"));
   }
   return out;
 }
@@ -222,16 +231,18 @@ function caseMatrix(routes: CustomerRoute[], casesByProtocol: Map<string, CaseEn
 
 export function customerAnalytics(report: CustomerReport, format: Format): string {
   const cases = report.casebook ?? [];
-  const hasLayered = cases.some((c) => c.layer === "platform" || c.layer === "auto");
+  const hasLayered = cases.some((c) => c.layer === "edge" || c.layer === "platform" || c.layer === "auto");
   const executed = cases.filter((c) => !c.skipped).length;
   const coreExecuted = cases.filter((c) => !c.skipped && (c.layer ?? "core") === "core").length;
+  const edgeExecuted = cases.filter((c) => !c.skipped && c.layer === "edge").length;
   const platformExecuted = cases.filter((c) => !c.skipped && c.layer === "platform").length;
   const autoExecuted = cases.filter((c) => !c.skipped && c.layer === "auto").length;
   const statuses = report.routes.reduce((n, r) => n + Object.values(r.metrics?.http ?? {}).reduce((a, b) => a + b, 0), 0);
   const top = hasLayered
     ? [
         { name: "核心兼容用例", details: [valueLink(coreExecuted, reviewHref({ layer: "core", executed: 1 }))] },
-        { name: "1P 平台 / 自动探测", details: [[valueLink(platformExecuted, reviewHref({ layer: "platform", executed: 1 })), valueLink(autoExecuted, reviewHref({ layer: "auto", executed: 1 }))].flat() as Link[] | string] },
+        ...(edgeExecuted > 0 ? [{ name: "边缘特性与严格校验", details: [valueLink(edgeExecuted, reviewHref({ layer: "edge", executed: 1 }))] }] : []),
+        ...(platformExecuted > 0 || autoExecuted > 0 ? [{ name: "1P 平台 / 自动探测", details: [[valueLink(platformExecuted, reviewHref({ layer: "platform", executed: 1 })), valueLink(autoExecuted, reviewHref({ layer: "auto", executed: 1 }))].flat() as Link[] | string] }] : []),
         { name: "HTTP 状态观测", details: [valueLink(statuses, reviewHref({ http: "any" }))] },
         { name: "已证实差异", details: [valueLink(cases.filter((c) => c.verdict === "difference").length, reviewHref({ verdict: "difference" }))] },
       ]

@@ -231,27 +231,34 @@ function agentLink(agent: CustomerReport["agents"][number], cases: Case[], forma
   return evidenceLink(format, `查看 ${runs.length} 个关联用例`, filters);
 }
 
+const LAYER_LABEL = {
+  core: "核心协议",
+  edge: "边缘/校验",
+  platform: "1P 平台",
+  auto: "自动探测",
+} as const;
+
 function clusterSection(report: CustomerReport, format: Format): string {
   const clusters = report.clusters ?? [];
   if (!clusters.length) return "";
   if (format === "md") {
     const rows = clusters.map((c) => {
       const link = evidenceLink("md", `${c.probes.length} 个探针`, { target: c.target, protocol: c.protocol, verdict: "difference", probe: c.probes });
-      return `| ${c.severity} | ${escapeMarkdown(c.target)} | ${escapeMarkdown(PROTO_NAME[c.protocol] ?? c.protocol)} | ${escapeMarkdown(c.feature)}（${escapeMarkdown(c.label)}） | ${escapeMarkdown(c.tier)} | ${c.count} | ${link} |`;
+      return `| ${c.severity} | ${LAYER_LABEL[c.layer ?? "core"]} | ${escapeMarkdown(c.target)} | ${escapeMarkdown(PROTO_NAME[c.protocol] ?? c.protocol)} | ${escapeMarkdown(c.feature)}（${escapeMarkdown(c.label)}） | ${escapeMarkdown(c.tier)} | ${c.count} | ${link} |`;
     });
-    return ["## 已证实差异的根因聚合", "| 等级 | 目标 | 协议 | 能力与类别 | 依据 | 条数 | 相关用例 |", "| --- | --- | --- | --- | --- | --- | --- |", ...rows].join("\n");
+    return ["## 已证实差异的根因聚合", "| 等级 | 分层 | 目标 | 协议 | 能力与类别 | 依据 | 条数 | 相关用例 |", "| --- | --- | --- | --- | --- | --- | --- | --- |", ...rows].join("\n");
   }
   const rows = clusters.map((c) => {
     const link = evidenceLink("html", `${c.probes.length} 个探针`, { target: c.target, protocol: c.protocol, verdict: "difference", probe: c.probes });
-    return `<tr><td><span class="sev ${escapeHtml(c.severity)}">${escapeHtml(c.severity)}</span></td><td>${escapeHtml(c.target)}</td><td>${escapeHtml(PROTO_NAME[c.protocol] ?? c.protocol)}</td><td>${escapeHtml(c.feature)}（${escapeHtml(c.label)}）</td><td>${escapeHtml(c.tier)}</td><td>${c.count}</td><td>${link}</td></tr>`;
+    return `<tr><td><span class="sev ${escapeHtml(c.severity)}">${escapeHtml(c.severity)}</span></td><td>${escapeHtml(LAYER_LABEL[c.layer ?? "core"])}</td><td>${escapeHtml(c.target)}</td><td>${escapeHtml(PROTO_NAME[c.protocol] ?? c.protocol)}</td><td>${escapeHtml(c.feature)}（${escapeHtml(c.label)}）</td><td>${escapeHtml(c.tier)}</td><td>${c.count}</td><td>${link}</td></tr>`;
   }).join("");
-  return `<section><h2>已证实差异的根因聚合</h2><p>按同一目标、协议、严重级和差异类别归并已核实的发现，便于快速定位系统性问题。</p><div class="cc-table-scroll"><table class="plain"><thead><tr><th>等级</th><th>目标</th><th>协议</th><th>能力与类别</th><th>依据</th><th>条数</th><th>相关用例</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+  return `<section><h2>已证实差异的根因聚合</h2><p>按分层、目标、协议、严重级和差异类别归并已核实的发现，优先关注「核心协议」条目，「边缘/校验」多为宽进容错或扩展探测。</p><div class="cc-table-scroll"><table class="plain"><thead><tr><th>等级</th><th>分层</th><th>目标</th><th>协议</th><th>能力与类别</th><th>依据</th><th>条数</th><th>相关用例</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
 function scorecardHtml(report: CustomerReport): string {
   if (!report.routes.length) return "";
   const cases = report.casebook ?? [];
-  const hasLayered = cases.some((c) => c.layer === "platform" || c.layer === "auto");
+  const hasLayered = cases.some((c) => c.layer === "edge" || c.layer === "platform" || c.layer === "auto");
   const multiTarget = new Set(report.routes.map((r) => r.target)).size > 1;
   const casesByRoute = Map.groupBy(cases, (c) => `${c.target}\0${c.protocol}`);
   const executed = report.routes.filter((r) => (r.metrics?.executed ?? 0) > 0);
@@ -261,20 +268,22 @@ function scorecardHtml(report: CustomerReport): string {
     const routeCases = casesByRoute.get(`${route.target}\0${route.protocol}`) ?? [];
     const coreCases = hasLayered ? routeCases.filter((c) => (c.layer ?? "core") === "core") : routeCases;
     const execCore = coreCases.filter((c) => !c.skipped);
-    const coreExec = m?.coreExecuted ?? execCore.length;
+    const verifiableFallback = execCore.filter((c) => c.verdict !== "observation" && c.verdict !== "setup").length;
+    const coreVerifiable = m?.coreVerifiable ?? verifiableFallback;
     const posPass = m?.corePassed ?? execCore.filter((c) => c.verdict === "pass").length;
     const coreExpected = m?.coreExpected ?? execCore.filter((c) => c.verdict === "expected").length;
     const diffs = m?.coreDifferences ?? execCore.filter((c) => c.verdict === "difference").length;
-    const coreOpt = m?.coreOptional ?? execCore.filter((c) => c.verdict === "optional").length;
-    const posScored = posPass + diffs;
+    const coreRejected = m?.coreRejected ?? execCore.filter((c) => c.verdict === "access").length;
+    const edgeDiffs = m?.edgeDifferences ?? routeCases.filter((c) => !c.skipped && c.layer === "edge" && c.verdict === "difference").length;
+    const posScored = m?.corePositiveScored ?? (posPass + diffs);
     const hasGen = coreCases.some((c) => c.generated) || routeCases.some((c) => c.generated);
-    const posRate = posScored > 0 && hasGen ? `${((posPass / posScored) * 100).toFixed(1)}%` : "—";
-    const covRate = coreExec > 0 && hasGen ? `${(((posPass + coreExpected) / coreExec) * 100).toFixed(1)}%` : "—";
+    const posRate = posScored > 0 && hasGen ? `${(((m?.corePositiveRate !== undefined ? m.corePositiveRate : posPass / posScored)) * 100).toFixed(1)}%` : "—";
+    const covRate = coreVerifiable > 0 && hasGen ? `${(((m?.coreCoverageRate !== undefined ? m.coreCoverageRate : (posPass + coreExpected) / coreVerifiable)) * 100).toFixed(1)}%` : "—";
     const s12 = m ? m.coreS1 + m.coreS2 : execCore.filter((c) => c.verdict === "difference" && (c.severity.includes("S1") || c.severity.includes("S2"))).length;
     const lat = m?.latencySamples ? formatDuration(m.p50) : "—";
     const grade = m?.grade ?? (route.access === "接入失败" ? "failed" : route.access === "已收到生成响应" ? (diffs ? "degraded" : "compatible") : "unverified");
     const badge = GRADE_LABEL[grade];
-    const state = grade === "compatible" ? "ok" : grade === "failed" ? "failed" : grade === "limited" ? "warn" : "unknown";
+    const state = grade === "compatible" ? "ok" : grade === "failed" ? "failed" : grade === "limited" ? "warn" : grade === "degraded" ? "info" : "unknown";
     const gateIssues = [...(m?.gateFailed ?? []), ...(m?.gateRejected ?? [])];
     const href = reviewHref(hasLayered ? { target: route.target, protocol: route.protocol, layer: "core" } : { target: route.target, protocol: route.protocol });
     return `<a class="sc-card" data-access="${state}" href="${escapeHtml(href)}">
@@ -282,8 +291,8 @@ function scorecardHtml(report: CustomerReport): string {
       ${multiTarget ? `<div class="sc-target">${escapeHtml(route.target)}</div>` : ""}
       <div class="sc-stats">
         <span>正向通过 <b>${escapeHtml(posRate)}</b>${posScored > 0 && hasGen ? `（${posPass}/${posScored}）` : ""}${coreExpected ? ` · 反向符合 ${coreExpected}` : ""}</span>
-        <span>完成度 <b>${escapeHtml(covRate)}</b>（核心 ${coreExec} 项${coreOpt ? `，含 ${coreOpt} 项未证实/被拒` : ""}）</span>
-        <span>${diffs ? `${diffs} 项差异${s12 ? `（含 ${s12} 项 S1/S2）` : ""}` : "0 项差异"} · P50 ${escapeHtml(lat)}</span>
+        <span>完成度 <b>${escapeHtml(covRate)}</b>（核心可验 ${coreVerifiable} 项${coreRejected ? `，含 ${coreRejected} 项被拒` : ""}）</span>
+        <span>${diffs ? `核心 ${diffs} 项差异${s12 ? `（含 ${s12} 项 S1/S2）` : ""}` : "核心 0 项差异"}${edgeDiffs ? ` · 边缘/校验差异 ${edgeDiffs}` : ""} · P50 ${escapeHtml(lat)}</span>
         ${gateIssues.length ? `<div class="sc-gate">必过门禁未过：${escapeHtml(gateIssues.join("、"))}</div>` : ""}
       </div>
     </a>`;
@@ -329,10 +338,12 @@ export const customerCss = `
 .customer-scorecard .sc-card:hover{border-color:var(--accent,currentColor)}
 .customer-scorecard .sc-card[data-access=failed]{border-inline-start:3px solid #c03329}
 .customer-scorecard .sc-card[data-access=warn]{border-inline-start:3px solid #c78333}
+.customer-scorecard .sc-card[data-access=info]{border-inline-start:3px solid #2b6b8f}
 .customer-scorecard .sc-card[data-access=ok]{border-inline-start:3px solid #337558}
 .customer-scorecard .sc-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem}
 .customer-scorecard .sc-badge{font-size:.78rem;padding:.1rem .45rem;border-radius:999px;border:1px solid var(--line,#a0a0a0)}
 .customer-scorecard .sc-badge[data-access=ok]{color:#2b7a4b;border-color:#337558}
+.customer-scorecard .sc-badge[data-access=info]{color:#235877;border-color:#2b6b8f}
 .customer-scorecard .sc-badge[data-access=warn]{color:#b46218;border-color:#c78333}
 .customer-scorecard .sc-badge[data-access=failed]{color:#c03329;border-color:#c03329}
 .customer-scorecard .sc-target,.customer-scorecard .sc-stats,.customer-untested{font-size:.86rem;opacity:.85}
@@ -396,7 +407,7 @@ export function customerMarkdown(report: CustomerReport): string {
 /** Pure standard Markdown summary without base64 SVG or giant collapsible sections, safe for GitHub / Notion / Feishu. */
 export function customerSummaryMarkdown(report: CustomerReport): string {
   const cases = report.casebook ?? [];
-  const hasLayered = cases.some((c) => c.layer === "platform" || c.layer === "auto");
+  const hasLayered = cases.some((c) => c.layer === "edge" || c.layer === "platform" || c.layer === "auto");
   const casesByRoute = Map.groupBy(cases, (c) => `${c.target}\0${c.protocol}`);
   const out: string[] = [
     "# 网关兼容性评估摘要",
@@ -413,24 +424,26 @@ export function customerSummaryMarkdown(report: CustomerReport): string {
       const routeCases = casesByRoute.get(`${route.target}\0${route.protocol}`) ?? [];
       const coreCases = hasLayered ? routeCases.filter((c) => (c.layer ?? "core") === "core") : routeCases;
       const executedCore = coreCases.filter((c) => !c.skipped);
-      const coreExec = m?.coreExecuted ?? executedCore.length;
+      const coreVerifiable = m?.coreVerifiable ?? executedCore.filter((c) => c.verdict !== "observation" && c.verdict !== "setup").length;
       const posPass = m?.corePassed ?? executedCore.filter((c) => c.verdict === "pass").length;
       const expectedCore = m?.coreExpected ?? executedCore.filter((c) => c.verdict === "expected").length;
       const diffCore = m?.coreDifferences ?? executedCore.filter((c) => c.verdict === "difference").length;
-      const optCore = m?.coreOptional ?? executedCore.filter((c) => c.verdict === "optional").length;
-      const posScored = posPass + diffCore;
+      const rejectedCore = m?.coreRejected ?? executedCore.filter((c) => c.verdict === "access").length;
+      const edgeDiffs = m?.edgeDifferences ?? routeCases.filter((c) => !c.skipped && c.layer === "edge" && c.verdict === "difference").length;
+      const posScored = m?.corePositiveScored ?? (posPass + diffCore);
       const hasGen = executedCore.some((c) => c.generated) || routeCases.some((c) => c.generated);
-      const posRate = posScored > 0 && hasGen ? `${((posPass / posScored) * 100).toFixed(1)}%` : "—";
-      const covRate = coreExec > 0 && hasGen ? `${(((posPass + expectedCore) / coreExec) * 100).toFixed(1)}%` : "—";
+      const posRate = posScored > 0 && hasGen ? `${(((m?.corePositiveRate !== undefined ? m.corePositiveRate : posPass / posScored)) * 100).toFixed(1)}%` : "—";
+      const covRate = coreVerifiable > 0 && hasGen ? `${(((m?.coreCoverageRate !== undefined ? m.coreCoverageRate : (posPass + expectedCore) / coreVerifiable)) * 100).toFixed(1)}%` : "—";
       const grade = m ? GRADE_LABEL[m.grade] : route.access;
       const lat = m?.latencySamples ? `${formatDuration(m.p50)} / ${formatDuration(m.p95)}` : "—";
-      const extraCount = routeCases.filter((c) => !c.skipped && (c.layer === "platform" || c.layer === "auto")).length;
-      return `| ${escapeMarkdown(route.target)} | ${escapeMarkdown(route.name)} | ${escapeMarkdown(grade)} | ${coreExec} | ${posPass} | ${expectedCore} | ${diffCore} | ${optCore} | ${posRate} | ${covRate} | ${lat} | ${extraCount} |`;
+      const extraCount = routeCases.filter((c) => !c.skipped && (c.layer === "edge" || c.layer === "platform" || c.layer === "auto")).length;
+      const extraText = edgeDiffs > 0 ? `${extraCount}（差异 ${edgeDiffs}）` : String(extraCount);
+      return `| ${escapeMarkdown(route.target)} | ${escapeMarkdown(route.name)} | ${escapeMarkdown(grade)} | ${coreVerifiable} | ${posPass} | ${expectedCore} | ${diffCore} | ${rejectedCore} | ${posRate} | ${covRate} | ${lat} | ${extraText} |`;
     });
     out.push(
       "## 核心协议兼容性汇总",
       [
-        "| 目标 | 协议 | 综合评级 | 核心用例 | 正向通过 | 反向符合 | 已证实差异 | 未证实/可选 | 正向通过率 | 核心完成度 | P50 / P95 | 1P 平台/自动探测 |",
+        "| 目标 | 协议 | 综合评级 | 核心可验 | 正向通过 | 反向符合 | 核心差异 | 核心被拒 | 正向通过率 | 核心完成度 | P50 / P95 | 边缘/平台/自动 |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ...routeRows,
       ].join("\n"),
@@ -469,12 +482,12 @@ export function customerSummaryMarkdown(report: CustomerReport): string {
 
   if (report.clusters?.length) {
     const rows = report.clusters.map((c) =>
-      `| ${c.severity} | ${escapeMarkdown(c.target)} | ${escapeMarkdown(PROTO_NAME[c.protocol] ?? c.protocol)} | ${escapeMarkdown(c.feature)}（${escapeMarkdown(c.label)}） | ${escapeMarkdown(c.tier)} | ${c.count} | ${escapeMarkdown(c.probes.slice(0, 5).join(", ") + (c.probes.length > 5 ? ` 等 ${c.probes.length} 项` : ""))} |`);
+      `| ${c.severity} | ${LAYER_LABEL[c.layer ?? "core"]} | ${escapeMarkdown(c.target)} | ${escapeMarkdown(PROTO_NAME[c.protocol] ?? c.protocol)} | ${escapeMarkdown(c.feature)}（${escapeMarkdown(c.label)}） | ${escapeMarkdown(c.tier)} | ${c.count} | ${escapeMarkdown(c.probes.slice(0, 5).join(", ") + (c.probes.length > 5 ? ` 等 ${c.probes.length} 项` : ""))} |`);
     out.push(
       "## 已证实差异的根因聚合",
       [
-        "| 等级 | 目标 | 协议 | 能力与类别 | 依据 | 条数 | 代表探针 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| 等级 | 分层 | 目标 | 协议 | 能力与类别 | 依据 | 条数 | 代表探针 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
         ...rows,
       ].join("\n"),
     );

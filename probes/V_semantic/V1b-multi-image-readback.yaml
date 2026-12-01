@@ -8,7 +8,7 @@ oracle: [shape, baseline_diff]
 cost: low
 mock_script: multi_image_colors
 request:
-  max_tokens: 60
+  max_tokens: 512
   temperature: 0
   messages:
     - role: user

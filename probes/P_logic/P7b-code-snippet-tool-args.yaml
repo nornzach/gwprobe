@@ -9,7 +9,7 @@ cost: low
 mock_script: code_snippet_tool
 request:
   stream: true
-  max_tokens: 400
+  max_tokens: 1024
   temperature: 0
   messages:
     - role: user

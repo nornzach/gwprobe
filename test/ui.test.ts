@@ -317,8 +317,12 @@ test("stored reports gate compatibility on generation and keep expected rejectio
   }
 });
 
-test("ui app.js, ui_utils.js, and ui_targets.js pass syntax check and are served cleanly", async () => {
-  for (const name of ["app.js", "ui_utils.js", "ui_targets.js"]) {
+test("ui static JS modules pass syntax check, have valid ES imports, and are served cleanly", async () => {
+  const modules = ["app.js", "ui_utils.js", "ui_targets.js", "ui_run.js", "ui_results.js", "ui_drawer.js"];
+  const exportsByFile = new Map<string, Set<string>>();
+  const sourceByFile = new Map<string, string>();
+
+  for (const name of modules) {
     const filePath = fileURLToPath(new URL(`../src/ui/${name}`, import.meta.url));
     execFileSync(process.execPath, ["--check", filePath], { stdio: "pipe" });
     const r = await fetch(`${ui.url}/${name}`);
@@ -328,6 +332,40 @@ test("ui app.js, ui_utils.js, and ui_targets.js pass syntax check and are served
     const body = await r.text();
     assert.equal(body, readFileSync(filePath, "utf8"));
     assert.ok(body.length > 0);
+    sourceByFile.set(name, body);
+
+    const ex = new Set<string>();
+    for (const m of body.matchAll(/export\s+(?:async\s+)?(?:function|const|let|var)\s+([A-Za-z_$][\w$]*)/g)) ex.add(m[1]!);
+    for (const m of body.matchAll(/export\s*\{([^}]+)\}/g)) {
+      for (const spec of m[1]!.split(",")) {
+        const alias = spec.trim().split(/\s+as\s+/).at(-1)?.trim();
+        if (alias) ex.add(alias);
+      }
+    }
+    exportsByFile.set(name, ex);
+  }
+
+  for (const [name, body] of sourceByFile) {
+    const imported = new Set<string>();
+    for (const m of body.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']\.\/([^"']+)["']/g)) {
+      const target = m[2]!;
+      const targetExports = exportsByFile.get(target);
+      assert.ok(targetExports, `${name} imports unknown module ${target}`);
+      for (const spec of m[1]!.split(",")) {
+        const clean = spec.trim();
+        if (!clean) continue;
+        const [orig, alias] = clean.split(/\s+as\s+/).map((x) => x.trim());
+        assert.ok(targetExports.has(orig!), `${name} imports missing symbol "${orig}" from ${target}`);
+        imported.add(alias || orig!);
+      }
+    }
+    if (name !== "ui_utils.js") {
+      for (const fn of ["safeUrl", "safePath"]) {
+        if (new RegExp(`\\b${fn}\\s*\\(`).test(body)) {
+          assert.ok(imported.has(fn), `${name} calls ${fn}() without importing it from ui_utils.js`);
+        }
+      }
+    }
   }
 });
 

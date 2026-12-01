@@ -28,9 +28,21 @@ for (const name of readdirSync(dir).sort()) {
     const proto = PROTO(r.path);
     if (!proto) continue;
     const headers = Object.fromEntries(Object.entries(r.request_headers).filter(([k, v]) => v !== "***" && !/^(host|content-length|connection|accept-encoding|x-stainless-|content-type|accept$)/i.test(k)));
+    const ua = headers["user-agent"] || headers["User-Agent"] || "";
+    const uaVer = typeof ua === "string" ? /(?:^|\s)[a-z0-9_-]+\/([0-9]+\.[0-9]+\.[0-9]+(?:-[^\s]+)?)/i.exec(ua)?.[1] : undefined;
+    const clientVersion = meta?.version ?? uaVer;
+    const sourceModel = meta?.model ?? (typeof r.request_body.model === "string" ? r.request_body.model : undefined);
     const turns = Array.isArray(r.request_body.messages) ? r.request_body.messages.length : Array.isArray(r.request_body.input) ? r.request_body.input.length : Array.isArray(r.request_body.contents) ? r.request_body.contents.length : 0;
     const id = `KR-${agent}-${scenario}-${pos}`;
     const isStream = !!r.request_body.stream || /streamGenerateContent/.test(r.path ?? "");
+    const captureLines = [
+      `  client: ${JSON.stringify(agent)}`,
+      ...(clientVersion ? [`  client_version: ${JSON.stringify(String(clientVersion))}`] : []),
+      ...(capturedAt !== "unknown" ? [`  captured_at: ${JSON.stringify(capturedAt)}`] : []),
+      ...(sourceModel ? [`  source_model: ${JSON.stringify(sourceModel)}`] : []),
+      `  scenario: ${JSON.stringify(scenario)}`,
+      `  position: ${JSON.stringify(pos)}`,
+    ].join("\n");
     const yaml = `id: ${id}
 group: KR 真实流量回放
 title: ${agent} 的真实请求回放（${scenario}，${pos === "first" ? "首个请求" : `带 ${turns} 条历史的最后一个请求`}）
@@ -42,6 +54,8 @@ protocols: [${proto}]
 oracle: [shape, baseline_diff]
 cost: low
 mock_script: text_only
+capture:
+${captureLines}
 raw:
   protocol: ${proto}
   path: ${JSON.stringify(r.path)}

@@ -13,6 +13,7 @@ import { ADAPTERS } from "../src/protocols/index.ts";
 import { startMock } from "../src/mock/server.ts";
 import { discoverPacks } from "../src/packs.ts";
 import { findPreset, matchPreset } from "../src/presets.ts";
+import { probeLayer } from "../src/probe_policy.ts";
 import { attribute, loadProfiles, profileFromFeatures } from "../src/profiles.ts";
 import { renderHtml, renderMarkdown, type ReportData } from "../src/report.ts";
 import { collectFeatures, enrichFeatures, normalizeMessage, type FeatureVector } from "../src/signals.ts";
@@ -191,15 +192,20 @@ test("insights, presets & report rendering: clusters findings cleanly and render
 test("compatibility presets cover full round trips, platform separation, field acceptance, and high-cost checks at the chosen scope", () => {
   const catalog = loadProbes("probes", discoverPacks(["packs"]));
   const regular = matchPreset("compatibility", catalog);
+  const compatFull = matchPreset("compatibility-full", catalog);
   for (const protocol of PROTOCOLS) {
     const ids = new Set(regular.filter((p) => p.protocols.includes(protocol) && !p.mock_only).map((p) => p.id));
     for (const id of ["A1-single-tool-roundtrip", "D1-stream-tool-call", "E4-json-schema-output", "F1-invalid-key", "G3-parallel-reverse-results"]) {
       assert.ok(ids.has(id), `${id} is missing for ${protocol}`);
     }
   }
-  assert.ok(!regular.some((p) => p.pack === "auto" || p.pack === "identity" || p.cost === "high" || p.limit || p.scope === "platform" || p.mock_only || /^(?:K-|KR-)/.test(p.id)));
+  assert.ok(regular.every((p) => probeLayer(p) === "core" && !p.mock_only && !/^(?:K-|KR-)/.test(p.id)));
+  assert.ok(regular.some((p) => p.id === "P12-cache-control-effective"));
+  assert.ok(regular.some((p) => p.id === "E4b-json-schema-nested-nullable"));
+  assert.ok(!compatFull.some((p) => p.pack === "auto" || p.pack === "identity" || p.cost === "high" || p.limit || p.scope === "platform" || p.mock_only || /^(?:K-|KR-)/.test(p.id)));
   for (const platformId of ["T1-web-search-stream", "CAP-ant-computer-use", "CAP-ant-code-execution", "CAP-oai-code-interpreter", "CAP-gem-google-maps"]) {
     assert.ok(!regular.some((p) => p.id === platformId), `${platformId} must not be in compatibility preset`);
+    assert.ok(!compatFull.some((p) => p.id === platformId), `${platformId} must not be in compatibility-full preset`);
   }
 
   const agentCursor = matchPreset("agent:cursor", catalog);
@@ -225,7 +231,7 @@ test("compatibility presets cover full round trips, platform separation, field a
     "P1b-stop-multi-valid", "P1c-stop-over-limit",
     "E4b-json-schema-nested-nullable", "E1b-strict-missing-required",
   ]) {
-    assert.ok(regular.some((p) => p.id === boundId), `${boundId} is missing from compatibility preset`);
+    assert.ok(compatFull.some((p) => p.id === boundId), `${boundId} is missing from compatibility-full preset`);
   }
 
   const platform = matchPreset("platform", catalog);
@@ -356,6 +362,73 @@ test("scoring prevents 400-heavy gateways from inflating rate, enforces S1/gate 
   assert.equal(readiness.find((a) => a.agent === "Codex CLI")?.tested_probes, 1);
   assert.equal(readiness.find((a) => a.agent === "opencode")?.status, "untested");
   assert.ok(q);
+});
+
+test("edge/observation probes never downgrade core compatibility grade, while core failures/differences distinguish degraded vs limited", () => {
+  const protocol = "openai_chat";
+  const b = { model: "test", messages: [{ role: "user", content: "hello" }] };
+  const ok = { choices: [{ message: { role: "assistant", content: "OK" }, index: 0, finish_reason: "stop" }] };
+  const def = (id: string, opts: Partial<Probe> = {}): Probe => ({ id, group: "test", title: id, protocols: [protocol], cost: "low", oracle: ["shape"], request: { messages: [] }, ...opts });
+  const makeRun = (id: string, sent: Obj, status: number, json: Obj): ProbeRun => ({
+    probe_id: id, target: "gw", model: "test", protocol, run_id: `${id}-${protocol}`, sent_bodies: [sent], notes: [],
+    turns: [{ exchange: { url: "https://example.test/v1/chat/completions", request_headers: {}, request_body: sent, status, headers: { "content-type": "application/json" }, json, raw: "", latency_ms: 5, ttfb_ms: 2 }, ir: ADAPTERS[protocol].parse(status, json) }],
+  });
+
+  // 1) All core pass + edge lenient 200 (E1-*, R3-*) + observation (SM-*, P6-*) -> grade stays "compatible"
+  const coreProbes = [
+    def("F1-invalid-key", { auth: "invalid", oracle: ["should_fail"], expect: { ok: false, status: [401] } }),
+    ...Array.from({ length: 5 }, (_, i) => def(`core-ok-${i}`, { expect: { ok: true, text_matches: ["OK"] } })),
+  ];
+  const edgeProbes = [
+    def("E1-strict-root-anyof", { oracle: ["should_fail"], expect: { ok: false, status: [400, 422] } }),
+    def("R3-effort-bogus", { oracle: ["should_fail"], expect: { ok: false, status: [400, 422] } }),
+    ...Array.from({ length: 10 }, (_, i) => def(`SM-kw-${i}`, { classify: "schema" })),
+    ...Array.from({ length: 10 }, (_, i) => def(`P6-tool-name-${i}`, { classify: "tool_name" })),
+  ];
+  const err401 = { error: { type: "authentication_error", message: "invalid key", code: "invalid_api_key", param: null } };
+  const cleanRuns: ProbeRun[] = [
+    makeRun("F1-invalid-key", b, 401, err401),
+    ...Array.from({ length: 5 }, (_, i) => makeRun(`core-ok-${i}`, b, 200, ok)),
+    makeRun("E1-strict-root-anyof", { ...b, response_format: { type: "json_schema", json_schema: { name: "bad", strict: true, schema: { anyOf: [{ type: "string" }] } } } }, 200, ok),
+    makeRun("R3-effort-bogus", { ...b, reasoning_effort: "bogus" }, 200, ok),
+    ...Array.from({ length: 10 }, (_, i) => makeRun(`SM-kw-${i}`, b, 200, ok)),
+    ...Array.from({ length: 10 }, (_, i) => makeRun(`P6-tool-name-${i}`, b, 200, ok)),
+  ];
+  const [cleanEdgeStats] = buildTargetStats({ started: "", finished: "", targets: ["gw"], probes: [...coreProbes, ...edgeProbes], runs: cleanRuns, fingerprints: {}, findings: [] });
+  assert.equal(cleanEdgeStats.edge_differences, 2);
+  assert.equal(cleanEdgeStats.core_differences, 0);
+  assert.equal(cleanEdgeStats.core_rejected, 0);
+  assert.equal(cleanEdgeStats.grade, "compatible");
+  assert.equal(cleanEdgeStats.layer_counts.edge, 22);
+  assert.equal(cleanEdgeStats.layer_counts.core, 6);
+
+  // 2) Core functional difference (B2-parallel-false, non-gate S2) with passing gates -> "degraded"
+  const b2Probe = def("B2-parallel-false", { expect: { ok: true, tool_calls_min: 1, tool_calls_max: 1 } });
+  const twoCalls = {
+    choices: [{
+      index: 0, finish_reason: "tool_calls",
+      message: {
+        role: "assistant", content: null,
+        tool_calls: [
+          { id: "call_1", type: "function", function: { name: "a", arguments: "{}" } },
+          { id: "call_2", type: "function", function: { name: "b", arguments: "{}" } },
+        ],
+      },
+    }],
+  };
+  const b2Req = { ...b, parallel_tool_calls: false, tools: [{ type: "function", function: { name: "a", parameters: { type: "object", properties: {} } } }] };
+  const b2Run = makeRun("B2-parallel-false", b2Req, 200, twoCalls);
+  const [degradedStats] = buildTargetStats({ started: "", finished: "", targets: ["gw"], probes: [...coreProbes, ...edgeProbes, b2Probe], runs: [...cleanRuns, b2Run], fingerprints: {}, findings: [] });
+  assert.equal(degradedStats.core_differences, 1);
+  assert.equal(degradedStats.grade, "degraded");
+
+  // 3) Core majority failure (core_pass_rate < 0.5) -> "limited"
+  const jsonReq = { ...b, response_format: { type: "json_object" } };
+  const extraCore = Array.from({ length: 7 }, (_, i) => def(`core-fail-${i}`, { expect: { ok: true, json_text: true } }));
+  const extraRuns = Array.from({ length: 7 }, (_, i) => makeRun(`core-fail-${i}`, jsonReq, 200, ok));
+  const [limitedStats] = buildTargetStats({ started: "", finished: "", targets: ["gw"], probes: [...coreProbes, ...extraCore], runs: [...cleanRuns.slice(0, 6), ...extraRuns], fingerprints: {}, findings: [] });
+  assert.ok(limitedStats.core_pass_rate < 0.5, `expected core_pass_rate < 0.5, got ${limitedStats.core_pass_rate}`);
+  assert.equal(limitedStats.grade, "limited");
 });
 
 test("twinChecks tolerates minor surface text drift while still catching truncation/missing text", () => {

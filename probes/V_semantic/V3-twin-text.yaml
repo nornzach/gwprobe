@@ -12,7 +12,7 @@ cost: low
 twin: true
 mock_script: echo_pong
 request:
-  max_tokens: 30
+  max_tokens: 512
   temperature: 0
   stream: true
   messages:

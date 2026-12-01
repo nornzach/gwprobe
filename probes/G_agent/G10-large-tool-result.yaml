@@ -8,7 +8,7 @@ oracle: [shape, baseline_diff]
 cost: low
 mock_script: large_tool_result
 request:
-  max_tokens: 200
+  max_tokens: 1024
   temperature: 0
   messages:
     - role: user

@@ -100,8 +100,8 @@ The `JOURNAL_ONLY` and `MOCK_LIMITED` sets in `test/recall.slow.ts` list what ea
 ## Honesty about evidence
 
 - **Nothing unmeasured is presented as a conclusion.** Rules taken from vendor docs and never checked against the real service are `verified: false` (shown as ◌); `profile-from-run` against a real service turns them into measured rules (✔).
-- **OpenRouter and sub2api have no measured profile yet**, only a few response-feature rules (mostly weak). The defects their issue trackers expose are in the recall fault catalog, but have not been run against the real services.
-- The **measured profiles in this repo cover DeepSeek and three gateways only** (`profiles/measured/`). Profiles for Anthropic first-party / Bedrock / Vertex / Azure / OpenAI / Gemini are documentation hypotheses. If you have access to those services, running the probes and contributing measured profiles is the most valuable contribution.
+- **OpenRouter has no measured profile yet**, only a few response-feature rules (mostly weak). The defects its issue tracker exposes are in the recall fault catalog, but have not been run against the real service.
+- The **measured profiles in this repo cover DeepSeek and four gateways** (`profiles/measured/`: offline measured runs for DeepSeek direct + LiteLLM / CLIProxyAPI / new-api are in `examples/results/`, plus a hand-curated single-instance measured profile for `gateway-sub2api`). Profiles for Anthropic first-party / Bedrock / Vertex / Azure / OpenAI / Gemini are documentation hypotheses. If you have access to those services, running the probes and contributing measured profiles is the most valuable contribution.
 - "Semantic probes" (with a checkable expectation) and "acceptance probes" (the field is accepted / forwarded, nothing more) are counted separately in `gwprobe coverage`.
 - Header fingerprints change between gateway versions, and `spec-diff` matches by name, so it overestimates coverage.
 

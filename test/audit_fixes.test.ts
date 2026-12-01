@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { attachToWire } from "../src/attachments.ts";
+import { loadProbes } from "../src/config.ts";
 import { diffReports } from "../src/diff.ts";
 import { send } from "../src/executor.ts";
-import { confirmedFindings, evaluateFailGate } from "../src/insights.ts";
+import { classifyEvidenceTier, confirmedFindings, evaluateFailGate, buildAgentReadiness, clusterFindings } from "../src/insights.ts";
+import { buildCustomerReport } from "../src/customer_report.ts";
 import { validate } from "../src/jsonschema.ts";
 import { searchLimit } from "../src/limits.ts";
 import { autoThinkingLength, registerScript, SCRIPTS } from "../src/mock/scripts.ts";
@@ -20,7 +22,7 @@ import { writeReport, type ReportData } from "../src/report.ts";
 import { collectFeatures, extractSignals, registerSignalExtractor } from "../src/signals.ts";
 import { SseParser } from "../src/sse.ts";
 import { checkModelSpoofing } from "../src/suite.ts";
-import type { Probe, ProbeRun, ResponseIR } from "../src/types.ts";
+import type { Finding, Probe, ProbeRun, ResponseIR } from "../src/types.ts";
 import { requestIssues } from "../src/wire_contracts.ts";
 
 test("validateRequest rejects invalid message roles on Chat, Anthropic, and Responses", () => {
@@ -448,4 +450,267 @@ test("writeReport generates meta.json index and PluginApi hooks (script, signal,
   const plugRun: ProbeRun = { run_id: "r1", probe_id: "PLUG-TEST", target: "gw", protocol: "openai_chat", model: "m", turns: [], sent_bodies: [], notes: [] };
   assert.ok(extractSignals(plugProbe, plugRun).some((s) => s.id === "plug.custom" && s.value === "yes"));
   assert.ok(evaluate(plugProbe, plugRun).some((f) => f.message === "plugin check fired"));
+});
+
+test("structured Finding.code drives assessment and evidence tier regardless of message wording, while legacy findings fall back", () => {
+  const q = "openai_chat" as const;
+  const req = { model: "m", messages: [{ role: "user", content: "hi" }] };
+  const baseIr: ResponseIR = {
+    protocol: q, status: 200, ok: true, text: "OK", reasoning_present: false, reasoning_chars: 0,
+    tool_calls: [], server_tools: [], citations: 0, finish: "stop", finish_raw: "stop",
+    usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 10 },
+    metrics: { input: 3, output: 2 },
+  };
+  const run: ProbeRun = {
+    run_id: "r1", probe_id: "P-code", target: "gw", protocol: q, model: "m",
+    sent_bodies: [req], notes: [],
+    turns: [{
+      exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: req, status: 400, headers: {}, raw: "", json: { error: { type: "invalid_request_error", message: "bad", code: null, param: null } }, latency_ms: 1, ttfb_ms: 1 },
+      ir: { ...baseIr, status: 400, ok: false, error: { envelope: "openai", type: "invalid_request_error", message: "bad" } },
+    }],
+  };
+  const probe: Probe = { id: "P-code", group: "G", title: "code", protocols: [q], oracle: ["shape", "baseline_diff"], cost: "low", request: { messages: [{ role: "user", content: "hi" }] }, expect: { ok: true } };
+
+  // 1) BASELINE_REJECT_FLIP with unrelated message still produces baseline_diff observation & effective finding
+  const rejectFlip: Finding = {
+    probe_id: "P-code", target: "gw", protocol: q, label: "REJECT_FLIP", severity: "S2",
+    code: "BASELINE_REJECT_FLIP", evidence_tier: "baseline_diff", message: "unrelated rewritten prose", turn: 1,
+    evidence: { same_input: true, same_model: true, baseline_status: 200, target_status: 400 },
+  };
+  const a1 = assessProbe(probe, run, [rejectFlip]);
+  assert.ok(a1.some((x) => x.state === "difference" && /直连对照接受/.test(x.actual)));
+  assert.equal(effectiveFindings(probe, run, [rejectFlip]).some((f) => f.label === "REJECT_FLIP" && f.evidence_tier === "baseline_diff"), true);
+
+  // 2) MOCK_SYSTEM_INJECTED vs MOCK_RESPONSE_ARGS_RESERIALIZED with unrelated message
+  const okRun: ProbeRun = {
+    ...run,
+    turns: [{
+      exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: req, status: 200, headers: {}, raw: "", json: { object: "chat.completion", id: "1", model: "m", created: 0, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "OK" } }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 10 } }, latency_ms: 1, ttfb_ms: 1 },
+      ir: baseIr,
+    }],
+    mock: [{ run: "r1", script: "t", protocol: q, path: "/v1/chat/completions", turn: 1, headers: {}, body: req, violations: [], issued: [], emitted: [], status: 200, t: 1 }],
+  };
+  const mockInjected: Finding = { probe_id: "P-code", target: "gw", protocol: q, label: "REQUEST_REWRITE", severity: "S2", code: "MOCK_SYSTEM_INJECTED", message: "unrelated", turn: 1 };
+  const mockReserialized: Finding = { probe_id: "P-code", target: "gw", protocol: q, label: "RESPONSE_REWRITE", severity: "S4", code: "MOCK_RESPONSE_ARGS_RESERIALIZED", message: "unrelated", turn: 1 };
+  const aMock = assessProbe(probe, okRun, [mockInjected, mockReserialized]);
+  assert.ok(aMock.some((x) => x.feature === "模拟上游：系统指令" && x.actual.includes("多了系统指令") && x.issue?.label === "REQUEST_REWRITE"));
+  assert.ok(aMock.some((x) => x.feature === "模拟上游：工具定义或调用" && x.actual.includes("序列化字节不同") && !x.issue));
+
+  // 3) TWIN_OK_MISMATCH, USAGE_ARITH_ERROR, BODY_FIELD_MISSING, COMPARE_NO_EFFECT with unrelated messages
+  const twinRun: ProbeRun = {
+    ...okRun,
+    twin: { ...okRun.turns[0]!, ir: { ...baseIr, status: 500, ok: false, stream: { grammar: "", violations: [], warnings: [], events: 0, done_sentinel: false, usage_chunks: 0 } } },
+  };
+  const twinFinding: Finding = { probe_id: "P-code", target: "gw", protocol: q, label: "SEMANTIC_DEGRADED", severity: "S2", code: "TWIN_OK_MISMATCH", message: "unrelated", turn: 1 };
+  const arithFinding: Finding = { probe_id: "P-code", target: "gw", protocol: q, label: "USAGE_ARITH", severity: "S3", code: "USAGE_ARITH_ERROR", message: "unrelated", turn: 1 };
+  const bodyMissing: Finding = { probe_id: "P-code", target: "gw", protocol: q, label: "MISSING", severity: "S3", code: "BODY_FIELD_MISSING", message: "unrelated", turn: 1, evidence: { path: "choices.0.logprobs" } };
+  const compareNoEff: Finding = { probe_id: "P-code", target: "gw", protocol: q, label: "PARAM_IGNORED", severity: "S3", code: "COMPARE_NO_EFFECT", message: "unrelated", turn: 1, evidence: { ratio: 1.05, samples: 4, min_ratio: 1.25 } };
+
+  const aOther = assessProbe(probe, twinRun, [twinFinding, arithFinding, bodyMissing, compareNoEff]);
+  assert.ok(aOther.some((x) => x.feature === "流式与非流式对照" && x.issue?.twin === true));
+  assert.ok(aOther.some((x) => x.feature === "token 用量核算" && x.issue?.label === "USAGE_ARITH"));
+  assert.ok(aOther.some((x) => x.actual.includes("choices[0].logprobs")));
+  assert.ok(aOther.some((x) => x.feature.includes("设置对照") && x.actual.includes("均值比为 1.05")));
+
+  // classifyEvidenceTier uses Finding.code before message heuristics
+  assert.equal(classifyEvidenceTier({ probe_id: "P", target: "t", protocol: q, label: "MISSING", severity: "S3", code: "BASELINE_MISSING_FIELDS", message: "unrelated" }), "baseline_diff");
+  assert.equal(classifyEvidenceTier({ probe_id: "P", target: "t", protocol: q, label: "USAGE_ARITH", severity: "S3", code: "USAGE_ARITH_ERROR", message: "unrelated" }), "deterministic");
+
+  // Legacy findings without code still fall back cleanly
+  assert.equal(classifyEvidenceTier({ probe_id: "P", target: "t", protocol: q, label: "REJECT_FLIP", severity: "S2", message: "baseline accepted, target returned HTTP 400" }), "baseline_diff");
+  assert.equal(classifyEvidenceTier({ probe_id: "P", target: "t", protocol: q, label: "USAGE_ARITH", severity: "S3", message: "total_tokens 10 ≠ prompt 3 + completion 2" }), "deterministic");
+});
+
+test("openai_chat multi-usage stream chunks route through evaluate -> usageAssessment consistently", () => {
+  const probe: Probe = {
+    id: "D4-stream-thinking-parallel-tools", group: "D", title: "stream usage", protocols: ["openai_chat"],
+    oracle: ["shape"], cost: "low",
+    request: { messages: [{ role: "user", content: "hi" }], stream: true, include_usage: true },
+    expect: { ok: true },
+  };
+  const events = [
+    { data: JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }), t: 10 },
+    { data: JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "!" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }), t: 20 },
+    { data: "[DONE]", t: 30 },
+  ];
+  const ir: ResponseIR = {
+    protocol: "openai_chat", status: 200, ok: true, text: "hi!",
+    reasoning_present: false, reasoning_chars: 0, tool_calls: [], server_tools: [], citations: 0,
+    finish: "stop", finish_raw: "stop",
+    metrics: { input: 10, output: 2 },
+    usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+    stream: {
+      grammar: "chunk×2→DONE",
+      violations: ["2 usage chunks (expected at most 1)"],
+      warnings: ["usage arrived on a chunk with non-empty choices"],
+      events: 3, done_sentinel: true, usage_chunks: 2,
+    },
+  };
+  const run: ProbeRun = {
+    run_id: "r-stream-usage", probe_id: probe.id, target: "gw", protocol: "openai_chat", model: "m",
+    sent_bodies: [{ model: "m", messages: [{ role: "user", content: "hi" }], stream: true, stream_options: { include_usage: true } }],
+    notes: [],
+    turns: [{
+      exchange: {
+        method: "POST", url: "http://gw/v1/chat/completions", request_headers: {},
+        request_body: { model: "m", messages: [{ role: "user", content: "hi" }], stream: true, stream_options: { include_usage: true } },
+        status: 200, headers: { "content-type": "text/event-stream" }, raw: "", events, latency_ms: 30, ttfb_ms: 10,
+      },
+      ir,
+    }],
+  };
+
+  const fs = evaluate(probe, run);
+  assert.ok(fs.some((f) => f.code === "STREAM_USAGE_VIOLATION"));
+  assert.ok(fs.some((f) => f.code === "STREAM_USAGE_WARNING"));
+  assert.equal(classifyEvidenceTier(fs.find((f) => f.code === "STREAM_USAGE_VIOLATION")!), "deterministic");
+
+  const assessments = assessProbe(probe, run, fs);
+  const usageRow = assessments.find((a) => a.feature === "流末尾的 token 用量");
+  assert.ok(usageRow, "expected usageAssessment row for multi-usage stream chunks");
+  assert.equal(usageRow.state, "difference");
+  assert.equal(usageRow.issue?.severity, "S2");
+  assert.equal(reviewProbe(probe, run, fs, assessments).verdict, "difference");
+
+  // Must match legacy findings (without .code)
+  const legacyFs = fs.map(({ code: _code, ...rest }) => rest);
+  const legacyAssessments = assessProbe(probe, run, legacyFs);
+  assert.deepEqual(assessments, legacyAssessments);
+});
+
+test("all K_real probes carry structured capture provenance metadata", () => {
+  const kReal = loadProbes("probes").filter((p) => p.id.startsWith("KR-"));
+  assert.equal(kReal.length, 12);
+  for (const p of kReal) {
+    assert.ok(p.capture, `${p.id} missing capture metadata`);
+    assert.ok(["codex", "opencode", "pi"].includes(p.capture.client), `${p.id} unexpected client: ${p.capture.client}`);
+    assert.match(p.capture.client_version ?? "", /^\d+\.\d+\.\d+$/, `${p.id} invalid client_version`);
+    assert.match(p.capture.captured_at ?? "", /^\d{4}-\d{2}-\d{2}$/, `${p.id} invalid captured_at`);
+    assert.ok(p.capture.source_model, `${p.id} missing source_model`);
+    assert.ok(["bugfix", "config-port"].includes(p.capture.scenario ?? ""), `${p.id} unexpected scenario`);
+    assert.ok(["first", "last"].includes(p.capture.position ?? ""), `${p.id} unexpected position`);
+  }
+});
+
+test("P2 finish=length, G5b text-only agent, and D3 multi-usage stream pass; readiness, clusters, and core fail-gate stay separated", () => {
+  const q = "openai_chat" as const;
+  const req = { model: "m", messages: [{ role: "user", content: "hi" }] };
+
+  // 1) P2-max-tokens-effect with finish=length and empty text passes
+  const p2: Probe = {
+    id: "P2-max-tokens-effect", group: "P", title: "max tokens", protocols: [q], oracle: ["shape"], cost: "low",
+    request: { messages: [{ role: "user", content: "long" }], max_tokens: 16 },
+    expect: { ok: true, finish: ["length"], text_max_chars: 200 },
+  };
+  const p2Run: ProbeRun = {
+    run_id: "p2", probe_id: p2.id, target: "gw", protocol: q, model: "m",
+    sent_bodies: [{ ...req, max_tokens: 16 }], notes: [],
+    turns: [{
+      exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: { ...req, max_tokens: 16 }, status: 200, headers: {}, raw: "", latency_ms: 5, ttfb_ms: 2 },
+      ir: { protocol: q, status: 200, ok: true, text: "", reasoning_present: true, reasoning_chars: 64, tool_calls: [], server_tools: [], citations: 0, finish: "length", finish_raw: "length", metrics: {} },
+    }],
+  };
+  const p2Fs = evaluate(p2, p2Run);
+  assert.equal(reviewProbe(p2, p2Run, p2Fs).verdict, "pass");
+
+  // 2) G5b-tool-removal text-only multi-turn agent passes without tool calls
+  const g5b: Probe = {
+    id: "G5b-tool-removal", group: "G", title: "tool removal", protocols: [q], oracle: ["shape"], cost: "low",
+    request: { messages: [{ role: "user", content: "Ready" }], tools: [{ name: "a", parameters: { type: "object", properties: {} } }] },
+    agent: { max_turns: 4, then: [{ user: "Done", tools: [{ name: "b", parameters: { type: "object", properties: {} } }] }] },
+    expect: { ok: true },
+  };
+  const g5bRun: ProbeRun = {
+    run_id: "g5b", probe_id: g5b.id, target: "gw", protocol: q, model: "m",
+    sent_bodies: [req, req], notes: [],
+    turns: [
+      { exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: req, status: 200, headers: {}, raw: "", latency_ms: 5, ttfb_ms: 2 }, ir: { protocol: q, status: 200, ok: true, text: "Ready", reasoning_present: false, reasoning_chars: 0, tool_calls: [], server_tools: [], citations: 0, finish: "stop", finish_raw: "stop", metrics: {} } },
+      { exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: req, status: 200, headers: {}, raw: "", latency_ms: 5, ttfb_ms: 2 }, ir: { protocol: q, status: 200, ok: true, text: "Done", reasoning_present: false, reasoning_chars: 0, tool_calls: [], server_tools: [], citations: 0, finish: "stop", finish_raw: "stop", metrics: {} } },
+    ],
+  };
+  const g5bFs = evaluate(g5b, g5bRun);
+  assert.equal(reviewProbe(g5b, g5bRun, g5bFs).verdict, "pass");
+
+  // 3) D3-stream-pacing with multi-usage chunk violation passes stream check (without hiding usage observation)
+  const d3: Probe = {
+    id: "D3-stream-pacing", group: "D", title: "stream pacing", protocols: [q], oracle: ["shape"], cost: "low",
+    request: { messages: [{ role: "user", content: "explain" }], stream: true },
+    expect: { ok: true, stream_valid: true },
+  };
+  const d3Run: ProbeRun = {
+    run_id: "d3", probe_id: d3.id, target: "gw", protocol: q, model: "m",
+    sent_bodies: [{ ...req, stream: true }], notes: [],
+    turns: [{
+      exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: { ...req, stream: true }, status: 200, headers: { "content-type": "text/event-stream" }, raw: "", events: [{ data: "{}", t: 10 }, { data: "[DONE]", t: 20 }], latency_ms: 20, ttfb_ms: 10 },
+      ir: { protocol: q, status: 200, ok: true, text: "Hello", reasoning_present: false, reasoning_chars: 0, tool_calls: [], server_tools: [], citations: 0, finish: "stop", finish_raw: "stop", metrics: {}, stream: { grammar: "chunk->DONE", violations: ["4 usage chunks (expected at most 1)"], warnings: ["usage arrived on a chunk with non-empty choices"], events: 2, done_sentinel: true, usage_chunks: 4 } },
+    }],
+  };
+  const d3Fs = evaluate(d3, d3Run);
+  assert.equal(reviewProbe(d3, d3Run, d3Fs).verdict, "pass");
+
+  // 4) buildAgentReadiness counts generated_replays even when verdict is difference, and ignores variant-only diffs on core-passing agents
+  const g9: Probe = {
+    id: "G9-replay-cursor", group: "G", title: "cursor", protocols: [q], oracle: ["shape"], cost: "low",
+    request: { messages: [{ role: "user", content: "hi" }], stream: true, include_usage: true },
+    expect: { ok: true, text_matches: ["ok"] },
+  };
+  const g9Run: ProbeRun = {
+    run_id: "g9", probe_id: g9.id, target: "gw", protocol: q, model: "m",
+    sent_bodies: [{ ...req, stream: true, stream_options: { include_usage: true } }], notes: [],
+    turns: [{
+      exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: { ...req, stream: true, stream_options: { include_usage: true } }, status: 200, headers: { "content-type": "text/event-stream" }, raw: "", events: [{ data: JSON.stringify({ choices: [{ index: 0, delta: { content: "o" } }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }), t: 10 }, { data: JSON.stringify({ choices: [{ index: 0, delta: { content: "k" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } }), t: 15 }, { data: "[DONE]", t: 20 }], latency_ms: 20, ttfb_ms: 10 },
+      ir: { protocol: q, status: 200, ok: true, text: "ok", reasoning_present: false, reasoning_chars: 0, tool_calls: [], server_tools: [], citations: 0, finish: "stop", finish_raw: "stop", metrics: { input: 1, output: 2 }, stream: { grammar: "chunk×2→DONE", violations: ["2 usage chunks (expected at most 1)"], warnings: ["usage arrived on a chunk with non-empty choices"], events: 3, done_sentinel: true, usage_chunks: 2 } },
+    }],
+  };
+  const g9Fs = evaluate(g9, g9Run);
+
+  // 5) Error-envelope S3 clusters separate core (F2) vs edge (E1) and use "错误响应结构" as feature; fail gate respects core:S2 & skips edge ACCEPT_FLIP
+  const f2: Probe = { id: "F2-malformed-request", group: "F", title: "malformed", protocols: [q], oracle: ["should_fail"], cost: "zero", request: { messages: [] }, expect: { ok: false, status: [400] } };
+  const e1: Probe = { id: "E1-strict-root-anyof", group: "E", title: "e1", protocols: [q], oracle: ["should_fail"], cost: "zero", request: { messages: [] }, expect: { ok: false, status: [400, 422] } };
+  const badErr = { error: { message: "bad" } };
+  const f2Run: ProbeRun = {
+    run_id: "f2", probe_id: f2.id, target: "gw", protocol: q, model: "m", sent_bodies: [{}], notes: [],
+    turns: [{ exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: {}, status: 400, headers: {}, json: badErr, raw: "", latency_ms: 2, ttfb_ms: 1 }, ir: ADAPTERS[q].parse(400, badErr) }],
+  };
+  const e1ErrRun: ProbeRun = { ...f2Run, run_id: "e1-err", probe_id: e1.id };
+  const e1AcceptProbe: Probe = { id: "E1b-strict-missing-required", group: "E", title: "e1b", protocols: [q], oracle: ["should_fail"], cost: "zero", request: { messages: [] }, expect: { ok: false, status: [400, 422] } };
+  const e1AcceptRun: ProbeRun = {
+    run_id: "e1b", probe_id: e1AcceptProbe.id, target: "gw", protocol: q, model: "m", sent_bodies: [req], notes: [],
+    turns: [{ exchange: { method: "POST", url: "http://gw/v1/chat/completions", request_headers: {}, request_body: { ...req, response_format: { type: "json_schema", json_schema: { name: "x", strict: true, schema: { type: "object", properties: { a: { type: "string" } } } } } }, status: 200, headers: {}, raw: "", latency_ms: 2, ttfb_ms: 1 }, ir: { protocol: q, status: 200, ok: true, text: "{}", reasoning_present: false, reasoning_chars: 0, tool_calls: [], server_tools: [], citations: 0, finish: "stop", finish_raw: "stop", metrics: {} } }],
+  };
+
+  const f2Fs = evaluate(f2, f2Run);
+  const e1ErrFs = evaluate(e1, e1ErrRun);
+  const e1AcceptFs = evaluate(e1AcceptProbe, e1AcceptRun);
+
+  const report: ReportData = {
+    started: "t", finished: "t", targets: ["gw"],
+    probes: [p2, d3, g9, f2, e1, e1AcceptProbe],
+    runs: [p2Run, d3Run, g9Run, f2Run, e1ErrRun, e1AcceptRun],
+    findings: [...p2Fs, ...d3Fs, ...g9Fs, ...f2Fs, ...e1ErrFs, ...e1AcceptFs],
+    fingerprints: {},
+  };
+
+  const cursor = buildAgentReadiness(report).find((a) => a.agent === "Cursor / Cline")!;
+  assert.equal(cursor.status, "degraded");
+  assert.equal(cursor.generated_replays, 1);
+
+  const clusters = clusterFindings(report);
+  const envClusters = clusters.filter((c) => c.label === "TYPE_CHANGED" && c.severity === "S3");
+  assert.equal(envClusters.length, 2, "core F2 and edge E1 error-envelope findings must be in separate clusters");
+  assert.deepEqual(envClusters.map((c) => c.layer), ["core", "edge"]);
+  const cust = buildCustomerReport(report);
+  assert.ok(cust.clusters?.filter((c) => c.severity === "S3" && c.label === "类型不同").every((c) => c.feature === "错误响应结构"));
+
+  // bare S2 ignores edge ACCEPT_FLIP (e1b) while still failing on core S2 (g9 stream usage); core:S2 also passes when only edge S2 exists
+  const edgeOnlyReport: ReportData = {
+    started: "t", finished: "t", targets: ["gw"],
+    probes: [p2, e1AcceptProbe],
+    runs: [p2Run, e1AcceptRun],
+    findings: [...p2Fs, ...e1AcceptFs],
+    fingerprints: {},
+  };
+  assert.equal(evaluateFailGate(edgeOnlyReport, "S2").failed, false);
+  assert.equal(evaluateFailGate(edgeOnlyReport, "core:S2").failed, false);
+  assert.equal(evaluateFailGate(report, "core:S2").failed, true);
 });

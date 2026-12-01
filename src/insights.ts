@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { toCurl } from "./executor.ts";
 import { assessProbe, effectiveFindings, reviewProbe, type ProbeReview } from "./probe_assessment.ts";
-import { generationProbe, isPlatformProbe, probeLayer } from "./probe_policy.ts";
+import { generationProbe, isPlatformProbe, negative, probeLayer, type ProbeLayer } from "./probe_policy.ts";
 import type { AttributionSummary } from "./profiles.ts";
 import type { ReportData } from "./report.ts";
 import { normalizeMessage } from "./signals.ts";
@@ -46,15 +46,24 @@ export function evaluateFailGate(data: ReportData, failOn: string): { failed: bo
   const stats = buildTargetStats(data);
   const reasons: string[] = [];
 
-  if (SEV_ORDER.includes(upper as Severity)) {
+  const coreMatch = /^CORE:(S[1-4])$/.exec(upper);
+  const sev = (coreMatch ? coreMatch[1] : upper) as Severity;
+  if (SEV_ORDER.includes(sev)) {
+    const coreOnly = !!coreMatch;
+    const probes = new Map((data.probes ?? []).map((p) => [p.id, p]));
     for (const s of stats) {
       if (s.access === "failed") reasons.push(`接入失败 ${s.key} (${accessEvidence(s)})`);
     }
-    const maxIdx = SEV_ORDER.indexOf(upper as Severity);
-    const matching = [...confirmedFindings(data)].filter((f) => SEV_ORDER.indexOf(f.severity) <= maxIdx);
+    const maxIdx = SEV_ORDER.indexOf(sev);
+    const matching = [...confirmedFindings(data)].filter((f) => {
+      if (SEV_ORDER.indexOf(f.severity) > maxIdx) return false;
+      const layer = probeLayer(probes.get(f.probe_id), f.probe_id);
+      if (coreOnly) return layer === "core";
+      return !(layer !== "core" && f.label === "ACCEPT_FLIP");
+    });
     if (matching.length) {
       const worst = SEV_ORDER.find((sv) => matching.some((f) => f.severity === sv));
-      reasons.push(`存在 ${matching.length} 条 ${worst ?? upper} 级以上差异（门禁阈值: ${upper}）`);
+      reasons.push(`存在 ${matching.length} 条 ${worst ?? sev} 级以上差异（门禁阈值: ${coreOnly ? `core:${sev}` : sev}）`);
     }
     return { failed: reasons.length > 0, reasons };
   }
@@ -70,7 +79,7 @@ export function evaluateFailGate(data: ReportData, failOn: string): { failed: bo
     return { failed: reasons.length > 0, reasons };
   }
 
-  throw new Error(`--fail-on 取值无效 "${failOn}"（支持: S1, S2, S3, S4, degraded, limited, failed）`);
+  throw new Error(`--fail-on 取值无效 "${failOn}"（支持: S1..S4, core:S1..core:S4, degraded, limited, failed）`);
 }
 
 export function wilsonCI(successes: number, n: number, z = 1.96): [number, number] {
@@ -83,8 +92,35 @@ export function wilsonCI(successes: number, n: number, z = 1.96): [number, numbe
   return [+Math.max(0, center - half).toFixed(4), +Math.min(1, center + half).toFixed(4)];
 }
 
+const DETERMINISTIC_CODES = new Set([
+  "TOOL_CALL_ID_DUPLICATE",
+  "TOOL_CALL_ID_INVALID",
+  "TOOL_CALL_ID_REUSED",
+  "TOOL_CALL_WIRE_INVALID",
+  "TOOL_CALL_MISSING_ID",
+  "TOOL_CALL_MISSING_NAME",
+  "ERROR_ENVELOPE_INVALID",
+  "USAGE_ARITH_ERROR",
+  "TOOL_FINISH_MISMATCH",
+  "REASONING_TOKENS_ZERO",
+  "STREAM_VIOLATION",
+  "STREAM_USAGE_VIOLATION",
+  "STREAM_USAGE_WARNING",
+  "STREAM_ERROR_SWALLOWED",
+  "STREAM_MISSING",
+  "STREAM_USAGE_CHUNK_COUNT",
+  "HEADER_MISSING",
+  "TEXT_INVALID_JSON",
+  "SCHEMA_VIOLATION",
+  "WEB_CITATION_ISSUE",
+  "JOURNAL_UNAVAILABLE",
+]);
+
 export function classifyEvidenceTier(f: Finding): EvidenceTier {
   if (f.evidence_tier) return f.evidence_tier;
+  if (f.code?.startsWith("BASELINE_")) return "baseline_diff";
+  if (f.code && DETERMINISTIC_CODES.has(f.code)) return "deterministic";
+  if (f.code) return "behavioral";
   if (/\bbaseline\b/i.test(f.message)) return "baseline_diff";
   // A legacy label records what the probe claimed, not whether it had a comparator.
   return /^(?:duplicate tool call id|tool_call\[\d+\] (?:arguments is|has no)|error response fields:|total_tokens \d+ ≠)/.test(f.message) ? "deterministic" : "behavioral";
@@ -138,6 +174,7 @@ export interface RootCauseItem {
 
 export interface RootCauseGroup {
   key: string;
+  layer: ProbeLayer;
   severity: Severity;
   label: Finding["label"];
   evidence_tier: EvidenceTier;
@@ -184,17 +221,20 @@ export interface TargetColumnStats {
   core_expected: number;
   core_differences: number;
   core_executed: number;
+  core_verifiable: number;
   core_optional: number;
+  core_rejected: number;
   core_positive_scored: number;
   core_positive_rate: number;
   core_coverage_rate: number;
   core_s1: number;
   core_s2: number;
+  edge_differences: number;
   gate_checks: { tested: number; passed: number; failed: string[]; rejected: string[] };
   grade: CompatibilityGrade;
   core_pass_rate: number;
   core_pass_rate_ci: [number, number];
-  layer_counts: { core: number; platform: number; auto: number };
+  layer_counts: { core: number; edge: number; platform: number; auto: number };
   multi_sample_runs: number;
   flaky_runs: number;
   /** Timed successful generation exchanges. Extra IR-only samples carry no latency. */
@@ -291,14 +331,18 @@ export function* confirmedFindings(data: ReportData) {
 /** 将零散发现按根因聚类，默认只聚 S1–S4 真实发现 */
 export function clusterFindings(data: ReportData): RootCauseGroup[] {
   const real = confirmedFindings(data);
+  const probes = new Map((data.probes ?? []).map((p) => [p.id, p]));
   const runMap = new Map<string, ProbeRun>();
   for (const r of data.runs) runMap.set(`${r.probe_id}|${r.target}|${r.protocol}`, r);
+  const layerOrder: Record<ProbeLayer, number> = { core: 0, edge: 1, platform: 2, auto: 3 };
 
   const groups = new Map<string, RootCauseGroup>();
   for (const f of real) {
     const norm = normalizeMessage(f.message);
+    const groupNorm = norm.replace(/\d+(?=\s*(?:个|条|次|轮|项))/g, "<n>");
     const tier = classifyEvidenceTier(f);
-    const key = `${f.target}|${f.protocol}|${f.severity}|${f.label}|${norm}`;
+    const layer = probeLayer(probes.get(f.probe_id), f.probe_id);
+    const key = `${layer}|${f.target}|${f.protocol}|${f.severity}|${f.label}|${groupNorm}`;
     const run = runMap.get(`${f.probe_id}|${f.target}|${f.protocol}`);
     const turns = run?.turns ?? [];
     const ex = turns[(f.turn ?? 1) - 1]?.exchange;
@@ -321,6 +365,7 @@ export function clusterFindings(data: ReportData): RootCauseGroup[] {
     } else {
       groups.set(key, {
         key,
+        layer,
         severity: f.severity,
         label: f.label,
         evidence_tier: tier,
@@ -333,7 +378,7 @@ export function clusterFindings(data: ReportData): RootCauseGroup[] {
     }
   }
   return [...groups.values()].sort(
-    (a, b) => SEV_ORDER.indexOf(a.severity) - SEV_ORDER.indexOf(b.severity) || b.count - a.count || a.target.localeCompare(b.target),
+    (a, b) => layerOrder[a.layer] - layerOrder[b.layer] || SEV_ORDER.indexOf(a.severity) - SEV_ORDER.indexOf(b.severity) || b.count - a.count || a.target.localeCompare(b.target),
   );
 }
 
@@ -505,14 +550,19 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
     let core_passed = 0;
     let core_expected = 0;
     let core_differences = 0;
+    let core_positive_differences = 0;
     let core_optional = 0;
+    let core_observation = 0;
+    let core_setup = 0;
+    let core_rejected = 0;
     let core_s1 = 0;
     let core_s2 = 0;
+    let edge_differences = 0;
     let gate_tested = 0;
     let gate_passed = 0;
     const gate_failed: string[] = [];
     const gate_rejected: string[] = [];
-    const layer_counts = { core: 0, platform: 0, auto: 0 };
+    const layer_counts = { core: 0, edge: 0, platform: 0, auto: 0 };
     const spanRatios: number[] = [];
     const observedBatches = new Set<string>();
 
@@ -533,15 +583,24 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
         else if (verdict === "expected") core_expected++;
         else if (verdict === "difference") {
           core_differences++;
+          const exp = { ...p?.expect, ...p?.expect_by_protocol?.[r.protocol] };
+          if (!negative(p, exp)) core_positive_differences++;
           if (real.some((f) => f.severity === "S1")) core_s1++;
           else if (real.some((f) => f.severity === "S2")) core_s2++;
-        } else if (verdict === "optional") core_optional++;
+        } else if (verdict === "optional") {
+          core_optional++;
+          if (assessments[0]?.state === "rejected") core_rejected++;
+        } else if (verdict === "observation") core_observation++;
+        else if (verdict === "setup") core_setup++;
+        else if (verdict === "access") core_rejected++;
         if ((CORE_MUST_PASS_PROBES as readonly string[]).includes(r.probe_id)) {
           gate_tested++;
           if (verdict === "pass" || verdict === "expected") gate_passed++;
           else if (verdict === "difference" || verdict === "access") gate_failed.push(r.probe_id);
           else if (verdict === "optional" || verdict === "unverified") gate_rejected.push(r.probe_id);
         }
+      } else if (layer === "edge" && verdict === "difference") {
+        edge_differences++;
       }
       for (const f of real) {
         if (f.severity === "S1") s1++;
@@ -612,17 +671,25 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
     const coreOk = core_passed + core_expected;
     const core_scored_runs = coreOk + core_differences;
     const core_executed = layer_counts.core;
-    const core_positive_scored = core_passed + core_differences;
+    const core_verifiable = Math.max(0, core_executed - core_observation - core_setup);
+    const core_positive_scored = core_passed + core_positive_differences;
     const core_positive_rate = core_positive_scored ? core_passed / core_positive_scored : 0;
-    const core_coverage_rate = core_executed ? coreOk / core_executed : 0;
+    const core_pass_rate = core_scored_runs ? coreOk / core_scored_runs : 0;
+    const core_coverage_rate = core_verifiable ? coreOk / core_verifiable : (core_executed ? coreOk / core_executed : 0);
     const only404 = !rejected_ok && Object.keys(http_statuses).length === 1 && !!http_statuses[404] && exec.some((r) => !isPlatformProbe(probes.get(r.probe_id), r.probe_id));
     const access = generated ? "verified" : generationFailed || only404 ? "failed" : executed ? "unverified" : "untested";
     let grade: CompatibilityGrade;
     if (executed === 0) grade = "untested";
     else if (access === "failed") grade = "failed";
-    else if (access === "unverified") grade = "unverified";
-    else if (core_s1 > 0 || gate_failed.length > 0 || gate_rejected.length > 0 || (core_executed >= 4 && core_coverage_rate < 0.5)) grade = "limited";
-    else if (core_differences > 0 || (core_executed >= 4 && core_optional / core_executed >= 0.3)) grade = "degraded";
+    else if (access === "unverified" || core_executed === 0) grade = "unverified";
+    else if (
+      core_s1 > 0
+      || gate_failed.length > 0
+      || gate_rejected.length > 0
+      || (core_scored_runs >= 4 && core_pass_rate < 0.5)
+      || (core_verifiable >= 4 && core_coverage_rate < 0.5 && core_rejected / core_verifiable >= 0.3)
+    ) grade = "limited";
+    else if (core_differences > 0 || (core_verifiable >= 4 && core_rejected / core_verifiable >= 0.25)) grade = "degraded";
     else grade = "compatible";
     out.push({
       key: k,
@@ -659,15 +726,18 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
       core_expected,
       core_differences,
       core_executed,
+      core_verifiable,
       core_optional,
+      core_rejected,
       core_positive_scored,
       core_positive_rate,
       core_coverage_rate,
       core_s1,
       core_s2,
+      edge_differences,
       gate_checks: { tested: gate_tested, passed: gate_passed, failed: gate_failed, rejected: gate_rejected },
       grade,
-      core_pass_rate: core_scored_runs ? coreOk / core_scored_runs : 0,
+      core_pass_rate,
       core_pass_rate_ci: wilsonCI(coreOk, core_scored_runs),
       layer_counts,
       multi_sample_runs,
@@ -724,20 +794,22 @@ export function buildAgentReadiness(data: ReportData, stats = buildTargetStats(d
       const coreIds = new Set(coreRuns.map((r) => r.probe_id));
       const variantIds = new Set(variantRuns.map((r) => r.probe_id));
       let generated_replays = 0;
+      let passed_replays = 0;
       let rejected_replays = 0;
       let variant_passed = 0;
       let variant_differences = 0;
       let variant_optional = 0;
       const blockers: string[] = [];
       const fs: Finding[] = [];
-      let differences = 0;
+      let coreDifferences = 0;
       for (const run of coreRuns) {
         const probe = probes.get(run.probe_id);
         const saved = index.get(`${run.probe_id}|${target}/${run.protocol}`) ?? [], rows = assessProbe(probe, run, saved);
         const review = reviewProbe(probe, run, saved, rows);
         if (!generationProbe(probe, run)) continue;
-        if (review.verdict === "pass") generated_replays++;
-        if (review.verdict === "difference") { differences++; fs.push(...effectiveFindings(probe, run, saved, rows)); }
+        if (run.turns.some((t) => generatedResponse(t.ir))) generated_replays++;
+        if (review.verdict === "pass") passed_replays++;
+        if (review.verdict === "difference") { coreDifferences++; fs.push(...effectiveFindings(probe, run, saved, rows)); }
         const rejectedAt = run.turns.findIndex((t) => !t.ir.ok);
         if (rejectedAt < 0) continue;
         rejected_replays++;
@@ -753,8 +825,7 @@ export function buildAgentReadiness(data: ReportData, stats = buildTargetStats(d
         if (review.verdict === "pass" || review.verdict === "expected") variant_passed++;
         else if (review.verdict === "difference") {
           variant_differences++;
-          differences++;
-          fs.push(...effectiveFindings(probe, run, saved, rows));
+          if (coreRuns.length === 0) fs.push(...effectiveFindings(probe, run, saved, rows));
         } else if (review.verdict === "observation" || review.verdict === "optional") {
           variant_optional++;
         }
@@ -764,8 +835,8 @@ export function buildAgentReadiness(data: ReportData, stats = buildTargetStats(d
       const s3 = fs.filter((f) => f.severity === "S3").length;
       let status: AgentReadiness["status"] = "untested";
       if (coreRuns.length > 0 && rejected_replays === coreRuns.length) status = "blocked";
-      else if (rejected_replays > 0 || differences > 0) status = "degraded";
-      else if (coreRuns.length > 0 && generated_replays === coreRuns.length) status = "ready";
+      else if (rejected_replays > 0 || coreDifferences > 0 || (coreRuns.length === 0 && variant_differences > 0)) status = "degraded";
+      else if (coreRuns.length > 0 && passed_replays === coreRuns.length) status = "ready";
       out.push({
         target,
         agent: def.agent,

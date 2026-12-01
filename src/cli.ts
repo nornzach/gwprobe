@@ -55,7 +55,7 @@ const HELP = `gwprobe — LLM 网关黑盒兼容性检测器
   --max-cost <c>       zero | low | high（默认 low，含高成本的预设默认 high）
   --concurrency <n>    同时在途的运行数（默认 4；被测服务限流敏感时调低）
   --out <目录>         输出目录（默认 out/<时间戳>）
-  --fail-on <阈值>     S1|S2|S3|S4 或 compatibility 等级 degraded|limited|failed（CI 门禁）
+  --fail-on <阈值>     S1..S4 / core:S1..core:S4 或 compatibility 等级 degraded|limited|failed（CI 门禁）
 `;
 
 const { positionals, values } = parseArgs({

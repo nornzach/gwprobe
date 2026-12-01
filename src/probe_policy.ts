@@ -30,19 +30,28 @@ export function generationProbe(p: Probe | undefined, r: ProbeRun): boolean {
   return !auxiliary(p, r) && !errorFingerprint(p, r.probe_id) && !negative(p, { ...p?.expect, ...p?.expect_by_protocol?.[r.protocol] }) && ![p?.expect_first, p?.expect_each].some(e => e && negative(undefined, e));
 }
 
-export type ProbeLayer = "core" | "platform" | "auto";
+export type ProbeLayer = "core" | "edge" | "platform" | "auto";
 
 const LEGACY_PLATFORM_ID = /^(?:CAP-ant-(?:computer-use|code-execution(?:-result)?|skills|web-fetch|fast-mode|inference-geo|service-tier|context-1m)|CAP-oai-(?:code-interpreter(?:-result)?|image-generation|background|audio-out|predicted-outputs)|CAP-gem-(?:code-execution|google-maps|url-context|image-generation|tts|service-tier|tool-combination)|EP-(?:oai|gem)-|T1-web-search-|T2-pause-turn|T4-anthropic-builtin-client-tool|T5-previous-response-id|T6-previous-response-id-bogus|T7-|T8-search-)/;
+const LEGACY_EDGE_ID = /^(?:SM-|P3-|P6-|H[123]-|ID-|LIM-|G5b-|R[12346789]-|R10-|T3-|T9-|CAP-|C2-|D5-|E1[a-z]?-|E2-|E3-|E5-|P1[bc]-|P2b-|P10[a-z]?-|P11-|P12[bc]-|P13[a-z]?-|P14[a-z]?-|P15[a-z]?-|P16[a-z]?-|V1c-|K-(?:CC[2-8]|CX[2-5]|OC[2-6]|PI[2-5])[a-z]?-)/;
 
 export function isPlatformProbe(p: Probe | undefined, id = p?.id ?? ""): boolean {
   if (p?.scope === "platform") return true;
-  if (p?.scope === "protocol") return false;
+  if (p?.scope === "protocol" || p?.scope === "edge") return false;
   return LEGACY_PLATFORM_ID.test(id);
+}
+
+export function isEdgeProbe(p: Probe | undefined, id = p?.id ?? ""): boolean {
+  if (p?.scope === "edge") return true;
+  if (p?.scope === "protocol" || p?.scope === "platform") return false;
+  if (p?.classify || p?.compare || p?.limit) return true;
+  return LEGACY_EDGE_ID.test(id);
 }
 
 export function probeLayer(p: Probe | undefined, id = p?.id ?? ""): ProbeLayer {
   if (p?.pack === "auto" || /^AUTO-/.test(id)) return "auto";
   if (isPlatformProbe(p, id)) return "platform";
+  if (isEdgeProbe(p, id)) return "edge";
   return "core";
 }
 

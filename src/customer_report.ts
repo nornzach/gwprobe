@@ -1,5 +1,6 @@
 import type { ReportData } from "./report.ts";
 import { ACCESS_LABEL, accessEvidence, buildAgentReadiness, buildEvidenceBreakdown, buildTargetStats, clusterFindings, replayAgent, type EvidenceBreakdown, type TargetColumnStats } from "./insights.ts";
+import { probeLayer, type ProbeLayer } from "./probe_policy.ts";
 import { assessProbe, effectiveFindings, reviewProbe, type Assessment, type ProbeReview } from "./probe_assessment.ts";
 import { buildCaseEntry, caseLabel, type CaseEntry } from "./casebook.ts";
 import { describeWire, wireEndpoint, type WireRow } from "./wire_contracts.ts";
@@ -22,12 +23,12 @@ export const COMPARISON_CASES: Record<string, string> = {
   "E4-json-schema-output": "按 Schema 输出 JSON",
   "E4b-json-schema-nested-nullable": "复杂嵌套/可空 JSON Schema",
   "C1-reasoning-signature-roundtrip": "推理签名多轮往返",
-  "R2-thinking-off": "关闭思考模式",
   "G6-prompt-cache-multiturn": "多轮提示词缓存",
   "P12-cache-control-effective": "cache_control 断点与缓存命中",
-  "P13b-temperature-out-of-range": "temperature 越界校验",
-  "P14b-top-p-out-of-range": "top_p 越界校验",
+  "P2-max-tokens-effect": "输出长度限制（max_tokens）",
+  "P4-developer-role": "developer 角色指令",
   "V1-image-readback": "多模态图片输入读回",
+  "V2-system-canary": "系统提示词生效",
   "F1-invalid-key": "鉴权失败与错误信封",
 };
 
@@ -57,8 +58,9 @@ export interface CustomerRoute {
     http: Record<number, number>; latencySamples: number; ttfbSamples: number; p50: number; p95: number; ttfb: number;
     streamRuns: number; bufferedRuns: number;
     grade: TargetColumnStats["grade"];
-    coreExecuted: number; corePassed: number; coreExpected: number; coreDifferences: number; coreOptional: number;
-    coreS1: number; coreS2: number; corePositiveRate: number; coreCoverageRate: number;
+    coreExecuted: number; coreVerifiable: number; corePassed: number; coreExpected: number; coreDifferences: number; coreOptional: number; coreRejected: number;
+    coreS1: number; coreS2: number; corePositiveScored: number; corePositiveRate: number; coreCoverageRate: number;
+    edgeExecuted: number; edgeDifferences: number;
     gateFailed: string[]; gateRejected: string[];
   };
   cases: Record<string, CaseResult>;
@@ -77,6 +79,7 @@ export interface CustomerAgent {
 
 export interface CustomerCluster {
   severity: "S1" | "S2" | "S3" | "S4";
+  layer: ProbeLayer;
   label: string;
   tier: string;
   target: string;
@@ -146,11 +149,9 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
     const toolRoundtrips: string[] = [];
     const structured: string[] = [];
     const notes: string[] = [];
-    const comparisons = new Map<string, { feature: string; works: string[]; refused: { route: string; actual: string }[] }>();
+    const comparisons = new Map<string, { layer: ProbeLayer; feature: string; works: string[]; refused: { route: string; actual: string }[] }>();
     const badFixtures = new Set<string>();
-    let incompleteLogprobs = false;
-    let properLogprobsRejected = false;
-    const evidenceExamples: { route: string; item: CapabilityConclusion }[] = [];
+    const evidenceExamples: { layer: ProbeLayer; route: string; item: CapabilityConclusion }[] = [];
     for (const protocol of PROTOCOLS) {
       const key = `${target}/${protocol}`;
       const runs = runsByRoute.get(key) ?? [];
@@ -192,13 +193,16 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
             state: primary.state, observation: primary.actual, turn: run.turns?.[primary.turn - 1] ? primary.turn : undefined,
           };
         }
-        if (primary?.state === "setup" && primary.actual.includes("top_logprobs")) incompleteLogprobs = true;
-        if (primary?.state === "rejected" && primary.feature === "逐 token 概率" && primary.actual.includes("logprobs=true") && primary.actual.includes("input_invalid") && primary.actual.includes("没有指出")) properLogprobsRejected = true;
         const agent = replayAgent(run.probe_id, protocol);
-        if (agent && primary && (primary.state === "rejected" || primary.state === "setup")) {
+        if (agent && primary && (primary.state === "rejected" || primary.state === "setup" || (review.verdict === "difference" && review.summary))) {
           const agentKey = `${target}/${agent}`;
+          const candidate = primary.state === "rejected" || primary.state === "setup" ? primary : review.summary;
           const previous = replayEvidence.get(agentKey);
-          if (!previous || (!previous.actual.includes("明确") && primary.actual.includes("明确"))) replayEvidence.set(agentKey, primary);
+          const candidatePri = candidate.state === "rejected" || candidate.state === "setup" ? 2 : 1;
+          const prevPri = previous ? (previous.state === "rejected" || previous.state === "setup" ? 2 : 1) : 0;
+          if (!previous || candidatePri > prevPri || (candidatePri === prevPri && !previous.actual.includes("明确") && candidate.actual.includes("明确"))) {
+            replayEvidence.set(agentKey, candidate);
+          }
         }
         if (review.verdict === "pass") {
           if (run.probe_id === "A1-single-tool-roundtrip") toolRoundtrips.push(wire.name);
@@ -207,7 +211,7 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
         if (primary && probe && !probe.http && !probe.raw && !run.probe_id.startsWith("AUTO-") && (probe.protocols?.length ?? 0) > 1 && run.model &&
             (primary.state === "verified" || primary.state === "rejected")) {
           const identity = `${run.probe_id}\0${run.model}\0${primary.feature}`;
-          const contrast = comparisons.get(identity) ?? { feature: primary.feature, works: [], refused: [] };
+          const contrast = comparisons.get(identity) ?? { layer: entry.layer ?? "core", feature: primary.feature, works: [], refused: [] };
           if (primary.state === "verified") contrast.works.push(wire.name);
           else contrast.refused.push({ route: wire.name, actual: primary.actual });
           comparisons.set(identity, contrast);
@@ -252,10 +256,11 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
           latencySamples: stat.latency_samples, ttfbSamples: stat.ttfb_samples, p50: stat.p50_ms, p95: stat.p95_ms, ttfb: stat.p50_ttfb_ms,
           streamRuns: stat.stream_runs, bufferedRuns: stat.buffered_streams,
           grade: stat.grade,
-          coreExecuted: stat.core_executed, corePassed: stat.core_passed, coreExpected: stat.core_expected,
-          coreDifferences: stat.core_differences, coreOptional: stat.core_optional,
-          coreS1: stat.core_s1, coreS2: stat.core_s2, corePositiveRate: stat.core_positive_rate,
+          coreExecuted: stat.core_executed, coreVerifiable: stat.core_verifiable, corePassed: stat.core_passed, coreExpected: stat.core_expected,
+          coreDifferences: stat.core_differences, coreOptional: stat.core_optional, coreRejected: stat.core_rejected,
+          coreS1: stat.core_s1, coreS2: stat.core_s2, corePositiveScored: stat.core_positive_scored, corePositiveRate: stat.core_positive_rate,
           coreCoverageRate: stat.core_coverage_rate,
+          edgeExecuted: stat.layer_counts.edge, edgeDifferences: stat.edge_differences,
           gateFailed: stat.gate_checks.failed, gateRejected: stat.gate_checks.rejected,
         },
       });
@@ -268,14 +273,17 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
         if (stat.core_s1 > 0) reasons.push(`存在 ${stat.core_s1} 项核心 S1 差异`);
         const gates = [...stat.gate_checks.failed, ...stat.gate_checks.rejected];
         if (gates.length) reasons.push(`必过门禁未通过（${gates.join("、")}）`);
-        if (stat.core_executed >= 4 && stat.core_coverage_rate < 0.5) reasons.push(`核心完成度仅 ${(stat.core_coverage_rate * 100).toFixed(1)}%`);
+        if (stat.core_scored_runs >= 4 && stat.core_pass_rate < 0.5) reasons.push(`核心可判定通过率仅 ${(stat.core_pass_rate * 100).toFixed(1)}%`);
+        if (stat.core_verifiable >= 4 && stat.core_coverage_rate < 0.5 && stat.core_rejected / stat.core_verifiable >= 0.3) reasons.push(`核心完成度仅 ${(stat.core_coverage_rate * 100).toFixed(1)}%（${stat.core_rejected} 项核心功能被拒）`);
         notes.push(`${wire.name} 虽然收到了生成响应，但评级为「核心能力受限」：${reasons.join("，") || "关键能力受限"}。`);
       }
+      const coreFeatureSet = new Set(casebook.filter((c) => c.target === target && c.protocol === protocol && (c.layer ?? "core") === "core").map((c) => c.feature));
       const usageResults = capabilities.filter((c) => c.state === "difference" && c.feature === "流末尾的 token 用量");
       const usage = usageResults.find((c) => c.examples.some((e) => e.id === "D2-stream-include-usage")) ?? usageResults[0];
+      const coreDiff = capabilities.find((c) => c.state === "difference" && coreFeatureSet.has(c.feature));
       const named = capabilities.find((c) => c.state === "rejected" && /明确|点名/.test(c.actual) && !c.feature.startsWith("自动生成"));
-      const example = usage ?? named ?? capabilities.find((c) => c.state === "rejected" && !c.feature.startsWith("自动生成"));
-      if (example) evidenceExamples.push({ route: wire.name, item: example });
+      const example = usage ?? coreDiff ?? named ?? capabilities.find((c) => c.state === "rejected" && !c.feature.startsWith("自动生成"));
+      if (example) evidenceExamples.push({ layer: (usage || coreDiff) ? "core" : "edge", route: wire.name, item: example });
     }
     const models = new Set(stats.filter((s) => s.target === target && s.executed > 0).map((s) => s.model).filter(Boolean));
     const tested = models.size === 1 ? `${target} 的 ${[...models][0]}` : target;
@@ -289,9 +297,12 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
     }
     if (!connected.length && missing.length) summary.push(`${missing.join("、")} 本次未测。`);
     const contrasts = [...comparisons.values()].filter((c) => c.works.length && c.refused.length);
-    const contrast = contrasts.find((c) => c.refused.some((failure) => failure.actual.includes("明确"))) ?? contrasts[0];
+    const coreContrasts = contrasts.filter((c) => c.layer === "core");
+    const poolContrasts = coreContrasts.length ? coreContrasts : contrasts;
+    const contrast = poolContrasts.find((c) => c.refused.some((failure) => failure.actual.includes("明确"))) ?? poolContrasts[0];
     if (contrast) summary.push(`同一模型的${contrast.feature}在 ${contrast.works.join("、")} 上通过。${contrast.refused[0].route} 拒绝了同一场景。${contrast.refused[0].actual}`);
-    const concrete = evidenceExamples.find((ex) => ex.item.feature !== contrast?.feature && ex.item.state === "difference")
+    const concrete = evidenceExamples.find((ex) => ex.layer === "core" && ex.item.feature !== contrast?.feature && ex.item.state === "difference")
+      ?? evidenceExamples.find((ex) => ex.item.feature !== contrast?.feature && ex.item.state === "difference")
       ?? evidenceExamples.find((ex) => ex.item.feature !== contrast?.feature);
     if (concrete) summary.push(`${concrete.route} 在「${concrete.item.feature}」上：${concrete.item.actual} ${concrete.item.impact}`);
   }
@@ -328,17 +339,19 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
   const caseFeature = new Map<string, string>();
   for (const c of casebook) caseFeature.set(`${c.target}|${c.protocol}|${c.id}`, c.feature);
   const clusters: CustomerCluster[] = clusterFindings(data).map((g) => {
-    const probes = [...new Set(g.items.map((x) => caseLabel(x.probe_id)))];
-    const feature = g.items.map((x) => caseFeature.get(`${g.target}|${g.protocol}|${x.probe_id}`)).find(Boolean) ?? CLUSTER_LABELS[g.label];
+    const clusterProbes = [...new Set(g.items.map((x) => caseLabel(x.probe_id)))];
+    const msgFeature = g.items[0]?.message?.split("。", 1)[0]?.trim();
+    const feature = (msgFeature || undefined) ?? g.items.map((x) => caseFeature.get(`${g.target}|${g.protocol}|${x.probe_id}`)).find(Boolean) ?? CLUSTER_LABELS[g.label];
     return {
       severity: g.severity,
+      layer: g.layer,
       label: CLUSTER_LABELS[g.label],
       tier: CLUSTER_TIERS[g.evidence_tier],
       target: caseLabel(g.target),
       protocol: g.protocol,
       feature,
       count: g.count,
-      probes,
+      probes: clusterProbes,
     };
   });
   if (!summary.length) summary.push("本次报告没有可判定的协议运行记录。");
@@ -347,8 +360,8 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
     "原生接口定义字段的结构。托管工具、测试版功能和模型特性各有模型、部署及账户权限条件，请按实际需要的功能验收。",
     "用例按目标、协议和探针计数。同一用例可能有多条往返，也可能匹配多条结构规则。严重度按已复核的发现计数。",
   ];
-  if (casebook.some((c) => c.layer === "platform" || c.layer === "auto")) {
-    limitations.push("1P 平台托管特性（如 Computer Use、托管代码执行、联网搜索）与 SDK 自动字段探测单独展示，不计入通用协议兼容性通过率。");
+  if (casebook.some((c) => c.layer === "edge" || c.layer === "platform" || c.layer === "auto")) {
+    limitations.push("边缘特性与严格校验（Schema 矩阵、超界参数宽进校验、扩展枚举探测等）、1P 平台托管特性及自动字段探测与核心协议兼容分层统计，单独展示而不拉低核心兼容评级。");
   }
   const setupCount = casebook.filter((c) => c.verdict === "setup").length;
   if (setupCount > 0) {

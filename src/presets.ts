@@ -1,5 +1,5 @@
 // 共享预设套件：CLI (--preset) 与 Web 控制台共用，降低上手和花费门槛。
-import { isPlatformProbe } from "./probe_policy.ts";
+import { isPlatformProbe, probeLayer } from "./probe_policy.ts";
 import type { Probe, Protocol } from "./types.ts";
 
 export interface PresetDef {
@@ -97,8 +97,14 @@ const CROSS_PROTOCOL_IDS = new Set([
 export const PRESET_LIST: PresetDef[] = [
   {
     id: "compatibility",
-    title: "通用兼容性（推荐）",
-    description: "检查通用协议与模型推理兼容性（工具调用、多轮交互、JSON Schema、流式、推理、缓存、多模态、用量与错误信封），四大协议覆盖均衡。不含特定客户端方言/历史抓包（见 Agent 回放预设）、本地模拟专属探针、厂商 1P 平台特性、来源鉴伪、高成本边界与自动字段探测。",
+    title: "核心兼容（推荐）",
+    description: "聚焦日常业务与 Agent 核心协议能力（工具调用、并行与逆序回填、流式与流末尾用量、正向 JSON Schema、鉴权/畸形请求拦截、多轮推理与缓存、多模态读回），排除边缘严格校验与高成本观测项，快测、省流、结论直接。",
+    match: (p) => !p.mock_only && probeLayer(p) === "core" && !/^(?:K-|KR-)/.test(p.id),
+  },
+  {
+    id: "compatibility-full",
+    title: "深度兼容（含边缘与严格校验）",
+    description: "在核心兼容之上纳入 Schema 关键字矩阵、超界参数宽进校验、扩展枚举试探与多字符工具名等边缘检查（仍不含特定客户端方言、1P 平台特性、来源鉴伪、高成本边界与自动字段探测）。",
     match: (p) => !p.mock_only && p.pack !== "auto" && p.pack !== "identity" && p.cost !== "high" && !p.limit && !isPlatformProbe(p) && !/^(?:K-|KR-)/.test(p.id),
   },
   {

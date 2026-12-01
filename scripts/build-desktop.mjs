@@ -77,7 +77,7 @@ function createIconPng(size = 256) {
   ]);
 }
 
-for (const jsFile of [join("src", "ui", "app.js"), join("src", "ui", "ui_utils.js"), join("src", "ui", "ui_targets.js"), join("src", "ui", "case_explorer.js"), join("desktop", "main.mjs"), join("desktop", "preload.cjs")]) {
+for (const jsFile of [join("src", "ui", "app.js"), join("src", "ui", "ui_utils.js"), join("src", "ui", "ui_targets.js"), join("src", "ui", "ui_run.js"), join("src", "ui", "ui_results.js"), join("src", "ui", "ui_drawer.js"), join("src", "ui", "case_explorer.js"), join("desktop", "main.mjs"), join("desktop", "preload.cjs")]) {
   execFileSync(process.execPath, ["--check", jsFile], { stdio: "inherit" });
 }
 
@@ -86,7 +86,7 @@ execFileSync(process.execPath, [join("node_modules", "typescript", "bin", "tsc")
 });
 
 mkdirSync(join("dist", "ui"), { recursive: true });
-for (const file of ["index.html", "app.js", "ui_utils.js", "ui_targets.js", "app.css", "case_explorer.js"]) {
+for (const file of ["index.html", "app.js", "ui_utils.js", "ui_targets.js", "ui_run.js", "ui_results.js", "ui_drawer.js", "app.css", "case_explorer.js"]) {
   copyFileSync(join("src", "ui", file), join("dist", "ui", file));
 }
 

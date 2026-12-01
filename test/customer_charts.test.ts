@@ -182,7 +182,7 @@ test("1P platform probes and AUTO probes are separated from core compatibility p
   );
   const stats = buildTargetStats(report);
   const chatStats = stats.find((s) => s.protocol === "openai_chat")!;
-  assert.deepEqual(chatStats.layer_counts, { core: 2, platform: 1, auto: 1 });
+  assert.deepEqual(chatStats.layer_counts, { core: 2, edge: 0, platform: 1, auto: 1 });
   assert.equal(chatStats.core_scored_runs, 2);
   assert.equal(chatStats.core_pass_rate, 0.5);
 

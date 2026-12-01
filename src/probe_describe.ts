@@ -76,8 +76,11 @@ export function describe(p: Probe | undefined, r: ProbeRun, b: Obj, e: Expect): 
     return s(`${axis}边界`, CASE, "逐步增加一个输入值，记录实际通过与首次拒绝的位置。没有遇到拒绝不等于没有上限。");
   }
   if (p?.raw || /^KR-/.test(id)) {
-    const client = /^KR-codex-/.test(id) ? "Codex" : /^KR-pi-/.test(id) ? "pi" : /^KR-opencode-/.test(id) ? "opencode" : "客户端";
-    return s(`${client} 抓包请求回放${encrypted(b) ? "：含加密推理历史" : ""}`, "重放已记录的一次 HTTP 请求，不运行客户端程序", encrypted(b) ? "Responses 的 reasoning 项可携带上一轮返回的 encrypted_content。应使用同一环境实际签发的内容测试续接。" : "端点能读取这份历史请求，并返回客户端能解析的模型输出。", encrypted(b) ? OAI + "reasoning" : source);
+    const rawClient = p?.capture?.client ?? (/^KR-codex-/.test(id) ? "codex" : /^KR-pi-/.test(id) ? "pi" : /^KR-opencode-/.test(id) ? "opencode" : /^KR-claude-/.test(id) ? "claude" : "");
+    const client = rawClient === "codex" ? "Codex" : rawClient === "claude" ? "Claude Code" : rawClient === "opencode" || rawClient === "pi" ? rawClient : "客户端";
+    const prov = [p?.capture?.client_version ? `v${p.capture.client_version}` : "", p?.capture?.captured_at ?? ""].filter(Boolean).join(" / ");
+    const req = `重放已记录的一次 HTTP 请求，不运行客户端程序${prov ? `（录制基线 ${prov}）` : ""}`;
+    return s(`${client} 抓包请求回放${encrypted(b) ? "：含加密推理历史" : ""}`, req, encrypted(b) ? "Responses 的 reasoning 项可携带上一轮返回的 encrypted_content。应使用同一环境实际签发的内容测试续接。" : "端点能读取这份历史请求，并返回客户端能解析的模型输出。", encrypted(b) ? OAI + "reasoning" : source);
   }
   if (auxiliary(p, r)) {
     const path = p?.http?.path ?? p?.path?.[q] ?? r.turns?.[0]?.exchange?.url ?? "";

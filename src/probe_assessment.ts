@@ -1,6 +1,6 @@
 import { webCitations } from "./citations.ts";
 import { checkKeyOrder, validate } from "./jsonschema.ts";
-import type { Expect, Finding, Obj, Probe, ProbeRun, Protocol, ResponseIR, Turn } from "./types.ts";
+import type { Expect, Finding, FindingCode, Obj, Probe, ProbeRun, Protocol, ResponseIR, Turn } from "./types.ts";
 import { getPathAll, isObj, tryJson } from "./util.ts";
 import { usageChecks } from "./oracle.ts";
 import { auxiliary, errorFingerprint, inputRule, isPlatformProbe, negative, POLICY, policyKind, recordedErrorIssues, requestedSchema, resourceNotFound, type InputRule } from "./probe_policy.ts";
@@ -233,11 +233,12 @@ function core(s: Subject, p: Probe | undefined, r: ProbeRun, fs: readonly Findin
       }
       const first = calls(q, r.turns[0]), last = calls(q, t), called = new Set(r.turns.flatMap(turn => calls(q, turn).map(c => c.name)));
       const expectationFailed = !text || textCheck(text, e) !== true || (e.called_tools !== undefined && (!Array.isArray(e.called_tools) || e.called_tools.some(name => !called.has(name)))) || e.turns_min !== undefined && r.turns.length < e.turns_min || e.turns_max !== undefined && r.turns.length > e.turns_max || first.length < (p.expect_first?.tool_calls_min ?? 0) || last.length > (e.tool_calls_max ?? Infinity) || (e.finish !== undefined && (!Array.isArray(e.finish) || !finish || !e.finish.includes(finish)));
-      if (total && !r.notes?.includes("agent_incomplete") && !partial && !expectationFailed && str(text)) {
+      const needsToolCall = !!(e.tool_calls_min || e.called_tools?.length || p.expect_first?.tool_calls_min || (e.turns_min ?? 0) >= 3 || !p.agent?.then?.length);
+      if ((total > 0 || (!needsToolCall && r.turns.length >= 2)) && !r.notes?.includes("agent_incomplete") && !partial && !expectationFailed && str(text)) {
         if (num(e.cached_min) && !(num(t.ir?.metrics?.cached) && t.ir.metrics.cached >= e.cached_min)) {
           return result("uncertain", `共 ${r.turns.length} 轮。工具循环完成，但最终轮未观测到缓存命中（cached=${show(t.ir?.metrics?.cached)}，期望 ≥ ${e.cached_min}）。`, "工具循环可用，但不能据此证明前缀缓存生效或 cache_control 被透传。", "对比直连上游缓存字段并核对前缀长度与断点位置。");
         }
-        return result("verified", `共 ${r.turns.length} 轮。${total} 个${expectsCustom ? "自定义文本" : "工具"}调用都在各自的下一轮请求中找到对应回填，最后一轮得到文本答复。`, "本次请求链可以往返；没有实际运行客户端程序或本地命令。", "在生产客户端用真实工具结果复测最重要的任务。");
+        return result("verified", total > 0 ? `共 ${r.turns.length} 轮。${total} 个${expectsCustom ? "自定义文本" : "工具"}调用都在各自的下一轮请求中找到对应回填，最后一轮得到文本答复。` : `共 ${r.turns.length} 轮。多轮对话均正常返回文本答复（未触发工具调用）。`, "本次请求链可以往返；没有实际运行客户端程序或本地命令。", "在生产客户端用真实工具结果复测最重要的任务。");
       }
       return result("uncertain", total ? `已逐轮核对 ${total} 个工具调用的回填，但没有核实符合本场景要求的最终答复。` : `${code}；没有记录可配对的工具调用及回填。`, "这次工具循环没有完整验证，不能评价真实 Agent 任务能否完成。", "保留实际产生调用的各轮请求、响应及任务终态。");
     }
@@ -289,124 +290,196 @@ function core(s: Subject, p: Probe | undefined, r: ProbeRun, fs: readonly Findin
     if (got || visible === false && e.reasoning_present) return result(got ? "difference" : "uncertain", got ? "本例要求关闭可见推理，但响应仍含有推理内容或计数。" : "本例期望看到推理输出，但响应没有可识别的推理内容。", "只反映可见输出，不足以判断内部推理是否开关或参数被网关删除。", paired);
     if (visible === false && !e.reasoning_present && str(text)) return result("verified", "本次返回了文本答复，没有观察到公开的推理内容。", "符合本例对可见输出的要求；不能据此证明关闭了全部内部推理。", paired);
   }
+  if (Array.isArray(e.finish) && e.finish.length && finish && e.finish.includes(finish)
+    && (e.text_max_chars === undefined || (text?.length ?? 0) <= e.text_max_chars)
+    && (!e.stream_valid || (t.ir?.stream && num(t.ir.stream.events) && t.ir.stream.events > 0 && !t.ir.stream.violations?.some(v => !/usage chunks/i.test(v))))) {
+    return result("verified", `${code}；按预期结束于 ${show(t.ir?.finish_raw ?? finish)}${num(e.text_max_chars) ? `，正文长度 ${text?.length ?? 0} ≤ ${e.text_max_chars}` : ""}。`, "本次验证了指定的结束状态控制。", "结合业务模型的输出预算与推理开销核对实际截断位置。");
+  }
   if (!partial && str(text) && (e.text_matches?.length || e.text_not_matches?.length || e.text_max_chars !== undefined)) {
     const match = textCheck(text, e);
     return result(match === true ? "verified" : "uncertain", match === true ? `${code}。实收文本满足本场景的内容条件。` : match === false ? `${code}。实收文本没有满足本场景的内容条件。` : `${code}。本地无法安全复核这份报告的文本模式。`, "这是本次业务样例的实测结果，不能推断请求在转发中被改写。", "使用同一模型复测，必要时对照上游记录。", "依据本轮实际正文和场景约定，不展示用户内容。");
   }
   if (s.requirement === OBS || /^兼容端点推理扩展/.test(s.feature) || p?.compare || (s.feature !== "消息与文本答复" && !e.stream_valid && !e.text_matches?.length)) return accept();
-  if (e.stream_valid && t.ir?.stream && num(t.ir.stream.events) && t.ir.stream.events > 0 && !t.ir.stream.violations?.length && (str(text) || calls(q, t).some(c => c.valid))) return result("verified", `收到 ${t.ir.stream.events} 个流事件，探针能合成可读的生成结果。`, "本次流可按记录的协议读取。时延和扩展字段另行检查。", "在完整业务流中验证取消、断流与重连。");
+  if (e.stream_valid && t.ir?.stream && num(t.ir.stream.events) && t.ir.stream.events > 0 && !t.ir.stream.violations?.some(v => !/usage chunks/i.test(v)) && (str(text) || calls(q, t).some(c => c.valid))) return result("verified", `收到 ${t.ir.stream.events} 个流事件，探针能合成可读的生成结果。`, "本次流可按记录的协议读取。时延和扩展字段另行检查。", "在完整业务流中验证取消、断流与重连。");
   if (!e.stream_valid && str(text) && !partial && s.feature === "消息与文本答复" && !fs.some(f => f.label === "SEMANTIC_DEGRADED" || f.label === "PARAM_IGNORED")) return result("verified", `${code}；收到可读的文本答复${wire ? `，位置为 ${TEXT_PATH[q]}` : "（旧记录只保留解析结果）"}。`, "这次文本生成可用；不能外推到工具、流式或其他模型。", "按业务所需的具体功能继续核对。");
   return accept();
 }
 
+const MOCK_FIELD_MAP: Partial<Record<FindingCode, string>> = {
+  MOCK_SYSTEM_INJECTED: "系统指令",
+  MOCK_SYSTEM_MODIFIED: "系统指令",
+  MOCK_SIGNATURE_FORGED: "推理签名",
+  MOCK_SIGNATURE_MISSING: "推理签名",
+  MOCK_SIGNATURE_REJECTED: "推理签名",
+  MOCK_SCHEMA_REWRITTEN: "结构约束",
+  MOCK_TOOL_CHOICE_REWRITTEN: "工具选择范围",
+  MOCK_TOOL_REWRITTEN: "工具定义或调用",
+  MOCK_RESPONSE_TOOL_COUNT_MISMATCH: "工具定义或调用",
+  MOCK_RESPONSE_TOOL_REWRITTEN: "工具定义或调用",
+  MOCK_RESPONSE_ARGS_RESERIALIZED: "工具定义或调用",
+  MOCK_BETA_HEADER_REWRITTEN: "anthropic-beta",
+  MOCK_HEADER_REWRITTEN: "请求或响应头",
+  MOCK_ERROR_STATUS_REMAPPED: "请求或响应头",
+  MOCK_RETRY_AFTER_DROPPED: "请求或响应头",
+  MOCK_REASONING_REWRITTEN: "推理设置",
+  MOCK_MAX_TOKENS_REWRITTEN: "输出预算",
+  MOCK_MODEL_REWRITTEN: "模型标识",
+  MOCK_RESPONSE_CITATION_REWRITTEN: "引用及其来源",
+  MOCK_CACHE_CONTROL_DROPPED: "缓存断点",
+  MOCK_STOP_DROPPED: "停止串",
+  MOCK_TEMPERATURE_REWRITTEN: "temperature",
+  MOCK_STREAM_OPTIONS_INJECTED: "stream_options",
+};
+
 function observation(f: Finding, p: Probe | undefined, r: ProbeRun, s: Subject, n: number, e: Expect): Assessment | undefined {
   const q = r.protocol, t = r.turns[n - 1], ir = t?.ir, b = bodyOf(t), sent = requestOf(r, n - 1), status = statusOf(t);
+  const c = f.code;
   const m = (typeof f.message === "string" ? f.message : "").replace(/^candidate\[\d+\]: /, "");
   const ev = isObj(f.evidence) ? f.evidence : {};
   const out = (name: string, state: Assessment["state"], req: string, exp: string, actual: string, impact: string, next: string, basis = recorded, link = API[q]) => row(subject(name, req, exp, link), n, state, actual, impact, next, basis);
-  const cmp = f.evidence_tier === "baseline_diff" || /^(?:baseline (?:accepted|rejected|executed)|fields missing vs baseline:|extra fields vs baseline:)/.test(m);
+  const cmp = c ? c.startsWith("BASELINE_") : (f.evidence_tier === "baseline_diff" || /^(?:baseline (?:accepted|rejected|executed)|fields missing vs baseline:|extra fields vs baseline:)/.test(m));
   if (cmp) {
     const basis = "依据报告中针对同一探针的直连对照记录；不同模型、版本或权限仍会影响比较。";
     let actual: string;
-    const path = safePath(/^type changed:\s*(\S+?):/.exec(m)?.[1]);
-    if (/no (?:usable )?baseline|^baseline skipped/.test(m)) actual = "未取得这项测试可用的直连响应。";
-    else if (/direct baseline also rejected/.test(m)) actual = `直连对照和当前端点都拒绝了此样例（当前为 ${http(status)}）。`;
-    else if (/^baseline accepted/.test(m)) actual = `直连对照接受了本例，当前端点返回 ${http(status)}。`;
-    else if (/^baseline rejected/.test(m)) actual = `直连对照拒绝了本例，当前端点接受了请求（${http(status)}）。`;
-    else if (/^(fields missing|extra fields)/.test(m)) { const paths = Array.isArray(f.evidence) ? f.evidence.map(safePath).filter(Boolean).slice(0, 3) : []; actual = `比直连样本${f.label === "MISSING" ? "少了" : "多了"}响应字段${paths.length ? `：${paths.join("、")}` : "（字段名未安全保留）"}。可选字段也会随输出变化。`; }
-    else if (path) actual = `与直连记录比较，${path} 的 JSON 类型不同。`;
-    else if (/baseline executed/.test(m)) actual = "直连响应有服务端工具执行记录，当前响应没有相应记录。";
-    else if (/finish|stop reason/.test(m)) actual = `两侧的结束信号不同；当前 ${FINISH_PATH[q]} 为 ${show(ir?.finish_raw)}。`;
-    else if (/error status/.test(m)) actual = `两侧拒绝状态不同；当前为 ${http(status)}。`;
-    else if (/error/.test(m)) actual = "直连和当前响应的错误字段或结构不同。";
-    else if (/stream/.test(m)) actual = "直连和当前响应的流事件序列不同；不同的合法分块也可能造成差别。";
-    else if (/tool call\(s\)|candidate|turn\(s\)/.test(m)) actual = `两次场景的轮数、候选数或调用数不同；当前共 ${r.turns.length} 轮。`;
-    else if (/model/.test(m)) actual = "响应回显的模型标识不同；名称别名不能证明实际换了模型。";
+    const path = safePath(typeof ev.path === "string" ? ev.path : (!c ? /^type changed:\s*(\S+?):/.exec(m)?.[1] : undefined));
+    if (c === "BASELINE_MISSING" || c === "BASELINE_SKIPPED" || (!c && /no (?:usable )?baseline|^baseline skipped/.test(m))) actual = "未取得这项测试可用的直连响应。";
+    else if (c === "BASELINE_ALSO_REJECTED" || (!c && /direct baseline also rejected/.test(m))) actual = `直连对照和当前端点都拒绝了此样例（当前为 ${http(status)}）。`;
+    else if (c === "BASELINE_REJECT_FLIP" || (!c && /^baseline accepted/.test(m))) actual = `直连对照接受了本例，当前端点返回 ${http(status)}。`;
+    else if (c === "BASELINE_ACCEPT_FLIP" || (!c && /^baseline rejected/.test(m))) actual = `直连对照拒绝了本例，当前端点接受了请求（${http(status)}）。`;
+    else if (c === "BASELINE_MISSING_FIELDS" || c === "BASELINE_EXTRA_FIELDS" || (!c && /^(fields missing|extra fields)/.test(m))) { const paths = Array.isArray(f.evidence) ? f.evidence.map(safePath).filter(Boolean).slice(0, 3) : []; actual = `比直连样本${f.label === "MISSING" ? "少了" : "多了"}响应字段${paths.length ? `：${paths.join("、")}` : "（字段名未安全保留）"}。可选字段也会随输出变化。`; }
+    else if ((c === "BASELINE_TYPE_CHANGED" || !c) && path) actual = `与直连记录比较，${path} 的 JSON 类型不同。`;
+    else if (c === "BASELINE_SERVER_TOOL_SKIPPED" || (!c && /baseline executed/.test(m))) actual = "直连响应有服务端工具执行记录，当前响应没有相应记录。";
+    else if (c === "BASELINE_FINISH_DIFF" || (!c && /finish|stop reason/.test(m))) actual = `两侧的结束信号不同；当前 ${FINISH_PATH[q]} 为 ${show(ir?.finish_raw)}。`;
+    else if (c === "BASELINE_ERROR_STATUS_DIFF" || (!c && /error status/.test(m))) actual = `两侧拒绝状态不同；当前为 ${http(status)}。`;
+    else if (c === "BASELINE_ERROR_DIFF" || (!c && /error/.test(m))) actual = "直连和当前响应的错误字段或结构不同。";
+    else if (c === "BASELINE_STREAM_DIFF" || (!c && /stream/.test(m))) actual = "直连和当前响应的流事件序列不同；不同的合法分块也可能造成差别。";
+    else if (c === "BASELINE_COUNT_DIFF" || (!c && /tool call\(s\)|candidate|turn\(s\)/.test(m))) actual = `两次场景的轮数、候选数或调用数不同；当前共 ${r.turns.length} 轮。`;
+    else if (c === "BASELINE_MODEL_DIFF" || (!c && /model/.test(m))) actual = "响应回显的模型标识不同；名称别名不能证明实际换了模型。";
     else actual = "同项直连记录与本端点的回包不同；记录不足以定位转发中的哪一步。";
     return out(s.feature + "的直连对照", f.label === "INCONCLUSIVE" ? "uncertain" : "difference", "实测对照，不是协议的静态要求", "同样输入、模型和条件下，比较两侧的受理结果或原生响应。", actual, "只说明这两次测量的关系；不能单凭差异确定由哪一层造成。", "保持模型和权限一致，再对照两侧请求与响应。", basis);
   }
-  if ((f.label === "REJECT_FLIP" || f.label === "ACCEPT_FLIP") && !/\(\d+\/\d+ samples\)/.test(m)) return; // The core row already describes this turn's status.
-  if (/\((\d{1,6})\/(\d{1,6}) samples\)$/.test(m)) { const [, count, all] = /\((\d{1,6})\/(\d{1,6}) samples\)$/.exec(m)!; return out(s.feature + "的重复测量", "uncertain", CASE, s.expected, `共 ${all} 次采样，其中 ${count} 次未达到同一条验收条件。单次保存的原始往返不一定就是失败采样。`, "不能用某一次的错误原因解释所有采样。", "分开保留每次失败请求，再检查复现条件。"); }
-  if (/^hidden content suspected|^token count is not linear/.test(m)) {
+  const sampleCount = num(ev.sample_failures) && num(ev.sample_total)
+    ? [String(ev.sample_failures), String(ev.sample_total)]
+    : (!c ? /\((\d{1,6})\/(\d{1,6}) samples\)$/.exec(m)?.slice(1) : undefined);
+  if ((f.label === "REJECT_FLIP" || f.label === "ACCEPT_FLIP") && !sampleCount) return; // The core row already describes this turn's status.
+  if (sampleCount) { const [count, all] = sampleCount; return out(s.feature + "的重复测量", "uncertain", CASE, s.expected, `共 ${all} 次采样，其中 ${count} 次未达到同一条验收条件。单次保存的原始往返不一定就是失败采样。`, "不能用某一次的错误原因解释所有采样。", "分开保留每次失败请求，再检查复现条件。"); }
+  if (c === "INPUT_TOKENS_EXCEEDED" || c === "INPUT_TOKENS_NONLINEAR" || (!c && /^hidden content suspected|^token count is not linear/.test(m))) {
     if (num(ir?.metrics?.input) && s.feature === "输入用量与探针阈值") return;
     const count = ev.input_tokens ?? ir?.metrics?.input, lim = ev.max ?? e.input_tokens_max, range = ev.range ?? e.input_tokens_range;
     return out("输入用量与探针阈值", "difference", "经验阈值，不是官方计费标准", num(lim) ? `本例把 ${lim} 个输入 token 作为核查阈值。` : Array.isArray(range) && range.length === 2 && range.every(num) ? `本例估算区间为 ${range[0]} 至 ${range[1]} 个输入 token。` : "用量应与同模型、同分词器的对照样例比较。", num(count) ? `响应报告 ${count} 个输入 token，落在探针预期之外。` : "报告指出用量偏离样例阈值，旧记录未保存可复核的数值。", "此数值不是实际账单，也不能证明注入了提示词。", "用同一模型对照分词计数、实际转发内容和账单。");
   }
   const journal = r.mock?.findLast(j => j?.turn === n);
-  const isJournal = f.label === "REQUEST_REWRITE" || f.label === "RESPONSE_REWRITE" || f.label === "UPSTREAM_INVALID" || f.label === "SIGNATURE_FORGED" || /^(?:reasoning signature was not replayed upstream|upstream (?:returned HTTP|429 carried))/.test(m);
+  const isJournal = c
+    ? (c.startsWith("MOCK_") && c !== "MOCK_NO_UPSTREAM_REQUEST")
+    : (f.label === "REQUEST_REWRITE" || f.label === "RESPONSE_REWRITE" || f.label === "UPSTREAM_INVALID" || f.label === "SIGNATURE_FORGED" || /^(?:reasoning signature was not replayed upstream|upstream (?:returned HTTP|429 carried))/.test(m));
   if (isJournal && journal) {
     const side = f.label === "REQUEST_REWRITE" ? "转发请求" : f.label === "RESPONSE_REWRITE" ? "回传响应" : "上游校验";
-    const field = /system prompt/.test(m) ? "系统指令" : /signature/.test(m) ? "推理签名" : /schema|structured output/.test(m) ? "结构约束" : /tool_choice|allowed tool/.test(m) ? "工具选择范围" : /tool|arguments/.test(m) ? "工具定义或调用" : /anthropic-beta/.test(m) ? "anthropic-beta" : /header|retry-after|anthropic-version/.test(m) ? "请求或响应头" : /reasoning|thinking/.test(m) ? "推理设置" : /max tokens/.test(m) ? "输出预算" : /model name/.test(m) ? "模型标识" : /web citation/.test(m) ? "引用及其来源" : /cache_control/.test(m) ? "缓存断点" : /stop sequence/.test(m) ? "停止串" : /temperature/.test(m) ? "temperature" : /stream_options/.test(m) ? "stream_options" : "字段";
+    const field = (c && MOCK_FIELD_MAP[c]) ?? (!c
+      ? (/system prompt/.test(m) ? "系统指令" : /signature/.test(m) ? "推理签名" : /schema|structured output/.test(m) ? "结构约束" : /tool_choice|allowed tool/.test(m) ? "工具选择范围" : /tool|arguments/.test(m) ? "工具定义或调用" : /anthropic-beta/.test(m) ? "anthropic-beta" : /header|retry-after|anthropic-version/.test(m) ? "请求或响应头" : /reasoning|thinking/.test(m) ? "推理设置" : /max tokens/.test(m) ? "输出预算" : /model name/.test(m) ? "模型标识" : /web citation/.test(m) ? "引用及其来源" : /cache_control/.test(m) ? "缓存断点" : /stop sequence/.test(m) ? "停止串" : /temperature/.test(m) ? "temperature" : /stream_options/.test(m) ? "stream_options" : "字段")
+      : "字段");
     const state = f.label === "SIGNATURE_FORGED" && !["missing", "mismatch", "forged"].includes(journal.signature_check ?? "") ? "uncertain" : "difference";
     let actual = `${side}在${field}上出现差异。`;
-    if (field === "系统指令") actual = /injected/.test(m) ? "对照客户端请求和模拟上游实收请求，后者多了系统指令。" : "对照客户端请求和模拟上游实收请求，系统指令内容不同。";
-    else if (/^upstream emitted/.test(m)) actual = `模拟上游记录了 ${Array.isArray(journal.emitted) ? journal.emitted.length : 0} 个工具调用，客户端解析出 ${calls(q, t).length} 个。`;
+    if (c === "MOCK_SYSTEM_INJECTED" || (!c && field === "系统指令" && /injected/.test(m))) actual = "对照客户端请求和模拟上游实收请求，后者多了系统指令。";
+    else if (c === "MOCK_SYSTEM_MODIFIED" || (!c && field === "系统指令")) actual = "对照客户端请求和模拟上游实收请求，系统指令内容不同。";
+    else if (c === "MOCK_RESPONSE_TOOL_COUNT_MISMATCH" || (!c && /^upstream emitted/.test(m))) actual = `模拟上游记录了 ${Array.isArray(journal.emitted) ? journal.emitted.length : 0} 个工具调用，客户端解析出 ${calls(q, t).length} 个。`;
     else if (field === "推理签名") actual = journal.signature_check === "missing" ? "模拟上游没有收到需要回填的签名。" : journal.signature_check === "forged" || journal.signature_check === "mismatch" ? "模拟上游实收的签名与该上游先前签发的内容不一致。" : "报告标出了签名差异，日志未保留对应的签名校验结果。";
     else if (f.label === "UPSTREAM_INVALID") actual = `模拟上游的实收请求触发结构检查，模拟上游返回 ${http(journal.status)}。`;
-    else if (/^upstream returned HTTP/.test(m)) actual = `模拟上游返回 ${http(journal.status)}，客户端收到 ${http(status)}。`;
-    else if (/^same-protocol passthrough changed (\d{1,9})/.test(m)) actual = `同协议对照发现 ${/^same-protocol passthrough changed (\d{1,9})/.exec(m)![1]} 处字段变化。`;
-    else if (/re-serialized/.test(m)) actual = "两侧参数的 JSON 内容相同，序列化字节不同。";
+    else if (c === "MOCK_ERROR_STATUS_REMAPPED" || (!c && /^upstream returned HTTP/.test(m))) actual = `模拟上游返回 ${http(journal.status)}，客户端收到 ${http(status)}。`;
+    else if (c === "MOCK_PASSTHROUGH_CHANGED" || (!c && /^same-protocol passthrough changed (\d{1,9})/.test(m))) {
+      const changedCount = num(ev.count) ? ev.count : Number(/^same-protocol passthrough changed (\d{1,9})/.exec(m)?.[1] ?? 0);
+      if (changedCount) actual = `同协议对照发现 ${changedCount} 处字段变化。`;
+    }
+    else if (c === "MOCK_RESPONSE_ARGS_RESERIALIZED" || (!c && /re-serialized/.test(m))) actual = "两侧参数的 JSON 内容相同，序列化字节不同。";
     return out(`模拟上游：${field}`, state, "可控上游的两侧记录；限于这个测试环境", `在需要透传${field}时，应能将客户端与上游同轮记录对应起来。`, actual, "可以定位到这段受控链路；不能外推到未记录的生产上游。", "核对对应方向的协议转换规则；字节、名称与实际语义应分开处理。", "依据客户端往返和同轮模拟上游日志。");
   }
-  if (r.twin && /stream(?:ed|ing)? (?:and|variant|text|but)|non-stream|when streamed|nonstream/i.test(m)) {
+  const isTwin = c ? c.startsWith("TWIN_") : /stream(?:ed|ing)? (?:and|variant|text|but)|non-stream|when streamed|nonstream/i.test(m);
+  if (r.twin && isTwin) {
     const a = r.turns[0], b = r.twin, split = a.ir?.stream || (!b.ir?.stream && owns(requestOf(r, 0), "stream") && a.exchange?.request_body?.stream === true) ? [a, b] : [b, a];
     const [stream, sync] = split;
-    const fact = /input token|billed/.test(m) ? `流式 input 为 ${show(stream.ir?.metrics?.input)}，非流式为 ${show(sync.ir?.metrics?.input)}` : /tool call/.test(m) ? `流式和非流式分别有 ${calls(q, stream).length}、${calls(q, sync).length} 个工具调用，调用内容未完全一致` : /finish/.test(m) ? `结束信号分别为 ${show(stream.ir?.finish_raw)} 和 ${show(sync.ir?.finish_raw)}` : /text/.test(m) ? `两次返回的文本不同（字符数 ${nativeText(q, stream)?.length ?? 0} 和 ${nativeText(q, sync)?.length ?? 0}）` : `流式为 ${http(statusOf(stream))}，非流式为 ${http(statusOf(sync))}，两份结果未通过同一项检查`;
+    const fact = (c === "TWIN_USAGE_DIFF" || (!c && /input token|billed/.test(m))) && f.label === "USAGE_ARITH" && !(!c && /output tokens/.test(m))
+      ? `流式 input 为 ${show(stream.ir?.metrics?.input)}，非流式为 ${show(sync.ir?.metrics?.input)}（output 分别为 ${show(stream.ir?.metrics?.output)}、${show(sync.ir?.metrics?.output)}）`
+      : c === "TWIN_TOOL_CALLS_DIFF" || (!c && /tool call/.test(m)) ? `流式和非流式分别有 ${calls(q, stream).length}、${calls(q, sync).length} 个工具调用，调用内容未完全一致`
+      : c === "TWIN_FINISH_DIFF" || (!c && /finish/.test(m)) ? `结束信号分别为 ${show(stream.ir?.finish_raw)} 和 ${show(sync.ir?.finish_raw)}`
+      : c === "TWIN_TEXT_DIFF" || c === "TWIN_TEXT_DRIFT" || (!c && /text/.test(m)) ? `两次返回的文本不同（字符数 ${nativeText(q, stream)?.length ?? 0} 和 ${nativeText(q, sync)?.length ?? 0}）`
+      : `流式为 ${http(statusOf(stream))}，非流式为 ${http(statusOf(sync))}，两份结果未通过同一项检查`;
     return out("流式与非流式对照", "difference", "同一输入的两次采样，只切换流式选项", "两种传输方式都应提供可用的结果；模型文本并不保证逐字相同。", `${fact}。`, "差异可能影响两种客户端路径；这不能单独证明丢包、篡改或额外收费。", "固定设置重复采样，区分输出随机性与稳定的结构差异。", "依据这一次保存的流式与非流式实测。");
   }
-  if (q === "openai_chat" && /usage (?:chunk|arrived)|include_usage:/.test(m)) return usageAssessment(r, n);
+  if (q === "openai_chat" && (c === "STREAM_USAGE_CHUNK_COUNT" || c === "STREAM_USAGE_VIOLATION" || c === "STREAM_USAGE_WARNING" || (!c && /usage (?:chunk|arrived)|include_usage:/.test(m)))) return usageAssessment(r, n);
   if (f.label === "STREAM_BUFFERED") {
     const timing = ir?.stream?.timing ?? (isObj(ev.target) ? ev.target : ev);
     return out("流式内容到达时间", timing && num(timing.content_chunks) ? "difference" : "uncertain", "体验指标，协议未保证固定分片间隔", "交互客户端希望内容随生成陆续到达，而不是集中在末尾。", num(timing?.content_chunks) && num(timing.span_ms) && num(timing.total_ms) ? `${timing.content_chunks} 个内容片段集中在 ${Math.round(timing.span_ms)} 毫秒内到达；总耗时 ${Math.round(timing.total_ms)} 毫秒。` : "报告记录了到达时间过于集中，但旧记录缺少完整的分片计时。", "用户可能要等较久才看到文字；不能由此断言网关伪造流式。", "重复测量，并分别记录上游、代理与客户端的首片时间。", "依据客户端实收事件的时间戳。");
   }
-  if (f.label === "STREAM_GRAMMAR" || /mid-stream|stream.error/.test(m)) {
-    const issue = /\[DONE\]/.test(m) ? q === "openai_chat" ? "未按预期收到 [DONE] 结束标记" : "观察到本协议不以其作为终态的 [DONE] 标记" : /reasoning delta arrived after/.test(m) ? "正文后仍出现了推理增量；这是扩展输出的顺序观察" : /no finish|missing.*terminal/.test(m) ? `没有读到预期结束信号（${FINISH_PATH[q]}）` : /index|sequence_number/.test(m) ? "流式片段的索引或序号缺失、重复或顺序异常" : /tool_call|arguments/.test(m) ? "工具调用的流式增量未能按预期拼成完整调用" : /non-JSON/.test(m) ? "收到无法解析为 JSON 的数据片段" : /expected a streamed response/.test(m) ? "请求期待事件流，实际未识别到 SSE 响应" : /error/.test(m) ? "中途错误的传递或终止方式未达到本例要求" : "记录中的开始、增量或结束事件没有按预期配对";
-    return out("流式事件与终止", ir?.stream || t?.exchange?.json ? "difference" : "uncertain", /reasoning delta/.test(m) ? "扩展的可见顺序，不是通用协议要求" : CASE, "应能区分内容增量、错误与终止，正确拼接本轮的输出。", `${issue}。${num(ir?.stream?.events) ? `本轮共 ${ir.stream.events} 个事件。` : ""}`, "依赖特定顺序的流式客户端可能无法完整解析。", "核对该协议原始事件及其终止方式，不从最终文本反推分片。");
+  if (f.label === "STREAM_GRAMMAR" || c === "STREAM_MISSING" || c === "STREAM_ERROR_SWALLOWED" || (!c && /mid-stream|stream.error/.test(m))) {
+    const issue = c === "STREAM_MISSING" ? "请求期待事件流，实际未识别到 SSE 响应"
+      : c === "STREAM_ERROR_SWALLOWED" ? "中途错误的传递或终止方式未达到本例要求"
+      : /\[DONE\]/.test(m) ? q === "openai_chat" ? "未按预期收到 [DONE] 结束标记" : "观察到本协议不以其作为终态的 [DONE] 标记"
+      : /reasoning delta arrived after/.test(m) ? "正文后仍出现了推理增量；这是扩展输出的顺序观察"
+      : /no finish|missing.*terminal/.test(m) ? `没有读到预期结束信号（${FINISH_PATH[q]}）`
+      : /index|sequence_number/.test(m) ? "流式片段的索引或序号缺失、重复或顺序异常"
+      : /tool_call|arguments/.test(m) ? "工具调用的流式增量未能按预期拼成完整调用"
+      : /non-JSON/.test(m) ? "收到无法解析为 JSON 的数据片段"
+      : /expected a streamed response/.test(m) ? "请求期待事件流，实际未识别到 SSE 响应"
+      : /error/.test(m) ? "中途错误的传递或终止方式未达到本例要求"
+      : "记录中的开始、增量或结束事件没有按预期配对";
+    return out("流式事件与终止", ir?.stream || t?.exchange?.json ? "difference" : "uncertain", c === "STREAM_WARNING" || (!c && /reasoning delta/.test(m)) ? "扩展的可见顺序，不是通用协议要求" : CASE, "应能区分内容增量、错误与终止，正确拼接本轮的输出。", `${issue}。${num(ir?.stream?.events) ? `本轮共 ${ir.stream.events} 个事件。` : ""}`, "依赖特定顺序的流式客户端可能无法完整解析。", "核对该协议原始事件及其终止方式，不从最终文本反推分片。");
   }
-  if (f.code === "MODEL_SPOOF_TOKENIZER" || /^suspected model spoofing:/.test(m)) {
+  if (c === "MODEL_SPOOF_TOKENIZER" || (!c && /^suspected model spoofing:/.test(m))) {
     return out("模型身份与分词器核验", "difference", "跨模型分词器确定性锚点校验", "声称模型家族的分词器行为应与锚点输入 token 差值一致。", f.message, "网关可能存在换芯或路由至其他模型家族。", "核对上游路由映射，并用同模型直连基线复测锚点探针。", "依据同目标的固定分词器锚点输入 token 差值。");
   }
-  if (f.code === "ATTRIBUTION_MISMATCH" || /^attribution mismatch/.test(m)) {
+  if (c === "ATTRIBUTION_MISMATCH" || (!c && /^attribution mismatch/.test(m))) {
     return out("来源归属与声明核验", "difference", "多维特征档案与目标声明交叉校验", "目标实测响应特征应与声称的上游来源一致。", f.message, "实际提供服务的上游可能与目标声明不符。", "查看来源归属报告中的命中与冲突证据。", "依据跨探针特征向量与档案匹配结果。");
   }
-  if (f.code === "TOOL_FINISH_MISMATCH" || /tool call\(s\) but finish reason is/.test(m)) {
+  if (c === "TOOL_FINISH_MISMATCH" || (!c && /tool call\(s\) but finish reason is/.test(m))) {
     return out("工具调用与结束原因一致性", "difference", NATIVE, "返回客户端工具调用时，Chat 应使用 finish_reason=tool_calls，Anthropic 应使用 stop_reason=tool_use。", `本轮返回了工具调用，但结束原因写成了 ${show(ir?.finish_raw)}。`, "按结束原因驱动工具循环的 Agent 会误判为对话结束而中断工具执行。", "检查网关对 finish_reason / stop_reason 的协议映射逻辑。");
   }
-  if (f.label === "USAGE_ARITH" || /cached.token|prompt.cache|cache (?:hit|stability)|cached tokens/.test(m)) {
+  if (f.label === "USAGE_ARITH" || c === "REASONING_TOKENS_ZERO" || c?.startsWith("CACHE_") || (!c && /cached.token|prompt.cache|cache (?:hit|stability)|cached tokens/.test(m))) {
     const met = ir?.metrics, u = b?.usage ?? b?.usageMetadata ?? ir?.usage;
-    const cache = /cache/i.test(m), tok = cache ? met?.cached : met?.input;
+    const cache = c ? c.startsWith("CACHE_") : /cache/i.test(m), tok = cache ? met?.cached : met?.input;
     const samples = [met, ...(Array.isArray(r.samples) ? r.samples.map(x => Array.isArray(x?.ir) ? x.ir.at(-1)?.metrics : undefined) : [])].map(x => cache ? x?.cached : x?.input).filter(num);
-    const detail = /total_tokens/.test(m) && num(u?.total_tokens) ? `响应 total_tokens=${u.total_tokens}，输入=${show(met?.input)}，输出=${show(met?.output)}。` : /reasoning_tokens=0/.test(m) ? `响应报告 reasoning_tokens=0；另有 ${num(ir?.reasoning_chars) ? ir.reasoning_chars : 0} 个可见推理字符。` : samples.length > 1 ? `${samples.length} 次有计数的响应中，${cache ? "缓存" : "输入"} token 从 ${Math.min(...samples)} 到 ${Math.max(...samples)}。` : cache ? `本轮缓存 token：${show(tok)}${num(e.cached_min) ? `；本例希望至少 ${e.cached_min}` : ""}。` : `响应的输入、输出 token 分别为 ${show(met?.input)}、${show(met?.output)}；报告记录了计数间的不一致。`;
-    return out(cache ? "缓存命中与用量" : "token 用量核算", /no .*field|cache not hit|no prompt-cache hit|only \d+ successful/.test(m) || !u && !samples.length ? "uncertain" : "difference", cache ? "缓存命中有前提；用量不能代替账单" : "字段有明确含义，实扣金额需要账单验证", cache ? "满足缓存条件的重复前缀可能产生 cached token；区分未返回字段与明确为零。" : "应按协议核对总量、输入、输出及各分项的关系。", detail, "这份用量不直接证明多收费、删历史或改写请求。", "用同一模型重复测量，并将上游用量明细和实际账单对齐。");
+    const detail = /total_tokens/.test(m) && num(u?.total_tokens) ? `响应 total_tokens=${u.total_tokens}，输入=${show(met?.input)}，输出=${show(met?.output)}。` : (c === "REASONING_TOKENS_ZERO" || (!c && /reasoning_tokens=0/.test(m))) ? `响应报告 reasoning_tokens=0；另有 ${num(ir?.reasoning_chars) ? ir.reasoning_chars : 0} 个可见推理字符。` : samples.length > 1 ? `${samples.length} 次有计数的响应中，${cache ? "缓存" : "输入"} token 从 ${Math.min(...samples)} 到 ${Math.max(...samples)}。` : cache ? `本轮缓存 token：${show(tok)}${num(e.cached_min) ? `；本例希望至少 ${e.cached_min}` : ""}。` : `响应的输入、输出 token 分别为 ${show(met?.input)}、${show(met?.output)}；报告记录了计数间的不一致。`;
+    const cacheUncertain = c
+      ? (c === "CACHE_FIELD_MISSING" || c === "CACHE_NO_HIT" || c === "CACHE_BELOW_MIN" || c === "CACHE_STABILITY_INCONCLUSIVE")
+      : /no .*field|cache not hit|no prompt-cache hit|only \d+ successful/.test(m);
+    return out(cache ? "缓存命中与用量" : "token 用量核算", cacheUncertain || !u && !samples.length ? "uncertain" : "difference", cache ? "缓存命中有前提；用量不能代替账单" : "字段有明确含义，实扣金额需要账单验证", cache ? "满足缓存条件的重复前缀可能产生 cached token；区分未返回字段与明确为零。" : "应按协议核对总量、输入、输出及各分项的关系。", detail, "这份用量不直接证明多收费、删历史或改写请求。", "用同一模型重复测量，并将上游用量明细和实际账单对齐。");
   }
-  if (s.feature === "联网搜索与来源引用" && /citation|server-side tool|web source|search failed|grounding|url_citation/.test(m) && t) return searchResult(q, t, isObj(sent) ? sent : {}, s, n);
-  if (/server-side tool was not executed/.test(m) && e.server_tool && ["托管代码执行", "网页抓取", "网址检索", "Agent Skills", "图像输入或输出"].includes(s.feature)) return;
-  if (/^response body (?:has no )?"/.test(m) && t) {
+  if (s.feature === "联网搜索与来源引用" && (c === "WEB_CITATION_ISSUE" || c === "CITATIONS_BELOW_MIN" || c === "SERVER_TOOL_NOT_EXECUTED" || (!c && /citation|server-side tool|web source|search failed|grounding|url_citation/.test(m))) && t) return searchResult(q, t, isObj(sent) ? sent : {}, s, n);
+  if ((c === "SERVER_TOOL_NOT_EXECUTED" || (!c && /server-side tool was not executed/.test(m))) && e.server_tool && ["托管代码执行", "网页抓取", "网址检索", "Agent Skills", "图像输入或输出"].includes(s.feature)) return;
+  if ((c === "BODY_FIELD_MISSING" || c === "BODY_FIELD_MISMATCH" || (!c && /^response body (?:has no )?"/.test(m))) && t) {
     if (s.feature === "后台生成" && b?.status === "completed") return;
-    const path = /^response body (?:has no )?"([^"]{1,150})"/.exec(m)?.[1];
-    if (path) return bodyCheck(s, n, t, path, e.body_matches?.[path]);
+    const path = typeof ev.path === "string" ? ev.path : (!c ? /^response body (?:has no )?"([^"]{1,150})"/.exec(m)?.[1] : undefined);
+    if (path) return bodyCheck(s, n, t, path, typeof ev.pattern === "string" ? ev.pattern : e.body_matches?.[path]);
   }
-  if (/^response model/.test(m)) return out("模型标识回显", "difference", "模型别名观察，不是模型身份的证明", "请求模型与响应 model 或 modelVersion 可逐项对照。", "本次响应的模型标识与请求不同（不展示私有标识）。", "可能是部署别名，不能认定换了底层模型。", "核对该端点公开的别名映射和实际路由日志。");
-  if (/^tool_call\[\d+\] (?:arguments|has no)/.test(m)) return out("工具调用的名称、标识与参数", "difference", NATIVE, TOOL_CALL[q] + "。", /has no id/.test(m) ? "实际返回的调用缺少可回填的标识。" : /has no name/.test(m) ? "实际调用没有工具名。" : `本轮有 ${calls(q, t).filter(c => !c.valid).length} 个调用的标识、名称或参数未能按原生类型解析。`, "客户端可能无法分派调用或回填对应结果。", "检查调用的原生字段和 JSON 类型，并区分普通函数与自定义文本工具。", recorded, TOOL_DOC[q]);
-  if (/^(?:\d+ tool call\(s\), expected|call to disallowed tool|tool ".+?" was never called)/.test(m)) {
+  if (c === "MODEL_ECHO_MISMATCH" || (!c && /^response model/.test(m))) return out("模型标识回显", "difference", "模型别名观察，不是模型身份的证明", "请求模型与响应 model 或 modelVersion 可逐项对照。", "本次响应的模型标识与请求不同（不展示私有标识）。", "可能是部署别名，不能认定换了底层模型。", "核对该端点公开的别名映射和实际路由日志。");
+  if (c === "TOOL_CALL_WIRE_INVALID" || c === "TOOL_CALL_MISSING_ID" || c === "TOOL_CALL_MISSING_NAME" || (!c && /^tool_call\[\d+\] (?:arguments|has no)/.test(m))) return out("工具调用的名称、标识与参数", "difference", NATIVE, TOOL_CALL[q] + "。", (c === "TOOL_CALL_MISSING_ID" || (!c && /has no id/.test(m))) ? "实际返回的调用缺少可回填的标识。" : (c === "TOOL_CALL_MISSING_NAME" || (!c && /has no name/.test(m))) ? "实际调用没有工具名。" : `本轮有 ${calls(q, t).filter(c => !c.valid).length} 个调用的标识、名称或参数未能按原生类型解析。`, "客户端可能无法分派调用或回填对应结果。", "检查调用的原生字段和 JSON 类型，并区分普通函数与自定义文本工具。", recorded, TOOL_DOC[q]);
+  if (c === "TOOL_CALLS_COUNT_MISMATCH" || c === "TOOL_DISALLOWED" || c === "TOOL_NEVER_CALLED" || (!c && /^(?:\d+ tool call\(s\), expected|call to disallowed tool|tool ".+?" was never called)/.test(m))) {
     const actual = calls(q, t).length;
-    return out(s.feature, "difference", CASE, /disallowed/.test(m) ? "发出的调用应落在指定工具集合内。" : num(e.tool_calls_min) ? `本轮希望至少 ${e.tool_calls_min} 个调用。` : num(e.tool_calls_max) ? `本轮最多允许 ${e.tool_calls_max} 个调用。` : "完成场景需要选中指定工具。", /disallowed/.test(m) ? "响应内出现了不在允许集合的工具调用。" : /never called/.test(m) ? "场景没有调用预定工具。" : `本轮实际有 ${actual} 个工具调用。`, "应用不能依赖本次选择或数量；未使用工具不等于服务端不支持工具。", "核对工具声明、选择模式和实际返回的调用。", recorded, TOOL_DOC[q]);
+    const disallowed = c === "TOOL_DISALLOWED" || (!c && /disallowed/.test(m));
+    const neverCalled = c === "TOOL_NEVER_CALLED" || (!c && /never called/.test(m));
+    return out(s.feature, "difference", CASE, disallowed ? "发出的调用应落在指定工具集合内。" : num(e.tool_calls_min) ? `本轮希望至少 ${e.tool_calls_min} 个调用。` : num(e.tool_calls_max) ? `本轮最多允许 ${e.tool_calls_max} 个调用。` : "完成场景需要选中指定工具。", disallowed ? "响应内出现了不在允许集合的工具调用。" : neverCalled ? "场景没有调用预定工具。" : `本轮实际有 ${actual} 个工具调用。`, "应用不能依赖本次选择或数量；未使用工具不等于服务端不支持工具。", "核对工具声明、选择模式和实际返回的调用。", recorded, TOOL_DOC[q]);
   }
-  if (/^(?:final text|response text)/.test(m)) {
+  if (c === "TEXT_EXPECT_MISMATCH" || c === "TEXT_INVALID_JSON" || (!c && /^(?:final text|response text)/.test(m))) {
     const len = nativeText(q, t)?.length;
-    return out(s.feature, "difference", CASE, /^response text is not valid JSON/.test(m) ? "返回正文应能解析为 JSON。" : num(e.text_max_chars) ? `本例限制最终文本不超过 ${e.text_max_chars} 个字符。` : "最终答复需符合场景的内容验收条件。", `本轮正文${num(len) ? `有 ${len} 个字符` : "未保留"}，没有满足样例要求${/not valid JSON/.test(m) ? "的 JSON 语法" : ""}。`, "本例的业务结果未达预期；生成偏差本身不能证明请求被改写。", "比较相同模型的多次结果，必要时对照上游实收内容。");
+    const badJson = c === "TEXT_INVALID_JSON" || (!c && /^response text is not valid JSON/.test(m));
+    return out(s.feature, "difference", CASE, badJson ? "返回正文应能解析为 JSON。" : num(e.text_max_chars) ? `本例限制最终文本不超过 ${e.text_max_chars} 个字符。` : "最终答复需符合场景的内容验收条件。", `本轮正文${num(len) ? `有 ${len} 个字符` : "未保留"}，没有满足样例要求${badJson ? "的 JSON 语法" : ""}。`, "本例的业务结果未达预期；生成偏差本身不能证明请求被改写。", "比较相同模型的多次结果，必要时对照上游实收内容。");
   }
-  if (/^higher setting|^lower setting|too few samples|compare skipped/.test(m)) {
-    const ratio = /\(ratio (\d{1,7}(?:\.\d{1,3})?), (\d{1,6}) samples each\)/.exec(m);
-    return out(s.feature + "的设置对照", "uncertain", "跨样例统计，不是强度开关的硬性保证", "比较两个设置下的可见推理量或 token，用多次独立样本判断差距。", ratio ? `每档 ${Number(ratio[2])} 个样本，测得均值比为 ${Number(ratio[1])}${num(p?.compare?.min_ratio) ? `；本例阈值为 ${p.compare.min_ratio}` : ""}。` : "没有可用的对照样本、测量字段或足够的数据。", "没有测出预期差距不等于已经证明参数被忽略。", "增加采样量、固定输入，核对厂商是否公开该指标。", "依据探针设定的跨样例对照，无上游转发证明。");
+  if (c === "COMPARE_NO_EFFECT" || c === "COMPARE_TOO_FEW_SAMPLES" || c === "COMPARE_SKIPPED" || (!c && /^higher setting|^lower setting|too few samples|compare skipped/.test(m))) {
+    const ratio = num(ev.ratio) && num(ev.samples) ? [String(ev.ratio), String(ev.samples)] : (!c ? /\(ratio (\d{1,7}(?:\.\d{1,3})?), (\d{1,6}) samples each\)/.exec(m)?.slice(1) : undefined);
+    return out(s.feature + "的设置对照", "uncertain", "跨样例统计，不是强度开关的硬性保证", "比较两个设置下的可见推理量或 token，用多次独立样本判断差距。", ratio ? `每档 ${Number(ratio[1])} 个样本，测得均值比为 ${Number(ratio[0])}${num(p?.compare?.min_ratio) ? `；本例阈值为 ${p.compare.min_ratio}` : ""}。` : "没有可用的对照样本、测量字段或足够的数据。", "没有测出预期差距不等于已经证明参数被忽略。", "增加采样量、固定输入，核对厂商是否公开该指标。", "依据探针设定的跨样例对照，无上游转发证明。");
   }
-  if (/^no finish|^finish "|finish_reason=error/.test(m)) return out("回答的结束原因", ir ? "difference" : "uncertain", CASE, `根据 ${FINISH_PATH[q]} 区分正常完成、截断、拒答和工具调用。`, `实际结束信号为 ${show(ir?.finish_raw)}。`, "客户端可能需要继续取结果或处理截断和拒答。", "按该协议原生终态决定是否继续，不只检查 HTTP 状态。");
-  if (/^expected \d+ candidates/.test(m)) return out("候选答案数量", "difference", MODEL, `探针要求 ${num(e.candidates) ? e.candidates : "指定数量的"} 个候选答案。`, Array.isArray(ir?.candidates) ? `记录可解析的候选数为 ${ir.candidates.length}。` : "没有保存可按数组核对的候选列表。", "依赖多个候选的调用方未得到预期数量。", "核对模型的多候选支持及不同 index 的响应。");
-  if (/^agent did not finish|^\d+ turn\(s\), expected/.test(m)) return out(s.feature, "difference", CASE, "模拟工具循环应在设定轮数内达到任务终态。", `本次记录 ${r.turns.length} 轮。${r.notes?.includes("agent_incomplete") ? "达到轮数上限时仍未完成。" : "未达到场景的轮数条件。"}`, "只说明这个模拟场景未通过，不是真实 Agent 启动失败。", "检查停止条件、工具选择和结果回填。");
-  if (/^HTTP status|^validation error returned as HTTP|^error message does not match/.test(m)) return out("拒绝状态与错误类别", "difference", CASE, "用场景预期的状态和机器可读错误判断是否重试或调整输入。", `客户端收到 ${http(status)}；错误类别、状态或措辞与场景预期不同。`, "验收差异不自动等于输入格式有错。", "优先检查原生错误结构和状态，避免依赖自由文本措辞。");
-  if (/reasoning content|no reasoning content/.test(m) && e.reasoning_present !== undefined) return; // Visible reasoning is handled in the capability row.
-  if (/^outcome .*reference behaviour/.test(m)) return out(s.feature + "的文献参考", "uncertain", "研究笔记中的观察，不是直连基线或协议硬要求", "按同一模型和版本做实测；文档和笔记不能代替真实对照。", "本次样例结果与探针记录的参考行为不同。", "不能把与参考不同写成服务不兼容。", paired, "来自探针的参考说明；没有该项直连比较。");
-  if (f.label === "INCONCLUSIVE") return out(s.feature, "uncertain", s.requirement, s.expected, /^mutation|^final-turn/.test(m) ? "首轮没有产生所需的签名或工具调用，后续校验未能完成。" : /^no upstream request/.test(m) ? "未取得该轮模拟上游的实收请求。" : `${http(status)}；记录没有提供足以判断此项的前提或对照。`, "不能据此判断该功能支持或不支持。", "补齐对应的正常输入、原生响应或直连对照，再检查这一项。");
+  if (c === "FINISH_ERROR" || c === "FINISH_MISSING" || c === "FINISH_MISMATCH" || (!c && /^no finish|^finish "|finish_reason=error/.test(m))) return out("回答的结束原因", ir ? "difference" : "uncertain", CASE, `根据 ${FINISH_PATH[q]} 区分正常完成、截断、拒答和工具调用。`, `实际结束信号为 ${show(ir?.finish_raw)}。`, "客户端可能需要继续取结果或处理截断和拒答。", "按该协议原生终态决定是否继续，不只检查 HTTP 状态。");
+  if (c === "CANDIDATES_COUNT_MISMATCH" || (!c && /^expected \d+ candidates/.test(m))) return out("候选答案数量", "difference", MODEL, `探针要求 ${num(e.candidates) ? e.candidates : "指定数量的"} 个候选答案。`, Array.isArray(ir?.candidates) ? `记录可解析的候选数为 ${ir.candidates.length}。` : "没有保存可按数组核对的候选列表。", "依赖多个候选的调用方未得到预期数量。", "核对模型的多候选支持及不同 index 的响应。");
+  if (c === "AGENT_INCOMPLETE" || c === "TURNS_COUNT_MISMATCH" || (!c && /^agent did not finish|^\d+ turn\(s\), expected/.test(m))) return out(s.feature, "difference", CASE, "模拟工具循环应在设定轮数内达到任务终态。", `本次记录 ${r.turns.length} 轮。${r.notes?.includes("agent_incomplete") ? "达到轮数上限时仍未完成。" : "未达到场景的轮数条件。"}`, "只说明这个模拟场景未通过，不是真实 Agent 启动失败。", "检查停止条件、工具选择和结果回填。");
+  if (c === "STATUS_MISMATCH" || c === "ERROR_MESSAGE_MISMATCH" || (!c && /^HTTP status|^validation error returned as HTTP|^error message does not match/.test(m))) return out("拒绝状态与错误类别", "difference", CASE, "用场景预期的状态和机器可读错误判断是否重试或调整输入。", `客户端收到 ${http(status)}；错误类别、状态或措辞与场景预期不同。`, "验收差异不自动等于输入格式有错。", "优先检查原生错误结构和状态，避免依赖自由文本措辞。");
+  if ((c === "REASONING_MISSING" || c === "REASONING_UNEXPECTED" || (!c && /reasoning content|no reasoning content/.test(m))) && e.reasoning_present !== undefined) return; // Visible reasoning is handled in the capability row.
+  if (c === "REFERENCE_BEHAVIOUR_DIFF" || (!c && /^outcome .*reference behaviour/.test(m))) return out(s.feature + "的文献参考", "uncertain", "研究笔记中的观察，不是直连基线或协议硬要求", "按同一模型和版本做实测；文档和笔记不能代替真实对照。", "本次样例结果与探针记录的参考行为不同。", "不能把与参考不同写成服务不兼容。", paired, "来自探针的参考说明；没有该项直连比较。");
+  if (f.label === "INCONCLUSIVE") {
+    const msg = (c === "MUTATION_NA" || c === "FINAL_TURN_UNCHECKED" || (!c && /^mutation|^final-turn/.test(m)))
+      ? "首轮没有产生所需的签名或工具调用，后续校验未能完成。"
+      : (c === "MOCK_NO_UPSTREAM_REQUEST" || (!c && /^no upstream request/.test(m)))
+        ? "未取得该轮模拟上游的实收请求。"
+        : `${http(status)}；记录没有提供足以判断此项的前提或对照。`;
+    return out(s.feature, "uncertain", s.requirement, s.expected, msg, "不能据此判断该功能支持或不支持。", "补齐对应的正常输入、原生响应或直连对照，再检查这一项。");
+  }
   // Older report versions can contain labels without structured evidence. Keep the question; don't invent the answer.
   const aspect: Record<Finding["label"], string> = { MISSING: "期望字段", EXTRA: "额外字段", TYPE_CHANGED: "字段类型", ENUM_REMAPPED: "取值", ORDER_CHANGED: "返回顺序", ID_SHAPE: "标识", ACCEPT_FLIP: "异常输入受理", REJECT_FLIP: "受理结果", SEMANTIC_DEGRADED: "业务结果", PARAM_IGNORED: "参数效果", STREAM_GRAMMAR: "流事件", STREAM_BUFFERED: "流式时延", USAGE_ARITH: "用量", REQUEST_REWRITE: "转发请求", RESPONSE_REWRITE: "回传内容", UPSTREAM_INVALID: "上游校验", SIGNATURE_FORGED: "签名回填", LIMIT_DIFF: "边界", INCONCLUSIVE: "适用条件" };
   return out(`${s.feature}：${aspect[f.label] ?? "验收条件"}`, "uncertain", s.requirement, s.expected, `本轮${http(status)}。记录提示${aspect[f.label] ?? "验收条件"}有差异，但未提供足以复核的字段、取值或两侧记录。`, `不能把这一条旧记录认作${s.feature}整体失败或网关改写的证明。`, "保留这轮实发请求、响应和必要的对照，再核对此项。");
@@ -633,25 +706,27 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     const n = Number.isSafeInteger(f.turn) && f.turn! > 0 ? f.turn! : i + 1;
     const test = { ...(n === 1 ? probe?.expect_first : {}), ...probe?.expect_each, ...(n === turns.length ? e : {}) };
     if (n > turns.length) { if (!rows.some(a => a.turn === n)) rows.push(row(s, n, "uncertain", "报告提及这一轮，但没有保存它的请求或响应。", "不能借用其他轮次的数据判断本轮。", "保留对应轮次的完整记录。")); continue; }
-    if (f.label === "ID_SHAPE" || /error envelope|error\.message is missing|error response fields|^tool_call\[\d+\] (?:arguments is|has no)/i.test(f.message)) continue;
+    if (f.label === "ID_SHAPE" || f.code === "ERROR_ENVELOPE_INVALID" || f.code === "TOOL_CALL_WIRE_INVALID" || f.code === "TOOL_CALL_MISSING_ID" || f.code === "TOOL_CALL_MISSING_NAME" || (!f.code && /error envelope|error\.message is missing|error response fields|^tool_call\[\d+\] (?:arguments is|has no)/i.test(f.message))) continue;
     const a = observation(f, probe, run, s, n, test);
     if (!a || rows.some(x => x.feature === a.feature && x.state === a.state && x.turn === a.turn && x.actual === a.actual)) continue;
     const t = turns[n - 1], ev = isObj(f.evidence) ? f.evidence : {};
     const okStatus = (v: unknown) => num(v) && v >= 200 && v < 300, inputStatus = (v: unknown) => v === 400 || v === 413 || v === 422;
     const platform = isPlatformProbe(probe, run.probe_id);
     const paired = primary.state !== "setup" && primary.state !== "expected" && rule?.scope !== "outside" && f.evidence_tier === "baseline_diff" && ev.same_input === true && ev.same_model === true && ev.target_status === statusOf(t) && ((!platform && (f.label === "REJECT_FLIP" && okStatus(ev.baseline_status) && inputStatus(ev.target_status) || f.label === "ACCEPT_FLIP" && inputStatus(ev.baseline_status) && okStatus(ev.target_status))) || f.label === "TYPE_CHANGED" && okStatus(ev.baseline_status) && okStatus(ev.target_status));
-    const journal = a.basis === "依据客户端往返和同轮模拟上游日志。" && !/re-serialized/.test(f.message);
-    const stream = f.label === "STREAM_GRAMMAR" && !!t?.ir?.stream?.violations?.includes(f.message) && !/usage chunks|reasoning delta arrived after/i.test(f.message);
+    const journal = a.basis === "依据客户端往返和同轮模拟上游日志。" && (f.code ? f.code !== "MOCK_RESPONSE_ARGS_RESERIALIZED" : !/re-serialized/.test(f.message));
+    const stream = f.label === "STREAM_GRAMMAR" && (f.code ? f.code === "STREAM_VIOLATION" && !!t?.ir?.stream?.violations?.some(v => !/usage chunks/i.test(v)) : (!!t?.ir?.stream?.violations?.includes(f.message) && !/usage chunks|reasoning delta arrived after/i.test(f.message)));
     let arithmetic = false;
-    if (f.label === "USAGE_ARITH" && /^(?:negative usage values|total_tokens \d+ ≠|cached_tokens > prompt_tokens|cached_tokens > input_tokens|reasoning_tokens > completion_tokens|cache_creation_input_tokens differs)/.test(f.message)) {
+    if (f.label === "USAGE_ARITH" && ((f.code === "USAGE_ARITH_ERROR" && f.evidence_tier !== "behavioral") || (!f.code && /^(?:negative usage values|total_tokens \d+ ≠|cached_tokens > prompt_tokens|cached_tokens > input_tokens|reasoning_tokens > completion_tokens|cache_creation_input_tokens differs)/.test(f.message)))) {
       const wire = bodyOf(t);
-      usageChecks(run.protocol, wire ? wire.usage ?? wire.usageMetadata : t.ir?.usage, n, (_label, _sev, message) => { if (message === f.message) arithmetic = true; });
+      usageChecks(run.protocol, wire ? wire.usage ?? wire.usageMetadata : t.ir?.usage, n, (_label, _sev, message, extra) => {
+        if (f.code ? extra?.code === "USAGE_ARITH_ERROR" : message === f.message) arithmetic = true;
+      });
     }
     const usage = a.feature === "流末尾的 token 用量";
-    const twin = !!run.twin && t?.ir?.ok !== run.twin.ir.ok && /^the (?:non-)?streaming variant/.test(f.message);
-    const spoofing = f.code === "MODEL_SPOOF_TOKENIZER" || f.code === "ATTRIBUTION_MISMATCH" || /^(?:suspected model spoofing:|attribution mismatch)/.test(f.message);
-    const toolFinish = f.code === "TOOL_FINISH_MISMATCH" || /tool call\(s\) but finish reason is/.test(f.message);
-    const zeroReasoning = f.code === "REASONING_TOKENS_ZERO" || /reasoning_tokens=0/.test(f.message);
+    const twin = !!run.twin && t?.ir?.ok !== run.twin.ir.ok && (f.code ? f.code === "TWIN_OK_MISMATCH" : /^the (?:non-)?streaming variant/.test(f.message));
+    const spoofing = f.code === "MODEL_SPOOF_TOKENIZER" || f.code === "ATTRIBUTION_MISMATCH" || (!f.code && /^(?:suspected model spoofing:|attribution mismatch)/.test(f.message));
+    const toolFinish = f.code === "TOOL_FINISH_MISMATCH" || (!f.code && /tool call\(s\) but finish reason is/.test(f.message));
+    const zeroReasoning = f.code === "REASONING_TOKENS_ZERO" || (!f.code && /reasoning_tokens=0/.test(f.message));
     if (a.state === "difference" && (paired || journal || stream || usage || arithmetic || twin || spoofing || toolFinish || zeroReasoning)) {
       const tier = paired ? "baseline_diff" : twin ? "behavioral" : spoofing && f.evidence_tier ? f.evidence_tier : "deterministic";
       const result = withIssue(a, f.label, f.severity, tier);

@@ -9,6 +9,13 @@ protocols: [openai_chat]
 oracle: [shape, baseline_diff]
 cost: low
 mock_script: text_only
+capture:
+  client: pi
+  client_version: "1.6.1"
+  captured_at: "2026-11-26"
+  source_model: deepseek-flash
+  scenario: config-port
+  position: last
 raw:
   protocol: openai_chat
   path: "/v1/chat/completions"

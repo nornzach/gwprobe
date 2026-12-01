@@ -46,7 +46,137 @@ export type FindingCode =
   | "TOOL_FINISH_MISMATCH"
   | "REASONING_TOKENS_ZERO"
   | "STREAM_DELTA_BLOCK_MISMATCH"
+  // Baseline diff
+  | "BASELINE_SKIPPED"
+  | "BASELINE_MISSING"
+  | "BASELINE_ALSO_REJECTED"
+  | "BASELINE_REJECT_FLIP"
+  | "BASELINE_ACCEPT_FLIP"
+  | "BASELINE_MISSING_FIELDS"
+  | "BASELINE_EXTRA_FIELDS"
+  | "BASELINE_TYPE_CHANGED"
+  | "BASELINE_SERVER_TOOL_SKIPPED"
+  | "BASELINE_FINISH_DIFF"
+  | "BASELINE_ERROR_STATUS_DIFF"
+  | "BASELINE_ERROR_DIFF"
+  | "BASELINE_STREAM_DIFF"
+  | "BASELINE_COUNT_DIFF"
+  | "BASELINE_MODEL_DIFF"
+  | "BASELINE_OUTCOME_DIFF"
+  | "BASELINE_REASONING_FIELD_DIFF"
+  | "BASELINE_ID_SHAPE_DIFF"
+  // Mock journal
+  | "MOCK_NO_UPSTREAM_REQUEST"
+  | "MOCK_UPSTREAM_INVALID"
+  | "MOCK_SIGNATURE_FORGED"
+  | "MOCK_SIGNATURE_MISSING"
+  | "MOCK_SIGNATURE_REJECTED"
+  | "MOCK_ERROR_STATUS_REMAPPED"
+  | "MOCK_RETRY_AFTER_DROPPED"
+  | "MOCK_SYSTEM_INJECTED"
+  | "MOCK_SYSTEM_MODIFIED"
+  | "MOCK_MAX_TOKENS_REWRITTEN"
+  | "MOCK_SCHEMA_REWRITTEN"
+  | "MOCK_TOOL_REWRITTEN"
+  | "MOCK_TOOL_CHOICE_REWRITTEN"
+  | "MOCK_REASONING_REWRITTEN"
+  | "MOCK_CACHE_CONTROL_DROPPED"
+  | "MOCK_STOP_DROPPED"
+  | "MOCK_TEMPERATURE_REWRITTEN"
+  | "MOCK_STREAM_OPTIONS_INJECTED"
+  | "MOCK_MODEL_REWRITTEN"
+  | "MOCK_PASSTHROUGH_CHANGED"
+  | "MOCK_HEADER_REWRITTEN"
+  | "MOCK_BETA_HEADER_REWRITTEN"
+  | "MOCK_RESPONSE_CITATION_REWRITTEN"
+  | "MOCK_RESPONSE_TOOL_COUNT_MISMATCH"
+  | "MOCK_RESPONSE_TOOL_REWRITTEN"
+  | "MOCK_RESPONSE_ARGS_RESERIALIZED"
+  // Twin
+  | "TWIN_OK_MISMATCH"
+  | "TWIN_CANDIDATES_DIFF"
+  | "TWIN_TEXT_DIFF"
+  | "TWIN_TEXT_DRIFT"
+  | "TWIN_TOOL_CALLS_DIFF"
+  | "TWIN_FINISH_DIFF"
+  | "TWIN_USAGE_DIFF"
+  // Static / stream / usage
+  | "NETWORK_ERROR"
+  | "ERROR_ENVELOPE_INVALID"
+  | "HTTP_2XX_ERROR_PAYLOAD"
+  | "FINISH_ERROR"
+  | "TOOL_CALL_WIRE_INVALID"
+  | "TOOL_CALL_MISSING_ID"
+  | "TOOL_CALL_MISSING_NAME"
+  | "TOOL_CALL_ID_DUPLICATE"
+  | "TOOL_CALL_ID_INVALID"
+  | "TOOL_CALL_ID_REUSED"
+  | "STREAM_VIOLATION"
+  | "STREAM_WARNING"
+  | "STREAM_USAGE_VIOLATION"
+  | "STREAM_USAGE_WARNING"
+  | "STREAM_MISSING"
+  | "STREAM_ERROR_SWALLOWED"
+  | "STREAM_USAGE_CHUNK_COUNT"
+  | "STREAM_BUFFERED"
+  | "USAGE_ARITH_ERROR"
+  | "USAGE_HISTORY_DROPPED"
+  | "MODEL_ECHO_MISMATCH"
+  // Expectations / cache / compare / limits
+  | "INPUT_TOKENS_EXCEEDED"
+  | "INPUT_TOKENS_NONLINEAR"
+  | "CACHE_STABILITY_INCONCLUSIVE"
+  | "CACHE_FIELD_MISSING"
+  | "CACHE_REWRITE_NO_HIT"
+  | "CACHE_NO_HIT"
+  | "CACHE_UNSTABLE"
+  | "CACHE_LOW_HIT_RATIO"
+  | "CACHE_FLUCTUATES"
+  | "CACHE_BELOW_MIN"
+  | "BODY_FIELD_MISSING"
+  | "BODY_FIELD_MISMATCH"
+  | "TOOL_CALLS_COUNT_MISMATCH"
+  | "TOOL_DISALLOWED"
+  | "TOOL_NEVER_CALLED"
+  | "TEXT_INVALID_JSON"
+  | "SCHEMA_VIOLATION"
+  | "TEXT_EXPECT_MISMATCH"
+  | "COMPARE_SKIPPED"
+  | "COMPARE_TOO_FEW_SAMPLES"
+  | "COMPARE_NO_EFFECT"
+  | "FINISH_MISSING"
+  | "FINISH_MISMATCH"
+  | "CANDIDATES_COUNT_MISMATCH"
+  | "AGENT_INCOMPLETE"
+  | "TURNS_COUNT_MISMATCH"
+  | "STATUS_MISMATCH"
+  | "ERROR_MESSAGE_MISMATCH"
+  | "HEADER_MISSING"
+  | "HEADER_MISMATCH"
+  | "REASONING_MISSING"
+  | "REASONING_UNEXPECTED"
+  | "SERVER_TOOL_NOT_EXECUTED"
+  | "WEB_CITATION_ISSUE"
+  | "CITATIONS_BELOW_MIN"
+  | "REFERENCE_BEHAVIOUR_DIFF"
+  | "MUTATION_NA"
+  | "FINAL_TURN_UNCHECKED"
+  | "FIXTURE_INVALID"
+  | "EXPECT_REJECT_FLIP"
+  | "EXPECT_ACCEPT_FLIP"
+  | "LIMIT_INCONCLUSIVE"
+  | "LIMIT_DIFF"
+  | "LIMIT_WORDING_DIFF"
   | (string & {});
+
+export interface CaptureMeta {
+  client: string;
+  client_version?: string;
+  captured_at?: string;
+  source_model?: string;
+  scenario?: string;
+  position?: "first" | "last" | (string & {});
+}
 
 // ---------- 探针定义 ----------
 
@@ -311,8 +441,8 @@ export interface Probe {
   protocols: Protocol[];
   oracle: OracleKind[];
   cost: Cost;
-  /** 评测分层：protocol（默认，通用协议与模型推理兼容） | platform（厂商 1P 托管/平台特性，不作为通用兼容判定点） */
-  scope?: "protocol" | "platform";
+  /** 评测分层：protocol（默认，核心协议与日常业务能力） | edge（边缘特性、严格度或观测性探针） | platform（厂商 1P 托管/平台特性） */
+  scope?: "protocol" | "edge" | "platform";
   /** 覆盖默认严重级（主要用于 ACCEPT_FLIP） */
   severity?: Severity;
   /** mock 上游按哪个剧本回复 */
@@ -332,6 +462,8 @@ export interface Probe {
   path?: Partial<Record<Protocol, string>>;
   /** 真实流量回放：用某个 Agent 实际发出的请求（头 + body）原样重放；仅替换 model。见 eval/capture_to_probes.mjs */
   raw?: { protocol: Protocol; path?: string; headers?: Record<string, string>; body: Obj };
+  /** 抓包来源的结构化元信息（客户端版本、录制日期、源模型等） */
+  capture?: CaptureMeta;
   followup?: Followup;
   agent?: Agent;
   /** 采样次数 k：整个场景重复 k 次，用于统计型判定 */

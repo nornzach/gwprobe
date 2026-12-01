@@ -179,3 +179,17 @@ export function toCurl(ex, probe) {
   if (hasWireBody(ex, probe) && ex.request_body != null) parts.push(`--data-raw ${quote(JSON.stringify(ex.request_body, redactValue))}`);
   return parts.join(" \\\n  ");
 }
+
+export function runTable(headers, rows) {
+  return h("div", { class: "run-table" }, h("table", { class: "plain" },
+    h("thead", {}, h("tr", {}, headers.map((title) => h("th", { scope: "col" }, title)))),
+    h("tbody", {}, rows.map((row) => h("tr", {}, row.map((value) => h("td", {}, value)))))));
+}
+
+export function runFacts(items) {
+  return h("dl", { class: "run-facts" }, items.map(([term, value]) => h("div", {}, h("dt", {}, term), h("dd", {}, value))));
+}
+
+export function httpLabel(ex) {
+  return ex?.status > 0 ? `HTTP ${ex.status}` : ex?.status === 0 ? "无 HTTP 响应" : "状态未记录";
+}

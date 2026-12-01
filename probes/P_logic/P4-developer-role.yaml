@@ -9,7 +9,7 @@ oracle: [shape, baseline_diff]
 cost: low
 mock_script: developer_french
 request:
-  max_tokens: 200
+  max_tokens: 1024
   messages:
     - role: developer
       content: "Always answer in French."
