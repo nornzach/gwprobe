@@ -1,4 +1,4 @@
-import type { CaseEntry, CustomerReport, CustomerRoute, Protocol } from "../types/api";
+import type { CaseEntry, CustomerCluster, CustomerReport, CustomerRoute, Protocol } from "../types/api";
 import { FINDING_LABELS, formatDuration, PROTO_META } from "./api";
 import { getFindingLabel, type Lang } from "./i18n";
 
@@ -171,7 +171,11 @@ function dimScore(cases: CaseEntry[]): number | null {
   return Math.round((passed / total) * 100);
 }
 
-export function computeRouteScore(route: CustomerRoute, allCases: CaseEntry[]): RouteScoreSummary {
+export function computeRouteScore(
+  route: CustomerRoute,
+  allCases: CaseEntry[],
+  clusters?: CustomerCluster[]
+): RouteScoreSummary {
   const m = route.metrics;
   const scoped = allCases.filter((c) => c.target === route.target && c.protocol === route.protocol && !c.skipped);
   const generatedCount = m?.generated ?? scoped.filter((c) => c.generated).length;
@@ -193,18 +197,33 @@ export function computeRouteScore(route: CustomerRoute, allCases: CaseEntry[]): 
       ? Math.round(((assessedWire.length - differentWire) / assessedWire.length) * 100)
       : Math.round(passRate * 100);
 
-  const s1 = m?.coreS1 ?? m?.severityRuns?.[0] ?? 0;
-  const s2 = m?.coreS2 ?? m?.severityRuns?.[1] ?? 0;
+  // Penalize by DISTINCT core root-cause clusters (with cap) rather than linearly multiplying
+  // every probe that hit the same root cause (which triple-counted repeated quirks like include_usage).
+  const rawCoreS1 = m?.coreS1 ?? m?.severityRuns?.[0] ?? 0;
+  const rawCoreS2 = m?.coreS2 ?? m?.severityRuns?.[1] ?? 0;
+  const coreClusters = (clusters ?? []).filter(
+    (cl) => cl.target === route.target && cl.protocol === route.protocol && (!cl.layer || cl.layer === "core")
+  );
+  const clusterS1 = coreClusters.filter((cl) => cl.severity === "S1").length;
+  const clusterS2 = coreClusters.filter((cl) => cl.severity === "S2").length;
+  const distinctS1 = rawCoreS1 === 0 ? 0 : Math.min(rawCoreS1, clusterS1 > 0 ? clusterS1 : rawCoreS1);
+  const distinctS2 = rawCoreS2 === 0 ? 0 : Math.min(rawCoreS2, clusterS2 > 0 ? clusterS2 : rawCoreS2);
+
   let score = 0;
   if (accessOk) {
-    score = Math.round(passRate * 88 + (wireScore / 100) * 12);
-    score = Math.max(15, score - s1 * 12 - s2 * 4);
-    if (m?.grade === "compatible" && s1 === 0 && s2 === 0 && passRate >= 0.9999 && differentWire === 0) {
+    const baseScore = Math.round(passRate * 88 + (wireScore / 100) * 12);
+    const s1Penalty = Math.min(30, distinctS1 * 10);
+    const s2Penalty = Math.min(12, distinctS2 * 3);
+    score = Math.max(15, baseScore - s1Penalty - s2Penalty);
+    if (m?.grade === "compatible" && rawCoreS1 === 0 && rawCoreS2 === 0 && passRate >= 0.9999 && differentWire === 0) {
       score = 100;
-    } else if (m?.grade === "compatible" && score < 85) {
-      score = Math.max(score, 85);
+    } else if (m?.grade === "compatible" && score < 90) {
+      score = Math.max(score, 90);
     }
-    if (m?.grade === "degraded") score = Math.min(score, 84);
+    if (m?.grade === "degraded") {
+      score = Math.min(score, 89);
+      if (rawCoreS1 === 0) score = Math.max(score, Math.min(60, Math.round(passRate * 75)));
+    }
     if (m?.grade === "limited") score = Math.min(score, 68);
     if (m?.grade === "unverified") score = Math.min(score, 74);
     if (m?.grade === "failed") score = Math.min(score, 48);
@@ -257,7 +276,7 @@ export function buildExecutiveDigest(report: CustomerReport, lang: Lang = "zh"):
   const cases = report.casebook ?? [];
   const activeRoutes = report.routes.filter((r) => (r.metrics?.executed ?? 0) > 0);
   const effectiveRoutes = activeRoutes.length ? activeRoutes : report.routes;
-  const routeScores = effectiveRoutes.map((r) => computeRouteScore(r, cases));
+  const routeScores = effectiveRoutes.map((r) => computeRouteScore(r, cases, report.clusters));
 
   const anyAccessOk = routeScores.some((r) => r.accessOk);
   const failedRoutes = routeScores.filter((r) => !r.accessOk);
