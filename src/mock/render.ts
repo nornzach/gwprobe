@@ -284,6 +284,15 @@ function responsesSse(r: Resolved, model: string): string {
       e("response.output_item.added", { output_index, item: { ...item, input: "", status: "in_progress" } });
       for (const delta of splitParts(item.input, 3)) e("response.custom_tool_call_input.delta", { item_id: item.id, output_index, delta });
       e("response.custom_tool_call_input.done", { item_id: item.id, output_index, input: item.input });
+    } else if (item.type === "reasoning" && Array.isArray(item.summary) && item.summary.length) {
+      e("response.output_item.added", { output_index, item: { ...item, summary: [] } });
+      item.summary.forEach((part: Obj, summary_index: number) => {
+        const at = { item_id: item.id, output_index, summary_index };
+        e("response.reasoning_summary_part.added", { ...at, part: { type: part.type ?? "summary_text", text: "" } });
+        for (const delta of splitParts(part.text ?? "", 2)) e("response.reasoning_summary_text.delta", { ...at, delta });
+        e("response.reasoning_summary_text.done", { ...at, text: part.text ?? "" });
+        e("response.reasoning_summary_part.done", { ...at, part });
+      });
     } else {
       e("response.output_item.added", { output_index, item });
     }

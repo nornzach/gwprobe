@@ -192,7 +192,7 @@ test("confirmed scope matches actual executions, including baseline and skipped 
     const text = await preview.text();
     assert.ok(!text.includes(secret));
     const scope = JSON.parse(text);
-    assert.deepEqual(scope.counts, { target: 2, baseline: 2, skipped: 2, fixed_requests: 4, adaptive_runs: 0 });
+    assert.deepEqual(scope.counts, { target: 2, baseline: 2, skipped: 4, fixed_requests: 4, adaptive_runs: 0 });
     assert.deepEqual(scope.entries.find((p: any) => p.id === "F1-invalid-key").expect, { ok: false, status: [401] });
     const stale = await submit("", { ...request, probes: ["F1-invalid-key"], revision: scope.revision });
     assert.equal(stale.status, 409);
@@ -202,7 +202,7 @@ test("confirmed scope matches actual executions, including baseline and skipped 
     const { id } = (await run.json()) as { id: string };
     const sse = await (await fetch(`${ui.url}/api/jobs/${id}/events`)).text();
     const events = sse.split("\n").filter((line) => line.startsWith("data: ")).map((line) => JSON.parse(line.slice(6)));
-    assert.equal(events.find((event) => event.type === "plan").total, 6);
+    assert.equal(events.find((event) => event.type === "plan").total, 8);
     const rows = events.filter((event) => event.type === "run");
     assert.equal(rows.filter((event) => event.phase === "target" && !event.skipped).length, scope.counts.target);
     assert.equal(rows.filter((event) => event.phase === "baseline" && !event.skipped).length, scope.counts.baseline);
@@ -436,4 +436,154 @@ test("ui rejects SAFE_NAME path traversal on baseline/report endpoints and bound
     bigModelServer.close();
     bigModelServer.closeAllConnections();
   }
+});
+
+test("target pricing persists in targets.yaml and previews compute USD cost estimates", async () => {
+  const putRes = await fetch(`${ui.url}/api/targets/priced-gw`, {
+    method: "PUT",
+    headers: H,
+    body: JSON.stringify({
+      base_url: "https://api.example.com",
+      protocols: ["openai_chat"],
+      models: { openai_chat: "gpt-priced" },
+      pricing: {
+        openai_chat: { prompt: 2.5, completions: 10, cache_read: 0.25, cache_write: 3.125 },
+      },
+    }),
+  });
+  assert.equal(putRes.status, 200);
+  const cfg = (await putRes.json()) as any;
+  const savedTarget = cfg.targets.find((t: any) => t.name === "priced-gw");
+  assert.deepEqual(savedTarget.pricing.openai_chat, {
+    prompt: 2.5,
+    completions: 10,
+    cache_read: 0.25,
+    cache_write: 3.125,
+  });
+
+  const savedPreviewRes = await fetch(`${ui.url}/api/jobs/preview`, {
+    method: "POST",
+    headers: H,
+    body: JSON.stringify({
+      kind: "run",
+      targets: ["priced-gw"],
+      protocols: ["openai_chat"],
+      probes: ["A1-single-tool-roundtrip", "G6-prompt-cache-multiturn"],
+    }),
+  });
+  assert.equal(savedPreviewRes.status, 200);
+  const savedPreview = (await savedPreviewRes.json()) as any;
+  assert.equal(savedPreview.cost_estimate.selfcheck, false);
+  assert.equal(savedPreview.cost_estimate.priced_routes, 1);
+  assert.ok(savedPreview.cost_estimate.usd.expected.total_usd > 0);
+  assert.ok(savedPreview.cost_estimate.tokens.expected.cache_write > 0);
+  assert.ok(savedPreview.cost_estimate.tokens.expected.cache_read > 0);
+
+  const inlinePreviewRes = await fetch(`${ui.url}/api/jobs/preview`, {
+    method: "POST",
+    headers: H,
+    body: JSON.stringify({
+      kind: "run",
+      protocols: ["openai_chat"],
+      probes: ["A1-single-tool-roundtrip"],
+      inline_target: {
+        base_url: "https://api.example.com",
+        model: "gpt-inline",
+        pricing: { prompt: 5, completions: 20, cache_read: 0.5, cache_write: 6.25 },
+      },
+    }),
+  });
+  assert.equal(inlinePreviewRes.status, 200);
+  const inlinePreview = (await inlinePreviewRes.json()) as any;
+  assert.equal(inlinePreview.cost_estimate.priced_routes, 1);
+  assert.ok(inlinePreview.cost_estimate.usd.expected.total_usd > 0);
+
+  const selfPreviewRes = await fetch(`${ui.url}/api/jobs/preview`, {
+    method: "POST",
+    headers: H,
+    body: JSON.stringify({
+      kind: "selfcheck",
+      protocols: ["openai_chat"],
+      probes: ["A1-single-tool-roundtrip"],
+    }),
+  });
+  assert.equal(selfPreviewRes.status, 200);
+  const selfPreview = (await selfPreviewRes.json()) as any;
+  assert.equal(selfPreview.cost_estimate.selfcheck, true);
+  assert.equal(selfPreview.cost_estimate.usd.expected.total_usd, 0);
+});
+
+test("round4: job ids stay unique, cancel after completion is 409, and HEAD/GET on job subroutes is 405", async () => {
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const r = await fetch(`${ui.url}/api/jobs`, { method: "POST", headers: H, body: JSON.stringify({ kind: "selfcheck", probes: ["A1-single-tool-roundtrip"], protocols: ["openai_chat"] }) });
+    assert.equal(r.status, 200);
+    const id = ((await r.json()) as { id: string }).id;
+    ids.push(id);
+    const sse = await (await fetch(`${ui.url}/api/jobs/${id}/events`)).text();
+    assert.ok(sse.includes('"type":"done"'), "job did not finish");
+  }
+  assert.equal(new Set(ids).size, 3, `job ids collided: ${ids.join(",")}`);
+  const last = ids[2]!;
+  const cancel = await fetch(`${ui.url}/api/jobs/${last}/cancel`, { method: "POST", headers: H });
+  assert.equal(cancel.status, 409);
+  assert.match(await cancel.text(), /任务已结束/);
+  assert.equal((await fetch(`${ui.url}/api/jobs/${last}/cancel`, { headers: H })).status, 405);
+  const head = await fetch(`${ui.url}/api/jobs/${last}/events`, { method: "HEAD", headers: H });
+  assert.equal(head.status, 405);
+  assert.equal((await head.text()).length, 0, "HEAD must not return a body");
+});
+
+test("round4: baseline endpoint is POST-only and a corrupted snapshot index does not break the list", async () => {
+  const probe: Probe = { id: "A1-single-tool-roundtrip", title: "t", group: "test", cost: "low", oracle: ["shape"], protocols: ["openai_chat"], request: { messages: [{ role: "user", content: "hi" }] }, expect: { ok: true } };
+  const json = { object: "chat.completion", id: "c1", model: "demo", created: 1, choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] };
+  const run: ProbeRun = { run_id: "r1", probe_id: probe.id, target: "fixture", protocol: "openai_chat", model: "demo", notes: [], sent_bodies: [{ model: "demo" }], turns: [{ ir: ADAPTERS.openai_chat.parse(200, json), exchange: { status: 200, latency_ms: 10, ttfb_ms: 4, url: "https://example.test/v1/chat/completions", headers: {}, request_headers: {}, request_body: { model: "demo" }, json, raw: JSON.stringify(json) } }] };
+  const reportDir = join(dir, "out", "r4-baseline");
+  mkdirSync(reportDir, { recursive: true });
+  writeFileSync(join(reportDir, "results.json"), JSON.stringify({ started: "2026-12-01T00:00:00Z", finished: "2026-12-01T00:00:01Z", targets: ["fixture"], probes: [probe], runs: [run], findings: [], fingerprints: {} } satisfies ReportData));
+  assert.equal((await fetch(`${ui.url}/api/reports/r4-baseline/baseline`, { headers: H })).status, 405);
+  const post = () => fetch(`${ui.url}/api/reports/r4-baseline/baseline`, { method: "POST", headers: H, body: JSON.stringify({ target: "fixture", name: "good" }) });
+  assert.equal((await post()).status, 200);
+  const badDir = join(dir, "baselines", "bad");
+  mkdirSync(badDir, { recursive: true });
+  writeFileSync(join(badDir, "index.json"), "{not-json");
+  const list = (await (await post()).json()) as any[];
+  assert.ok(Array.isArray(list));
+  assert.ok(list.some((b) => b.name === "good"), "valid snapshot missing");
+  assert.ok(!list.some((b) => b.name === "bad"), "corrupted snapshot should be skipped, not crash the list");
+});
+
+test("round5: target save validates env name before writing YAML and normalizes base_url", async () => {
+  const before = readFileSync(join(dir, "targets.yaml"), "utf8");
+  const bad = await fetch(`${ui.url}/api/targets/9demo`, { method: "PUT", headers: H, body: JSON.stringify({ base_url: "https://api.example.com", protocols: ["openai_chat"], models: { openai_chat: "m" }, api_key: "sk-x" }) });
+  assert.equal(bad.status, 400);
+  assert.match(await bad.text(), /key 环境变量名/);
+  assert.equal(readFileSync(join(dir, "targets.yaml"), "utf8"), before, "invalid env name must not partially write YAML");
+  const norm = await fetch(`${ui.url}/api/targets/normtest`, { method: "PUT", headers: H, body: JSON.stringify({ base_url: "https://api.example.com/v1/chat/completions", protocols: ["openai_chat"], models: { openai_chat: "m" } }) });
+  assert.equal(norm.status, 200);
+  const cfg = (await norm.json()) as any;
+  assert.equal(cfg.targets.find((t: any) => t.name === "normtest").base_url, "https://api.example.com");
+  await fetch(`${ui.url}/api/targets/normtest`, { method: "DELETE", headers: H });
+});
+
+test("round4: large report payloads negotiate gzip and disable range requests", async () => {
+  const r = await fetch(`${ui.url}/api/jobs`, { method: "POST", headers: H, body: JSON.stringify({ kind: "selfcheck", probes: [], protocols: ["openai_chat"] }) });
+  const { id } = (await r.json()) as { id: string };
+  const sse = await (await fetch(`${ui.url}/api/jobs/${id}/events`)).text();
+  const done = sse.split("\n\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6))).find((e) => e.type === "done");
+  assert.ok(done?.report, "no report");
+  const u = new URL(`${ui.url}/api/reports/${done.report}/report.html`);
+  const raw = await new Promise<{ headers: http.IncomingHttpHeaders; body: Buffer }>((resolve) => {
+    const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname, headers: { "accept-encoding": "gzip" } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c) => chunks.push(c as Buffer));
+      res.on("end", () => resolve({ headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.end();
+  });
+  assert.equal(raw.headers["accept-ranges"], "none");
+  assert.ok(raw.body.length > 32768, `report.html too small to exercise gzip: ${raw.body.length}`);
+  assert.equal(raw.headers["content-encoding"], "gzip");
+  assert.equal(raw.body[0], 0x1f);
+  assert.equal(raw.body[1], 0x8b);
 });

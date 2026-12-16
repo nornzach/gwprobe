@@ -156,7 +156,7 @@ export function inspectChatStream(events: readonly unknown[], ctx: StreamContext
   const complete = !interrupted && !failed && doneCount === 1 && doneAt === events.length - 1;
   if (!failed && !interrupted) {
     field(emit, chat.end, "data.choices[].finish_reason", badChatFinish, finishReason, "optional");
-    emit(chat.end, doneCount === 0 || incomplete ? MISSING : complete ? MATCH : WRONG,
+    emit(chat.end, doneCount === 0 || finished.size === 0 || incomplete ? MISSING : complete ? MATCH : WRONG,
       `已记录 ${doneCount} 个 [DONE]，${finished.size} 个候选中 ${incomplete} 个没有有效 finish_reason。预期 [DONE] 只出现一次且位于数据末尾`);
   }
   if (usageRequested && complete) {

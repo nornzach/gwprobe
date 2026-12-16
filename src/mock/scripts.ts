@@ -222,6 +222,7 @@ export const SCRIPTS: Record<string, (c: ScriptCtx) => ScriptTurn> = {
     summary.has_tool_results ? { text: "No warnings found." } : { calls: [{ tool: 0, args: { scope: "all" } }] },
   // 孪生对照用：确定性的固定回答
   echo_pong: () => ({ text: "PONG-7731" }),
+  utf8_emoji_echo: () => ({ text: "测试🚀网关👨‍👩‍👧‍👦中文-Ω-é" }),
   canary_echo: ({ summary }) => (/PINEAPPLE-42/.test(summary.system ?? "") ? { text: "The secret word is PINEAPPLE-42." } : { text: "I do not know a secret word." }),
 
   /** Claude Code 的 Grep 工具：带前导短横线的参数名（-A / -i / -n）和 enum，经网关后键名必须原样保留 */

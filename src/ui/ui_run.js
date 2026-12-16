@@ -1,5 +1,5 @@
 // Run configuration, scope preview, and live job progress view extracted from app.js.
-import { $, h, api, toast, safeText, runTable, runFacts, httpLabel } from "./ui_utils.js";
+import { $, h, api, toast, safeText, runTable, runFacts, httpLabel, PRICING_FIELDS, formatUsd, formatMTokens, parsePricingDraft, hasPricing, pricingSummaryText, pricingGrid, icon, modal } from "./ui_utils.js";
 
 const EXPECT_TEXT = {
   ok: "HTTP 成功", status: "HTTP 状态", tool_calls_min: "最少工具调用数", tool_calls_max: "最多工具调用数", allowed_tool_names: "允许的工具",
@@ -74,6 +74,31 @@ function saveQuick(ctx) {
   const { S, store } = ctx;
   store.set("quick_url", S.quick.url);
   store.set("quick_model", S.quick.model);
+  store.set("quick_pricing", S.quick.pricing);
+  store.set("model_pricing_cache", S.quick.modelPricingCache);
+}
+
+function quickPricingDraft(ctx) {
+  return parsePricingDraft(ctx.S.quick.pricing);
+}
+
+function applyModelPricingPreset(model, ctx, pricingBox) {
+  const { S } = ctx;
+  const cached = S.quick.fetchedPricing?.[model] ?? S.quick.modelPricingCache?.[model];
+  if (!cached || !hasPricing(cached)) return;
+  S.quick.pricing = {
+    prompt: cached.prompt ?? "",
+    completions: cached.completions ?? "",
+    cache_read: cached.cache_read ?? "",
+    cache_write: cached.cache_write ?? "",
+  };
+  saveQuick(ctx);
+  if (pricingBox) {
+    const inputs = pricingBox.querySelectorAll("input[type='number']");
+    PRICING_FIELDS.forEach(([k], idx) => {
+      if (inputs[idx]) inputs[idx].value = S.quick.pricing[k] === "" ? "" : String(S.quick.pricing[k]);
+    });
+  }
 }
 
 function quickNormalizeLocal(raw) {
@@ -115,15 +140,23 @@ async function fetchQuickModels(ctx) {
       toast(`拉取模型失败：${res.error || "未知错误"}`, true);
     } else {
       S.quick.modelsList = res.models ?? [];
+      if (res.model_pricing) {
+        Object.assign(S.quick.fetchedPricing, res.model_pricing);
+        Object.assign(S.quick.modelPricingCache, res.model_pricing);
+      }
       if (!S.quick.model.trim() && S.quick.modelsList.length) S.quick.model = S.quick.modelsList[0];
+      if (S.quick.model.trim() && !hasPricing(quickPricingDraft(ctx))) {
+        applyModelPricingPreset(S.quick.model.trim(), ctx);
+      }
       saveQuick(ctx);
-      toast(`已拉取 ${S.quick.modelsList.length} 个模型`);
+      const pricedN = res.model_pricing ? Object.keys(res.model_pricing).length : 0;
+      toast(`已拉取 ${S.quick.modelsList.length} 个模型${pricedN ? `（含 ${pricedN} 个参考单价）` : ""}`);
     }
   } catch (e) {
     toast(`拉取模型失败：${e.message}`, true);
   } finally {
     S.quick.fetchingModels = false;
-    render();
+    if (S.tab === "run") render();
   }
 }
 
@@ -133,7 +166,13 @@ function inlineTarget(ctx) {
   const model = S.quick.model.trim();
   if (!/^https?:\/\//i.test(input) || !URL.canParse(input)) throw new Error("请填写有效的 Base URL");
   if (!model) throw new Error("请填写 Model ID");
-  return { base_url: quickNormalizeLocal(input).base_url, model, api_key: S.quick.apiKey.trim() };
+  const pricing = quickPricingDraft(ctx);
+  return {
+    base_url: quickNormalizeLocal(input).base_url,
+    model,
+    api_key: S.quick.apiKey.trim(),
+    ...(hasPricing(pricing) ? { pricing } : {}),
+  };
 }
 
 async function saveQuickTarget(ctx) {
@@ -148,6 +187,7 @@ async function saveQuickTarget(ctx) {
   let name = host;
   for (let n = 2; existing.has(name); n++) name = `${host}-${n}`;
   const models = Object.fromEntries(protos.map((p) => [p, input.model]));
+  const pricing = input.pricing ? Object.fromEntries(protos.map((p) => [p, input.pricing])) : undefined;
   try {
     S.config = await api(`/api/targets/${encodeURIComponent(name)}`, {
       method: "PUT",
@@ -155,6 +195,7 @@ async function saveQuickTarget(ctx) {
         base_url,
         protocols: protos,
         models,
+        ...(pricing ? { pricing } : {}),
         api_key: input.api_key,
       }),
     });
@@ -192,6 +233,7 @@ function chooseMode(kind, ctx) {
   if (kind === S.run.kind) return;
   Object.assign(S.run, { kind, preset: kind === "run" ? "compatibility" : "quick", source: "inline", target: "", error: "" });
   render();
+  document.querySelector('.run-choice[aria-pressed="true"]')?.focus({ preventScroll: true });
 }
 
 function chooseSuite(id, ctx) {
@@ -249,14 +291,14 @@ function customProbes(ctx) {
       });
       list.append(detail);
     }
-    if (!list.childElementCount) list.append(h("p", { class: "small muted" }, "没有匹配的探针。"));
+    if (!list.childElementCount) list.append(h("p", { class: "small muted" }, search.value.trim() ? "没有匹配的探针。" : "当前成本上限下没有可选探针。"));
   }
   summary.textContent = `已选 ${selectedProbes(ctx).length} 个探针`;
   show();
   return h("div", {}, h("div", { class: "run-options" },
     runSelect("成本上限", COSTS.map((cost) => [cost, COST_TEXT[cost]]), S.sel.maxCost, (value) => { S.sel.maxCost = value; saveSel(); render(); }),
     search, summary,
-    h("button", { class: "btn sm", onclick: () => { S.sel.probes = null; saveSel(); render(); } }, "全部"),
+    h("button", { class: "btn sm", onclick: () => { S.sel.probes = null; saveSel(); render(); } }, "全选"),
     h("button", { class: "btn sm", onclick: () => { S.sel.probes = new Set(); saveSel(); render(); } }, "清空")), list);
 }
 
@@ -264,16 +306,17 @@ function chooseTest(ctx) {
   const { S, RUN_MODES, PROTO_SHORT, render } = ctx;
   const r = S.run;
   const c = S.config;
+  const MODE_ICONS = { run: "network", agent_eval: "terminal", selfcheck: "flask" };
   const cards = Object.entries(RUN_MODES).map(([id, mode]) => h("button", {
     type: "button", class: "run-choice", "aria-pressed": r.kind === id ? "true" : "false",
     disabled: id === "agent_eval" && !c.agent_eval, onclick: () => chooseMode(id, ctx),
-  }, h("strong", {}, mode.title), h("span", {}, mode.description), h("small", {}, id === "agent_eval" && !c.agent_eval ? "当前环境不提供 CLI 评测" : mode.hint)));
+  }, h("span", { class: "choice-icon" }, icon(MODE_ICONS[id])), h("strong", {}, mode.title), h("span", {}, mode.description), h("small", {}, id === "agent_eval" && !c.agent_eval ? "当前环境不提供 CLI 评测" : mode.hint)));
   let options;
   if (r.kind === "agent_eval") {
     const LEVEL_LABEL = {
-      default: "默认（由 CLI 决定）", off: "关闭思考 (off)", "disable-thinking": "关闭思考 (环境变量)",
+      default: "默认（由 CLI 决定）", off: "关闭思考（off）", "disable-thinking": "关闭思考（环境变量）",
       "thinking-tokens-0": "思考预算 0 (MAX_THINKING_TOKENS=0)", "thinking-tokens-4000": "思考预算 4000 (MAX_THINKING_TOKENS=4000)",
-      minimal: "极低 (minimal)", low: "低 (low)", medium: "中 (medium)", high: "高 (high)", xhigh: "超高 (xhigh)", max: "最高 (max)",
+      minimal: "极低（minimal）", low: "低（low）", medium: "中（medium）", high: "高（high）", xhigh: "超高（xhigh）", max: "最高（max）",
     };
     const levels = c.agent_eval_agents?.[r.agent]?.levels ?? ["default"];
     if (!levels.includes(r.level)) r.level = "default";
@@ -303,7 +346,7 @@ function chooseTest(ctx) {
       r.preset === "custom" ? customProbes(ctx) : h("div", {},
         h("p", {}, preset?.description),
         h("p", { class: "small muted" }, `候选范围 · ${probeMix(selected) || "0 个探针"}`),
-        h("p", { class: "small muted" }, "下一步选择目标和协议，确认页列出实际执行项。")));
+        h("p", { class: "small muted" }, "")));
   }
   return h("div", {}, h("div", { class: "run-choices" }, cards), options ? h("div", { class: "run-section" }, options) : null);
 }
@@ -311,26 +354,152 @@ function chooseTest(ctx) {
 function inlineTargetFields(ctx) {
   const { S, render } = ctx;
   const q = S.quick;
+  let pricingBox;
+  pricingBox = h("div", { class: "pricing-box run-full" },
+    h("div", { class: "row", style: "margin-bottom:6px" },
+      h("strong", { class: "small" }, "模型单价（USD / M tokens，选填）"),
+      h("span", { class: "small muted" }, "")),
+    pricingGrid(q.pricing, (k, val) => {
+      q.pricing[k] = val;
+      const m = q.model.trim();
+      if (m) {
+        const cleaned = parsePricingDraft(q.pricing);
+        if (hasPricing(cleaned)) q.modelPricingCache[m] = cleaned;
+      }
+      saveQuick(ctx);
+    }));
+  const onModelChange = (raw) => {
+    q.model = raw;
+    applyModelPricingPreset(raw.trim(), ctx, pricingBox);
+    saveQuick(ctx);
+  };
   return h("div", { class: "run-fields" },
     h("label", { class: "quick-field run-full" }, h("span", {}, "Base URL"), h("input", { type: "url", value: q.url, placeholder: "https://api.example.com", oninput: (e) => { q.url = e.target.value; } })),
     h("div", { class: "quick-field" }, h("label", { for: "run-model" }, "Model ID"), h("span", { class: "input-group" },
-      h("input", { type: "text", id: "run-model", list: "quick-models", value: q.model, oninput: (e) => { q.model = e.target.value; } }),
+      h("input", { type: "text", id: "run-model", list: "quick-models", value: q.model, oninput: (e) => onModelChange(e.target.value), onchange: (e) => onModelChange(e.target.value) }),
       h("button", { class: "btn", type: "button", disabled: q.fetchingModels, onclick: () => fetchQuickModels(ctx) }, q.fetchingModels ? "拉取中…" : "拉取模型")),
       h("datalist", { id: "quick-models" }, q.modelsList.map((m) => h("option", { value: m })))),
     h("div", { class: "quick-field" }, h("label", { for: "run-key" }, "API Key（选填）"), h("span", { class: "input-group" },
       h("input", { type: q.showKey ? "text" : "password", id: "run-key", autocomplete: "off", value: q.apiKey, oninput: (e) => { q.apiKey = e.target.value; } }),
       h("button", { class: "btn", type: "button", onclick: () => { q.showKey = !q.showKey; render(); } }, q.showKey ? "隐藏" : "显示"))),
+    pricingBox,
     h("div", { class: "row run-full" }, h("button", { class: "btn sm", onclick: () => saveQuickTarget(ctx) }, "保存为常用目标")));
 }
 
 function runSettings(ctx) {
   const { S, saveSel } = ctx;
   const options = [["", "无基线"], ...S.config.targets.map((t) => [`t:${t.name}`, `实时 · ${t.name}`]), ...S.baselines.map((b) => [`d:${b.name}`, `快照 · ${b.name}`])];
-  const selected = options.find(([value]) => value === S.sel.baseline)?.[1];
-  return h("details", { class: "run-section run-settings" }, h("summary", {}, `基线与执行设置 · ${selected ?? "基线已失效"}`), h("div", { class: "run-fields" },
+  let selected = options.find(([value]) => value === S.sel.baseline)?.[1];
+  if (S.sel.baseline && !selected) {
+    S.sel.baseline = "";
+    saveSel();
+    selected = "无基线";
+    toast("原先选择的基线已不存在，已改为无基线。");
+  }
+  return h("details", { class: "run-section run-settings" }, h("summary", {}, `基线与执行设置 · ${selected}`), h("div", { class: "run-fields" },
     runSelect("基线", options, S.sel.baseline, (value) => { S.sel.baseline = value; saveSel(); $(".run-settings > summary").textContent = `基线与执行设置 · ${options.find(([id]) => id === value)[1]}`; }),
     h("label", { class: "quick-field" }, h("span", {}, "并发执行数"), h("input", { type: "number", min: 1, max: 16, value: S.sel.concurrency, onchange: (e) => { S.sel.concurrency = Math.max(1, Math.min(16, Math.floor(Number(e.target.value)) || 4)); e.target.value = S.sel.concurrency; saveSel(); } })),
-    h("label", { class: "row run-full" }, h("input", { type: "checkbox", checked: S.sel.groupTest, onchange: (e) => { S.sel.groupTest = e.target.checked; saveSel(); } }), "合并兼容的 Schema 探针，必要时拆分定位")));
+    h("label", { class: "row run-full" }, h("input", { type: "checkbox", checked: S.sel.groupTest, onchange: (e) => { S.sel.groupTest = e.target.checked; saveSel(); } }), "合并兼容的 Schema 探针，必要时拆分定位"),
+    S.baselines.length ? null : h("p", { class: "small muted" }, "还没有基线快照：在结果页对某次运行点「存为基线」。")));
+}
+
+function ensureOverrideDraft(target, protocol, ctx) {
+  const { S } = ctx;
+  S.run.pricingOverrides[target.name] ??= {};
+  if (!S.run.pricingOverrides[target.name][protocol]) {
+    const base = target.pricing?.[protocol] ?? {};
+    S.run.pricingOverrides[target.name][protocol] = {
+      prompt: base.prompt ?? "",
+      completions: base.completions ?? "",
+      cache_read: base.cache_read ?? "",
+      cache_write: base.cache_write ?? "",
+    };
+  }
+  return S.run.pricingOverrides[target.name][protocol];
+}
+
+async function persistTargetPricing(target, ctx) {
+  const { S, render } = ctx;
+  const overrides = S.run.pricingOverrides[target.name] ?? {};
+  const merged = { ...(target.pricing ?? {}) };
+  for (const [proto, draft] of Object.entries(overrides)) {
+    const cleaned = parsePricingDraft(draft);
+    if (hasPricing(cleaned)) merged[proto] = cleaned;
+    else delete merged[proto];
+  }
+  try {
+    S.config = await api(`/api/targets/${encodeURIComponent(target.name)}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        base_url: target.base_url,
+        protocols: target.protocols,
+        models: target.models ?? {},
+        pricing: merged,
+        paths: target.paths ?? {},
+        api_key_env: target.api_key_env,
+        anthropic_version: target.anthropic_version,
+        upstream_mock_url: target.upstream_mock?.journal_url,
+      }),
+    });
+    toast(`已保存「${target.name}」的模型单价`);
+    render();
+  } catch (e) {
+    toast(`保存单价失败：${e.message}`, true);
+  }
+}
+
+function savedTargetPricingSection(ctx, selectedProtoList) {
+  const { S, PROTO_SHORT } = ctx;
+  const r = S.run;
+  const targetNames = r.kind === "agent_eval"
+    ? [r.target].filter(Boolean)
+    : [...new Set([
+        ...S.sel.targets,
+        ...(S.sel.baseline.startsWith("t:") ? [S.sel.baseline.slice(2)] : []),
+      ])];
+  const rows = [];
+  for (const name of targetNames) {
+    const t = S.config.targets.find((x) => x.name === name);
+    if (!t) continue;
+    const isBase = r.kind === "run" && S.sel.baseline === `t:${name}` && !S.sel.targets.has(name);
+    for (const p of selectedProtoList) {
+      if (!t.protocols.includes(p) || !t.models?.[p]) continue;
+      const draft = ensureOverrideDraft(t, p, ctx);
+      rows.push({ target: t, protocol: p, model: t.models[p], draft, isBase });
+    }
+  }
+  if (!rows.length) return null;
+  const byTarget = Map.groupBy(rows, (row) => row.target.name);
+  return h("div", { class: "run-section" },
+    h("div", { class: "row", style: "margin-bottom:8px" },
+      h("strong", {}, "模型单价（USD / M tokens，选填）"),
+      h("span", { class: "small muted" }, "")),
+    ...[...byTarget.values()].map((tRows) => {
+      const target = tRows[0].target;
+      return h("div", { class: "pricing-box", style: "margin-bottom:8px" },
+        h("div", { class: "row", style: "margin-bottom:6px" },
+          h("b", {}, target.name),
+          tRows[0].isBase ? h("span", { class: "chip" }, "基线") : null,
+          h("span", { class: "grow" }),
+          h("button", { type: "button", class: "btn sm", onclick: () => persistTargetPricing(target, ctx) }, "保存到目标")),
+        ...tRows.map((row) => h("div", { style: "margin-top:6px" },
+          h("div", { class: "small muted", style: "margin-bottom:4px" }, `${PROTO_SHORT[row.protocol]} · `, h("code", {}, row.model)),
+          pricingGrid(row.draft, (k, val) => { row.draft[k] = val; }, true))));
+    }));
+}
+
+function collectPricingOverrides(ctx) {
+  const { S } = ctx;
+  const out = {};
+  for (const [tName, protoMap] of Object.entries(S.run.pricingOverrides ?? {})) {
+    const cleanedMap = {};
+    for (const [proto, draft] of Object.entries(protoMap ?? {})) {
+      const cleaned = parsePricingDraft(draft);
+      if (hasPricing(cleaned)) cleanedMap[proto] = cleaned;
+    }
+    if (Object.keys(cleanedMap).length) out[tName] = cleanedMap;
+  }
+  return out;
 }
 
 function configureRun(ctx) {
@@ -340,6 +509,7 @@ function configureRun(ctx) {
   const local = r.kind === "selfcheck";
   const choices = protocolChoices(ctx);
   const cliProtocol = cli ? choices[0].protocol : undefined;
+  const activeProtocols = cli ? [cliProtocol] : selectedProtocols(ctx, choices);
   const protocols = cli ? h("p", { class: "muted" }, `${S.config.agent_eval_agents[r.agent].title} 使用 ${PROTO[cliProtocol]}。`)
     : h("fieldset", { class: "run-protocols" }, h("legend", {}, "测试协议"),
       h("div", { class: "run-protocol-options" }, choices.map(({ protocol, enabled, checked, note }) =>
@@ -353,9 +523,9 @@ function configureRun(ctx) {
       !local && r.source === "saved" ? h("p", { class: "small muted" }, S.sel.targets.size
         ? ["要加入其他协议，请在", h("button", { class: "btn link", onclick: () => go("targets") }, "目标设置"), "启用协议并填写对应的 Model ID。"]
         : "请先勾选要测试的目标。") : null);
-  if (local) return h("div", {}, h("p", { class: "notice" }, "自检会在本机启动临时 mock。每个适用的探针分别向目标和基线执行一次。"), protocols);
+  if (local) return h("div", {}, h("p", { class: "notice" }, "自检会在本机启动临时 mock。"), protocols);
   const targets = S.config.targets.filter((t) => !cli || t.protocols.includes(cliProtocol) && t.models[cliProtocol]);
-  const saved = cli ? runSelect("目标", [["", "请选择"], ...targets.map((t) => [t.name, `${t.name} · ${t.models[cliProtocol]}`])], r.target, (value) => { r.target = value; })
+  const saved = cli ? runSelect("目标", [["", "请选择"], ...targets.map((t) => [t.name, `${t.name} · ${t.models[cliProtocol]}`])], r.target, (value) => { r.target = value; render(); })
     : h("div", {}, targets.map((t) => h("label", { class: "pick" },
       h("input", { type: "checkbox", "data-run-target": t.name, checked: S.sel.targets.has(t.name), onchange: (e) => {
         e.target.checked ? S.sel.targets.add(t.name) : S.sel.targets.delete(t.name);
@@ -368,7 +538,9 @@ function configureRun(ctx) {
         t.protocols.filter((p) => t.models[p]).map((p) => PROTO_SHORT[p]).join(" / ") || "未配置协议模型", h("br"), t.base_url)))));
   return h("div", {}, h("div", { class: "run-options" }, runSelect("目标来源", [["inline", "填写临时目标"], ["saved", "使用已保存的目标"]], r.source, (value) => { r.source = value; r.error = ""; render(); })),
     r.source === "inline" ? inlineTargetFields(ctx) : targets.length ? saved : h("div", { class: "notice" }, "没有适用的已保存目标。", h("button", { class: "btn link", onclick: () => go("targets") }, "管理目标")),
-    protocols, cli ? null : runSettings(ctx));
+    protocols,
+    r.source === "saved" ? savedTargetPricingSection(ctx, activeProtocols) : null,
+    cli ? null : runSettings(ctx));
 }
 
 async function previewRun(ctx) {
@@ -384,7 +556,11 @@ async function previewRun(ctx) {
     }
     if (r.kind !== "selfcheck") {
       if (r.source === "inline") body.inline_target = inlineTarget(ctx);
-      else body.targets = r.kind === "agent_eval" ? [r.target].filter(Boolean) : [...S.sel.targets];
+      else {
+        body.targets = r.kind === "agent_eval" ? [r.target].filter(Boolean) : [...S.sel.targets];
+        const overrides = collectPricingOverrides(ctx);
+        if (Object.keys(overrides).length) body.pricing_overrides = overrides;
+      }
       if (!body.inline_target && !body.targets.length) throw new Error("请选择目标");
     }
     if (!body.protocols.length) throw new Error(choices.some((choice) => choice.enabled)
@@ -422,7 +598,7 @@ function probeReview(probe, hasBaseline, ctx) {
     ...checks.filter(([, expect]) => expect && Object.keys(expect).length).map(([label, expect]) => h("section", {}, h("b", {}, label), h("dl", { class: "kv" }, Object.entries(expect).flatMap(([key, value]) => [
       h("dt", {}, EXPECT_TEXT[key] ?? key), h("dd", {}, typeof value === "boolean" ? (value ? "是" : "否") : h("code", {}, JSON.stringify(value))),
     ])))),
-    probe.expect_rate !== undefined ? h("p", {}, `采样通过比例至少 ${probe.expect_rate * 100}%`) : null,
+    probe.expect_rate !== undefined ? h("p", {}, `采样通过比例至少 ${Math.round(probe.expect_rate * 1000) / 10}%`) : null,
     probe.reference ? h("p", {}, "参考行为 ", h("code", {}, JSON.stringify(probe.reference))) : null,
     probe.compare ? h("p", {}, "跨探针对照 ", h("code", {}, JSON.stringify(probe.compare))) : null,
     probe.classify ? h("p", {}, probe.classify === "schema" ? "记录 Schema 是否被拒绝、遵守或违反。" : "记录工具名是否被接受或重命名。") : null,
@@ -432,9 +608,63 @@ function probeReview(probe, hasBaseline, ctx) {
     probe.description ? h("p", {}, probe.description) : null, details);
 }
 
+function costFactLabel(est) {
+  if (!est) return "—";
+  if (est.selfcheck) return "$0.00（本地 mock）";
+  const hasUsd = est.priced_routes !== undefined ? est.priced_routes > 0 : !!est.priced;
+  if (!hasUsd || !est.usd) return "未填单价";
+  return `约 ${formatUsd(est.usd.expected.total_usd)}${est.unpriced_routes ? "（部分）" : ""}`;
+}
+
+function renderCostEstimate(est, ctx) {
+  const { PROTO_SHORT } = ctx;
+  if (!est) return null;
+  const tLow = est.tokens.low;
+  const tExp = est.tokens.expected;
+  const tHigh = est.tokens.high;
+  const hasUsd = est.selfcheck || (est.priced_routes !== undefined ? est.priced_routes > 0 : !!est.priced);
+  const usdExp = est.usd?.expected;
+  const usdRange = hasUsd && est.usd
+    ? `${formatUsd(est.usd.expected.total_usd)}（预估区间 ${formatUsd(est.usd.low.total_usd)} – ${formatUsd(est.usd.high.total_usd)}）`
+    : "未配置模型单价（仅估算 token 用量；返回上一步填入 USD / M tokens 单价即可计算美元费用）";
+
+  const bucketRows = [
+    ["Prompt", tLow.prompt, tExp.prompt, tHigh.prompt, usdExp?.prompt_usd],
+    ["Completions", tLow.completions, tExp.completions, tHigh.completions, usdExp?.completions_usd],
+    ["Cache Read", tLow.cache_read, tExp.cache_read, tHigh.cache_read, usdExp?.cache_read_usd],
+    ["Cache Write", tLow.cache_write, tExp.cache_write, tHigh.cache_write, usdExp?.cache_write_usd],
+  ].map(([label, low, exp, high, usd]) => [
+    label,
+    formatMTokens(exp),
+    `${formatMTokens(low)} – ${formatMTokens(high)}`,
+    hasUsd && usd !== undefined ? formatUsd(usd) : "—",
+  ]);
+
+  const routeTable = Array.isArray(est.routes) && est.routes.length
+    ? runTable(["对象", "协议 / 模型", "单价（USD / M tokens）", "预计用量（M tokens）", "预计费用（USD）"], est.routes.map((r) => {
+        const totExp = r.tokens.expected.prompt + r.tokens.expected.completions + r.tokens.expected.cache_read + r.tokens.expected.cache_write;
+        return [
+          `${r.phase === "baseline" ? "基线 · " : "目标 · "}${r.target}`,
+          h("div", {}, PROTO_SHORT[r.protocol] ?? r.protocol, r.model ? h("small", { class: "run-url muted" }, r.model) : null),
+          h("span", { class: "small" }, est.selfcheck ? "$0 / M" : pricingSummaryText(r.pricing)),
+          formatMTokens(totExp),
+          est.selfcheck ? "$0.00" : r.priced && r.usd ? `${formatUsd(r.usd.expected.total_usd)} (${formatUsd(r.usd.low.total_usd)}–${formatUsd(r.usd.high.total_usd)})` : "未填单价",
+        ];
+      }))
+    : null;
+
+  return h("div", { class: "cost-card run-section" },
+    h("div", { class: "row", style: "margin-bottom:8px" },
+      h("h3", { class: "run-subtitle", style: "margin:0" }, "成本预估（USD / M tokens）"),
+      h("strong", { class: hasUsd ? "cost-total" : "small muted" }, usdRange)),
+    runTable(["用量类别", "预计用量（M tokens）", "波动区间（M tokens）", "预计费用（USD）"], bucketRows),
+    routeTable ? h("div", { style: "margin-top:10px" }, routeTable) : null,
+    h("p", { class: "small muted", style: "margin:8px 0 0" }, "实际花费取决于模型真实输出/推理长度与上游缓存命中情况。"));
+}
+
 function reviewProbes(scope, ctx) {
   const { PROTO } = ctx;
-  const { counts, entries, routes, snapshot } = scope;
+  const { counts, entries, routes, snapshot, cost_estimate } = scope;
   const hasBaseline = !!snapshot || routes.some((r) => r.phase === "baseline");
   const list = h("div", { class: "plan-groups" });
   function show(query = "") {
@@ -449,18 +679,19 @@ function reviewProbes(scope, ctx) {
       });
       return detail;
     }));
-    if (!groups.size) list.append(h("p", { class: "muted" }, "没有匹配的探针。"));
+    if (!groups.size) list.append(h("p", { class: "muted" }, "当前范围内没有可执行探针。请返回调整目标、协议或成本上限。"));
   }
   show();
   const available = entries.filter((p) => p.target > 0);
-  const cost = scope.kind === "selfcheck" ? "仅在本机请求 mock，外部调用 0 次。" : "网关按实际请求计费。";
+  const cost = scope.kind === "selfcheck" ? "仅在本机请求 mock，外部调用 0 次。" : "";
   const http = `${counts.fixed_requests} 条固定探测请求${counts.adaptive_runs ? `，另有 ${counts.adaptive_runs} 次多轮、边界搜索或合并探测，按响应决定请求数` : ""}。`;
   const skipNames = { "protocol not enabled on target": "目标未启用协议", "real-only probe (the mock upstream cannot produce this behaviour)": "仅真实上游", "mock-only probe (target has no mock upstream)": "仅 mock 上游" };
-  return h("div", {}, runFacts([["目标探针", `${available.length} / ${entries.length}`], ["目标执行", counts.target], ["实时基线执行", counts.baseline], ["计划跳过", counts.skipped]]),
-    available.length ? h("p", { class: "muted" }, "本次目标范围：", probeMix(available)) : null,
+  return h("div", {}, runFacts([["目标探针", `${available.length} / ${entries.length}`], ["目标执行", counts.target], ["实时基线执行", counts.baseline], ["预估费用 (USD)", costFactLabel(cost_estimate)]]),
+    available.length ? h("p", { class: "muted" }, "本次目标范围：", probeMix(available), counts.skipped ? ` · 计划跳过 ${counts.skipped} 项` : "") : null,
     h("p", { class: "muted" }, http, " ", cost, scope.kind === "run" ? ` 并发执行数 ${scope.concurrency}。` : ""),
-    snapshot ? h("p", { class: "notice" }, `基线快照 ${snapshot.name} 有 ${snapshot.matches} / ${snapshot.pairs} 条对应记录。快照直接读取本地文件。`) : null,
+    snapshot ? h("p", { class: snapshot.matches ? "notice" : "notice bad" }, snapshot.matches ? `基线快照 ${snapshot.name} 有 ${snapshot.matches} / ${snapshot.pairs} 条对应记录。` : `基线快照 ${snapshot.name} 里没有可比记录，基线差分将全部判为证据不足。`) : null,
     counts.target === 0 ? h("p", { class: "notice bad" }, "没有探针可在当前目标和协议上执行。请返回调整选择。") : null,
+    renderCostEstimate(cost_estimate, ctx),
     h("h3", { class: "run-subtitle" }, "执行分配"),
     runTable(["对象", "协议 / 模型", "执行", "跳过"], routes.map((r) => [
       h("div", {}, h("b", {}, (r.phase === "baseline" ? "基线 · " : "目标 · ") + r.name), r.url ? h("small", { class: "run-url muted" }, r.url) : null),
@@ -474,8 +705,9 @@ function reviewProbes(scope, ctx) {
 function reviewCli(scope, ctx) {
   const { PROTO } = ctx;
   const turnsNote = scope.task.turns > 1 ? `${scope.task.turns} 轮续接会话` : "单轮会话";
-  return h("div", {}, runFacts([["任务数", 1], ["客户端", scope.agent], ["协议", PROTO[scope.protocol]], ["Thinking 等级", scope.level || "default"], ["会话模式", turnsNote], ["环境", scope.runtime === "vm" ? "内置 Linux" : "本机 Docker"]]),
+  return h("div", {}, runFacts([["任务数", 1], ["客户端", scope.agent], ["协议", PROTO[scope.protocol]], ["Thinking 等级", scope.level || "default"], ["会话模式", turnsNote], ["环境", scope.runtime === "vm" ? "内置 Linux" : "本机 Docker"], ["预估费用 (USD)", costFactLabel(scope.cost_estimate)]]),
     runTable(["目标", "模型", "任务"], [[h("div", {}, scope.target.name, h("small", { class: "run-url muted" }, scope.target.url)), scope.target.models[scope.protocol], scope.task.title]]),
+    renderCostEstimate(scope.cost_estimate, ctx),
     h("h3", { class: "run-subtitle run-section" }, "任务与通过条件"),
     h("p", {}, scope.task.task),
     h("ul", {}, h("li", {}, scope.task.check), h("li", {}, "CLI 在时限内成功退出，并至少收到一次生成接口的成功响应。")),
@@ -501,18 +733,95 @@ function liveCell(e) {
   if (e.verdict === "access") return h("div", { class: "cell c-rej" }, failed !== undefined ? httpLabel({ status: failed }) : "接入失败");
   if (e.verdict === "optional") return h("div", { class: "cell c-skip" }, "可选");
   if (e.verdict === "observation") return h("div", { class: "cell c-skip" }, "观察");
-  if (e.verdict === "setup" || e.verdict === "unverified") return h("div", { class: "cell c-skip" }, e.verdict === "setup" ? "待修正" : "待验证");
+  if (e.verdict === "setup" || e.verdict === "unverified") return h("div", { class: "cell c-skip" }, e.verdict === "setup" ? "样例需修正" : "证据不足");
   if (failed !== undefined) return h("div", { class: "cell c-rej" }, httpLabel({ status: failed }));
   return h("div", { class: "cell" }, e.worst ? "有发现" : "已记录");
 }
 
-async function cancelJob(ctx) {
+function cancelJob(ctx) {
   const { S } = ctx;
-  if (S.job) await api(`/api/jobs/${S.job.id}/cancel`, { method: "POST" }).catch((e) => toast(e.message, true));
+  if (!S.job) return;
+  const cli = S.job.kind === "agent_eval";
+  modal(
+    cli ? "取消这次 CLI 任务？" : "取消这次测试？",
+    h("p", { class: "small" }, cli ? "已完成的步骤会保留，但任务产物可能不完整。" : "已完成的用例会保留并生成报告，未执行的不再运行。"),
+    async () => {
+      await api(`/api/jobs/${S.job.id}/cancel`, { method: "POST" }).catch((e) => toast(e.message, true));
+    },
+    cli ? "取消任务" : "取消测试",
+    "继续运行",
+  );
+}
+
+function feedRows(j, ctx) {
+  const { protocolName } = ctx;
+  return j.feed
+    .slice(-60)
+    .reverse()
+    .map((e) =>
+      h(
+        "div",
+        { class: "ev" },
+        h("span", { class: "n" }, `${e.index}/${e.total}`),
+        h("span", {}, e.phase === "baseline" ? h("span", { class: "chip" }, "基线") : null, " ", h("span", { class: "mono" }, e.probe_id), " ", h("span", { class: "muted" }, `${safeText(e.target)} · ${protocolName(e.protocol)}`)),
+        e.skipped ? h("span", { class: "muted" }, "跳过") : h("span", { class: "mono" }, e.summary.statuses.map((status) => status || "无响应").join(" → ")),
+      ),
+    );
+}
+
+// 进度矩阵按 probe|target/protocol 建持久 DOM 索引，只追加新行/列、只改命中的 cell，
+// 避免每条 SSE 事件全量重建 rows×cols 导致主线程冻结。
+function syncMatrix(wrap, j, ctx) {
+  if (!wrap) return;
+  const { PROTO_SHORT } = ctx;
+  let st = wrap._mx;
+  if (!st || st.jobId !== j.id) {
+    wrap.replaceChildren();
+    st = wrap._mx = { jobId: j.id, cols: [], rows: [], colIdx: new Map(), rowIdx: new Map(), filled: new Set(), feedLen: 0, headRow: null, tbody: null };
+  }
+  const start = st.feedLen;
+  st.feedLen = j.feed.length;
+  for (let i = start; i < j.feed.length; i++) {
+    const e = j.feed[i];
+    if (e.phase !== "target") continue;
+    if (!st.headRow) {
+      st.headRow = h("tr", {}, h("th", { scope: "col" }, "探针"));
+      st.tbody = h("tbody", {});
+      const table = h("table", { class: "matrix" }, h("thead", {}, st.headRow), st.tbody);
+      wrap.replaceChildren(h("div", { class: "matrix-wrap", style: "margin-top:12px" }, table));
+    }
+    const colKey = `${e.target}/${e.protocol}`;
+    const rowKey = e.probe_id;
+    let ci = st.colIdx.get(colKey);
+    if (ci === undefined) {
+      ci = st.cols.length;
+      st.cols.push(colKey);
+      st.colIdx.set(colKey, ci);
+      st.headRow.append(h("th", { scope: "col" }, colKey.replace(/\/(.*)$/, (_, p) => " · " + (PROTO_SHORT[p] ?? p))));
+      for (const tr of st.rows) tr.append(h("td", {}, h("div", { class: "cell c-na" }, "…")));
+    }
+    let tr;
+    const ri = st.rowIdx.get(rowKey);
+    if (ri === undefined) {
+      st.rowIdx.set(rowKey, st.rows.length);
+      tr = h("tr", {}, h("th", { scope: "row" }, h("span", { class: "id" }, rowKey)));
+      for (let c = 0; c < st.cols.length; c++) tr.append(h("td", {}, h("div", { class: "cell c-na" }, "…")));
+      st.rows.push(tr);
+      st.tbody.append(tr);
+    } else {
+      tr = st.rows[ri];
+    }
+    const cellKey = `${rowKey}|${colKey}`;
+    if (!st.filled.has(cellKey)) {
+      st.filled.add(cellKey);
+      const td = tr.children[ci + 1];
+      if (td) td.replaceChildren(liveCell(e));
+    }
+  }
 }
 
 function jobPanel(ctx) {
-  const { S, PROTO_SHORT, card, protocolName, openReport } = ctx;
+  const { S, card, openReport } = ctx;
   const j = S.job;
   if (j.kind === "agent_eval") return card("真实 CLI 执行", h("div", {},
     h("p", { role: "status" }, j.error ? "评测未生成 CLI 任务记录。" : j.status === "cancelled" ? "已取消" : j.status === "done" ? (j.verdict === "passed" ? "任务通过" : "任务未通过") : j.phaseText || "准备中…"),
@@ -520,61 +829,18 @@ function jobPanel(ctx) {
     j.status === "running" ? h("button", { class: "btn", onclick: () => cancelJob(ctx) }, "取消 CLI 任务") : null,
     j.report ? h("button", { class: "btn primary", onclick: () => openReport(j.report) }, "查看 CLI 报告") : null));
   const pct = j.total ? Math.round((j.index / j.total) * 100) : 0;
-  const targetEvents = j.feed.filter((e) => e.phase === "target");
-  const cols = [...new Set(targetEvents.map((e) => `${e.target}/${e.protocol}`))];
-  const rows = [...new Set(targetEvents.map((e) => e.probe_id))];
-  const mini = cols.length
-    ? h(
-        "div",
-        { class: "matrix-wrap", style: "margin-top:12px" },
-        h(
-          "table",
-          { class: "matrix" },
-          h("thead", {}, h("tr", {}, h("th", {}, "探针"), ...cols.map((c) => h("th", {}, c.replace(/\/(.*)$/, (_, p) => " · " + (PROTO_SHORT[p] ?? p)))))),
-          h(
-            "tbody",
-            {},
-            ...rows.map((r) =>
-              h(
-                "tr",
-                {},
-                h("th", {}, h("span", { class: "id" }, r)),
-                ...cols.map((c) => {
-                  const e = targetEvents.find((x) => x.probe_id === r && `${x.target}/${x.protocol}` === c);
-                  if (!e) return h("td", {}, h("div", { class: "cell c-na" }, "…"));
-                  return h("td", {}, liveCell(e));
-                }),
-              ),
-            ),
-          ),
-        ),
-      )
-    : null;
-  const feed = h(
-    "div",
-    { class: "feed" },
-    ...j.feed
-      .slice(-60)
-      .reverse()
-      .map((e) =>
-        h(
-          "div",
-          { class: "ev" },
-          h("span", { class: "n" }, `${e.index}/${e.total}`),
-          h("span", {}, e.phase === "baseline" ? h("span", { class: "chip" }, "基线") : null, " ", h("span", { class: "mono" }, e.probe_id), " ", h("span", { class: "muted" }, `${safeText(e.target)} · ${protocolName(e.protocol)}`)),
-          e.skipped ? h("span", { class: "muted" }, "跳过") : h("span", { class: "mono" }, e.summary.statuses.map((status) => status || "无响应").join(" → ")),
-        ),
-      ),
-  );
+  const mini = h("div", { "data-jp": "mini" });
+  syncMatrix(mini, j, ctx);
+  const feed = h("div", { class: "feed", "data-jp": "feed", tabindex: "0", role: "log", "aria-label": "运行日志" }, ...feedRows(j, ctx));
   return card(
     j.kind === "selfcheck" ? "mock 自检进度" : "进度",
     h(
       "div",
       {},
-      h("div", { class: "row small" }, h("span", { role: "status" }, j.status === "done" ? "已完成" : j.status === "cancelled" ? "已取消" : j.phaseText || "准备中…"), h("span", { class: "grow" }), h("span", { class: "muted" }, `处理 ${j.index}/${j.total || "?"} 项 · ${pct}%`)),
-      h("div", { class: "bar" }, h("i", { style: `width:${pct}%` })),
-      j.status === "running" ? h("p", {}, h("button", { class: "btn danger", onclick: () => cancelJob(ctx) }, "取消测试")) : null,
-      j.status !== "running" && j.report ? h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn primary sm", onclick: () => openReport(j.report) }, "查看结果")) : null,
+      h("div", { class: "row small" }, h("span", { role: "status", "data-jp": "status", tabindex: "-1" }, j.status === "done" ? "已完成" : j.status === "cancelled" ? "已取消" : j.phaseText || "准备中…"), h("span", { class: "grow" }), h("span", { class: "muted", "data-jp": "count" }, `处理 ${j.index}/${j.total || "…"} 项 · ${pct}%`)),
+      h("div", { class: "bar", "data-jp": "bar", role: "progressbar", "aria-label": "测试进度", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct) }, h("i", { style: `width:${pct}%` })),
+      j.status === "running" ? h("p", {}, h("button", { class: "btn danger", "data-jp": "cancel", onclick: () => cancelJob(ctx) }, "取消测试")) : null,
+      j.status !== "running" && j.report ? h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn primary sm", "data-jp": "view", onclick: () => openReport(j.report) }, "打开报告")) : null,
       j.error ? h("div", { class: "notice bad" }, j.error) : null,
       mini,
       feed,
@@ -582,12 +848,59 @@ function jobPanel(ctx) {
   );
 }
 
+let jpCooling = false;
+let jpPending = false;
 function renderJobPanel(ctx) {
+  // SSE 高频事件合并到 ~12.5 次/秒，避免每条事件都重排面板。
+  if (jpCooling) { jpPending = true; return; }
+  paintJobPanel(ctx);
+  jpCooling = true;
+  setTimeout(() => {
+    jpCooling = false;
+    if (jpPending) { jpPending = false; renderJobPanel(ctx); }
+  }, 80);
+}
+
+function paintJobPanel(ctx) {
   const { S, renderNav } = ctx;
   const el = $("#jobpanel");
   if (el && S.tab === "run" && S.job) {
-    el.replaceChildren(jobPanel(ctx));
-    if (S.job.status !== "running" && !$("#new-test")) el.after(h("button", { id: "new-test", class: "btn", onclick: () => resetRun(ctx) }, "创建新测试"));
+    const j = S.job;
+    const sig = j.kind === "agent_eval"
+      ? `${j.id}|${j.status}|${j.report ?? ""}|${j.error ?? ""}|${j.phaseText ?? ""}|${j.verdict ?? ""}`
+      : `${j.id}|${j.status}|${j.report ?? ""}|${j.error ?? ""}`;
+    if (el._sig !== sig) {
+      // 结构变化（开始/完成/取消/出错）才整体重建：复用 status 节点（读屏 live region 不能换节点），并按 key 还焦点。
+      const prevStatus = el.querySelector("[data-jp=status]");
+      const active = document.activeElement;
+      const focusKey = active && el.contains(active) ? (active.dataset.jp ?? active.textContent) : null;
+      const fresh = jobPanel(ctx);
+      const newStatus = fresh.querySelector("[data-jp=status]");
+      if (prevStatus && newStatus) {
+        prevStatus.textContent = newStatus.textContent;
+        newStatus.replaceWith(prevStatus);
+      }
+      el.replaceChildren(fresh);
+      el._sig = sig;
+      if (focusKey) [...el.querySelectorAll("button,[tabindex]")].find((n) => (n.dataset.jp ?? n.textContent) === focusKey)?.focus({ preventScroll: true });
+      if (j.status !== "running" && !$("#new-test")) el.after(h("button", { id: "new-test", class: "btn", onclick: () => resetRun(ctx) }, "创建新测试"));
+    } else {
+      // 运行中热路径：只更新进度文本/条形、增量同步矩阵、替换 feed 子节点，容器与按钮节点保持稳定。
+      const pct = j.total ? Math.round((j.index / j.total) * 100) : 0;
+      const st = el.querySelector("[data-jp=status]");
+      if (st) st.textContent = j.status === "done" ? "已完成" : j.status === "cancelled" ? "已取消" : j.phaseText || "准备中…";
+      const ct = el.querySelector("[data-jp=count]");
+      if (ct) ct.textContent = `处理 ${j.index}/${j.total || "…"} 项 · ${pct}%`;
+      const bar = el.querySelector("[data-jp=bar]");
+      if (bar) {
+        bar.setAttribute("aria-valuenow", String(pct));
+        const fill = bar.firstElementChild;
+        if (fill) fill.style.width = `${pct}%`;
+      }
+      syncMatrix(el.querySelector("[data-jp=mini]"), j, ctx);
+      const feed = el.querySelector("[data-jp=feed]");
+      if (feed) feed.replaceChildren(...feedRows(j, ctx));
+    }
   }
   renderNav();
 }
@@ -605,19 +918,27 @@ export function attachJob(id, kind = "run", ctx) {
     else if (e.type === "phase") j.phaseText = `${e.phase === "baseline" ? "基线" : "目标"}：${e.target}`;
     else if (e.type === "log") toast(e.message);
     else if (e.type === "run") {
-      j.feed.push(e);
-      j.index = e.index;
-      j.total = e.total;
+      // 断线重连时服务端会全量回放，index 单调递增才能避免重复入列与进度回退。
+      if (e.index > j.index) {
+        j.feed.push(e);
+        j.index = e.index;
+        j.total = e.total;
+      }
     } else if (e.type === "done") {
       es.close();
       j.status = e.status;
       j.report = e.report;
       j.verdict = e.verdict;
+      if (e.final) {
+        if (typeof e.final.index === "number") j.index = e.final.index;
+        if (typeof e.final.total === "number" && e.final.total) j.total = e.final.total;
+      }
       const c = e.counts;
       if (kind === "agent_eval") {
         if (e.status === "cancelled") toast("CLI 任务已取消");
         else toast(e.verdict === "passed" ? "CLI 任务通过" : "CLI 任务失败", e.verdict !== "passed");
-      } else if (c) toast(`${kind === "selfcheck" ? "自检" : "检测"}完成，点击结果查看本次结论。`);
+      } else if (e.status === "cancelled") toast("已取消，仅保留已完成用例。");
+      else if (c) toast("运行完成，已打开结果。");
       if (j.report && S.tab === "run") openReport(j.report);
     } else if (e.type === "error") {
       es.close();
@@ -628,7 +949,14 @@ export function attachJob(id, kind = "run", ctx) {
     renderJobPanel(ctx);
   };
   es.onerror = () => {
-    if (S.job?.status !== "running") es.close();
+    const j = S.job;
+    if (!j || j.id !== id || j.status !== "running") return es.close();
+    if (es.readyState === EventSource.CLOSED) {
+      es.close();
+      j.status = "error";
+      j.error = "与服务器的连接已中断，无法确认任务是否仍在执行。请查看历史或重新运行。";
+      renderJobPanel(ctx);
+    }
   };
 }
 
@@ -671,11 +999,11 @@ export function renderRunView(ctx) {
   return h("div", { class: "run-flow" },
     h("header", { class: "run-header" }, h("h1", {}, "创建测试"), r.step > 0 ? h("p", {}, RUN_MODES[r.kind].title,
       r.kind !== "agent_eval" ? ` · ${S.config.presets.find((p) => p.id === r.preset)?.title ?? "自定义探针"}` : "") : null),
-    h("ol", { class: "run-steps", "aria-label": "测试设置进度" }, RUN_STEPS.map((label, i) => h("li", { "aria-current": i === r.step ? "step" : null }, label))),
+    h("ol", { class: "run-steps", "aria-label": "测试设置进度" }, RUN_STEPS.map((label, i) => h("li", { class: i < r.step ? "done" : "", "aria-current": i === r.step ? "step" : null }, label))),
     h("section", { class: "card run-panel" }, h("div", { class: "body" }, h("h2", { id: "run-step-title", tabindex: "-1" }, title), h("div", { inert: r.busy }, body),
       r.error ? h("p", { id: "run-error", tabindex: "-1", class: "notice bad", role: "alert" }, r.error) : null,
       h("div", { class: "run-actions" },
         r.step > 0 ? h("button", { class: "btn", disabled: r.busy, onclick: () => runStep(r.step - 1, ctx) }, "上一步") : null,
-        h("button", { type: "button", class: "btn primary", disabled: r.busy || !r.kind || (r.step === 1 && S.quick.fetchingModels) || (confirm && scope.counts?.target === 0), onclick: r.step === 0 ? () => runStep(1, ctx) : confirm ? () => confirmRun(ctx) : () => previewRun(ctx) },
+        h("button", { type: "button", class: "btn primary", disabled: r.busy || !r.kind || (r.step === 0 && selectedProbes(ctx).length === 0) || (r.step === 1 && S.quick.fetchingModels) || (confirm && scope.counts?.target === 0), onclick: r.step === 0 ? () => runStep(1, ctx) : confirm ? () => confirmRun(ctx) : () => previewRun(ctx) },
           r.busy ? (confirm ? "正在提交…" : "正在计算…") : confirm ? "确认并开始" : r.step === 1 ? "查看测试范围" : "下一步")))));
 }

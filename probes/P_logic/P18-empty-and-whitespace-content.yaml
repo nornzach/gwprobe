@@ -1,0 +1,17 @@
+id: P18-empty-and-whitespace-content
+group: P 特殊逻辑
+title: 纯空白 user 消息的边界处理
+description: >
+  发送仅含空格的 user 消息（"   "）。部分网关在清洗消息时将其 trim 成空字符串甚至空 parts 数组，
+  引发上游 400 或内部 500 崩溃；不同厂商对空白消息的受理策略不同，本例以形状校验与基线差分为准。
+scope: edge
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
+oracle: [shape, baseline_diff]
+cost: low
+mock_script: text_only
+request:
+  max_tokens: 32
+  messages:
+    - role: user
+      content: "   "
+expect: {}

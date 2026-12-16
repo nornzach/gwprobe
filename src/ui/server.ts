@@ -1,12 +1,14 @@
 // Web 控制台后端：只监听本机。提供目标/探针配置、任务执行（SSE 进度）、历史报告与基线快照。
 // key 只写入本地 .env，从不回传给浏览器。所有写操作要求自定义头 x-gwprobe，用来挡跨站请求。
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { gzipSync } from "node:zlib";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadPlugins, type Pack } from "../packs.ts";
+import { estimateCliEvalCost, estimateSuiteCost, sanitizePricing, sanitizeTargetPricing } from "../cost.ts";
 import { caseWalkthrough } from "../case_walkthrough.ts";
 import { effectiveFindings, reviewProbe } from "../probe_assessment.ts";
 import { isGroupTestableSchemaProbe } from "../group_test.ts";
@@ -48,6 +50,8 @@ interface Job {
   controller: AbortController;
   report?: string;
   error?: string;
+  index?: number;
+  total?: number;
 }
 
 type PreparedJob = { kind: "run" | "selfcheck"; suite: SuiteOptions } | {
@@ -60,9 +64,26 @@ type PreparedJob = { kind: "run" | "selfcheck"; suite: SuiteOptions } | {
 };
 
 const STATIC_DIR = fileURLToPath(new URL(".", import.meta.url));
-const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" };
+function resolveWebDistDir(): string | undefined {
+  for (const candidate of [join(STATIC_DIR, "..", "ui-web"), join(STATIC_DIR, "..", "..", "dist", "ui-web")]) {
+    if (existsSync(join(candidate, "index.html"))) return resolve(candidate);
+  }
+  return undefined;
+}
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".wasm": "application/wasm",
+};
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const FORBIDDEN_NAMES = new Set([".", "..", "__proto__", "constructor", "prototype"]);
 const MAX_PROBE_MODELS_BYTES = 2 * 1024 * 1024;
 
@@ -233,6 +254,34 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
   const envFile = resolve(o.envFile ?? ".env");
   const evalDir = resolve(o.evalDir ?? "eval");
   const vmDir = o.evalVmDir && resolve(o.evalVmDir);
+  // results.json 可达数十 MB；证据下钻每次点击都重新解析会卡住抽屉，按 mtime+size 缓存最近一份。
+  let jobSeq = 0;
+  const reportCache = new Map<string, ReportData>();
+  const overviewCache = new Map<string, string>();
+  const reportKey = (file: string) => {
+    const st = statSync(file);
+    return `${file}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
+  };
+  const loadReport = (file: string): ReportData => {
+    const key = reportKey(file);
+    const hit = reportCache.get(key);
+    if (hit) {
+      reportCache.delete(key);
+      reportCache.set(key, hit);
+      return hit;
+    }
+    const data = JSON.parse(readFileSync(file, "utf8")) as ReportData;
+    reportCache.set(key, data);
+    overviewCache.delete(key);
+    while (reportCache.size > 3) reportCache.delete(reportCache.keys().next().value as string);
+    return data;
+  };
+  const sendBig = (req: http.IncomingMessage, res: http.ServerResponse, status: number, type: string, body: string, extra: Record<string, string> = {}) => {
+    const gzip = /\bgzip\b/.test(String(req.headers["accept-encoding"] ?? "")) && body.length > 32768;
+    const payload = gzip ? gzipSync(body) : Buffer.from(body);
+    res.writeHead(status, { ...SEC_HEADERS, "content-type": type, "cache-control": "no-store", "accept-ranges": "none", ...(gzip ? { "content-encoding": "gzip" } : {}), ...extra });
+    res.end(payload);
+  };
   const canRunAgent = ["127.0.0.1", "::1", "localhost"].includes(o.host) && (vmDir
     ? ["gwprobe-eval-vm", "kernel", "root.squashfs"].every((file) => existsSync(join(vmDir, file)))
     : existsSync(join(evalDir, "Dockerfile")));
@@ -253,6 +302,14 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     return rawHost.split(":")[0]!.toLowerCase();
   };
 
+  const fsSafeMessage = (e: any): string => {
+    const code = e?.code;
+    if (code === "ENAMETOOLONG") return "名称过长。";
+    if (code === "EACCES" || code === "EPERM") return "没有权限写入该目录。";
+    if (code === "ENOSPC") return "磁盘空间不足。";
+    if (code === "ENOENT") return "目录或文件不存在。";
+    return e instanceof Error ? e.message : String(e);
+  };
   const send = (res: http.ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { ...SEC_HEADERS, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
     res.end(JSON.stringify(body));
@@ -268,7 +325,12 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       chunks.push(buf);
     }
     const raw = Buffer.concat(chunks).toString("utf8");
-    return raw ? JSON.parse(raw) : {};
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw Object.assign(new Error("请求体不是合法的 JSON"), { status: 400 });
+    }
   };
 
   const CACHE_TTL_MS = 5000;
@@ -290,6 +352,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       base_url: t.base_url,
       protocols: resolved[name]?.protocols ?? [],
       models: t.models ?? {},
+      pricing: sanitizeTargetPricing(t.pricing) ?? {},
       paths: t.paths ?? {},
       api_key_env: t.api_key_env,
       anthropic_version: t.anthropic_version,
@@ -345,16 +408,12 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
             const meta = JSON.parse(readFileSync(metaFile, "utf8")) as { started: string; finished: string; targets: string[]; baseline?: string; runs: number; cancelled?: boolean };
             return { name, ...meta };
           }
-          const d = JSON.parse(readFileSync(join(outDir, name, "results.json"), "utf8")) as ReportData;
-          return {
-            name,
-            started: d.started,
-            finished: d.finished,
-            targets: d.targets,
-            baseline: d.baseline,
-            runs: d.runs.length,
-            cancelled: d.cancelled,
-          };
+          const file = join(outDir, name, "results.json");
+          // 旧报告可能没有 meta.json：一次性解析（走 loadReport 缓存）并补写，保证首屏计数/目标/基线按钮正确，而不是先显示 0。
+          const d = loadReport(file);
+          const meta = { started: d.started, finished: d.finished, targets: d.targets, runs: d.runs.length, ...(d.cancelled ? { cancelled: true } : {}) };
+          writeFileSync(metaFile, JSON.stringify(meta, null, 2), { mode: 0o600 });
+          return { name, ...meta };
         } catch {
           return undefined;
         }
@@ -367,13 +426,31 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     if (!existsSync(baselinesDir)) return [];
     return readdirSync(baselinesDir)
       .filter((n) => existsSync(join(baselinesDir, n, "index.json")))
-      .map((name) => ({ name, path: join(baselinesDir, name), ...JSON.parse(readFileSync(join(baselinesDir, name, "index.json"), "utf8")) }));
+      .map((name) => {
+        try {
+          return { name, path: join(baselinesDir, name), ...JSON.parse(readFileSync(join(baselinesDir, name, "index.json"), "utf8")) };
+        } catch {
+          return undefined;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => String(b!.created ?? "").localeCompare(String(a!.created ?? "")));
   }
 
   function emit(job: Job, ev: object) {
     job.events.push(ev);
     const line = `data: ${JSON.stringify(ev)}\n\n`;
-    for (const l of job.listeners) l.write(line);
+    for (const l of [...job.listeners]) {
+      if (l.destroyed || l.writableEnded) {
+        job.listeners.delete(l);
+        continue;
+      }
+      try {
+        l.write(line);
+      } catch {
+        job.listeners.delete(l);
+      }
+    }
   }
 
   function launchJob(kind: Job["kind"], work: (job: Job) => Promise<void>): Job {
@@ -381,7 +458,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       if (jobs.size < MAX_JOBS) break;
       if (oldJob.status !== "running") jobs.delete(oldId);
     }
-    const job: Job = { id: `${stamp()}-${jobs.size + 1}`, kind, status: "running", events: [], listeners: new Set(), controller: new AbortController() };
+    const job: Job = { id: `${stamp()}-${++jobSeq}`, kind, status: "running", events: [], listeners: new Set(), controller: new AbortController() };
     jobs.set(job.id, job);
     active = job;
     void work(job).catch((error) => {
@@ -396,7 +473,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     }).finally(() => {
       for (const listener of job.listeners) listener.end();
       job.listeners.clear();
-      if (job.events.length > 200) job.events = [job.events[0]!, job.events.at(-1)!];
+      if (job.events.length > 240) job.events = [job.events[0]!, ...job.events.slice(-200)];
     });
     return job;
   }
@@ -434,16 +511,38 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       }
       const enabled = protocols.filter((p) => !!models[p]);
       if (!enabled.length) throw Object.assign(new Error("请填写 Model ID"), { status: 400 });
+      let inlinePricing = sanitizeTargetPricing(it.pricing);
+      if (!inlinePricing) {
+        const flatPricing = sanitizePricing(it.pricing);
+        if (flatPricing) inlinePricing = Object.fromEntries(enabled.map((p) => [p, flatPricing]));
+      }
+    const rawPaths = isObj(it.paths)
+      ? Object.fromEntries(Object.entries(it.paths).filter(([k, v]) => PROTOCOLS.includes(k as Protocol) && typeof v === "string" && v.trim()))
+      : undefined;
       allTargets[name] = {
         name,
         base_url,
         ...(typeof it.api_key === "string" && it.api_key.trim() ? { api_key: it.api_key.trim() } : {}),
         protocols: enabled,
         models,
-        ...(isObj(it.paths) ? { paths: it.paths } : {}),
+        ...(inlinePricing ? { pricing: inlinePricing } : {}),
+        ...(rawPaths && Object.keys(rawPaths).length ? { paths: rawPaths } : {}),
         ...(typeof it.anthropic_version === "string" && it.anthropic_version.trim() ? { anthropic_version: it.anthropic_version.trim() } : {}),
       };
       targetNames = [name];
+    }
+
+    if (kind !== "selfcheck" && isObj(body.pricing_overrides)) {
+      for (const [tName, rawProtoMap] of Object.entries(body.pricing_overrides)) {
+        const existing = allTargets[tName];
+        if (!existing) continue;
+        const overridePricing = sanitizeTargetPricing(rawProtoMap);
+        if (!overridePricing) continue;
+        allTargets[tName] = {
+          ...existing,
+          pricing: { ...(existing.pricing ?? {}), ...overridePricing },
+        };
+      }
     }
 
     if (kind === "agent_eval") {
@@ -462,6 +561,7 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     if (!protocols.length) throw Object.assign(new Error("请选择协议"), { status: 400 });
     if (kind === "run" && !targetNames.length) throw Object.assign(new Error("至少选择一个目标"), { status: 400 });
     for (const name of targetNames) if (!Object.hasOwn(allTargets, name)) throw Object.assign(new Error(`目标 ${name} 已不存在`), { status: 400 });
+    if (kind === "run" && Array.isArray(body.probes) && body.probes.length === 0) throw Object.assign(new Error("没有选中任何探针"), { status: 400 });
     const ids = new Set<string>(Array.isArray(body.probes) ? body.probes : []);
     const probes = getProbes().filter((p) => !ids.size || ids.has(p.id));
     if (!probes.length) throw Object.assign(new Error("没有选中任何探针"), { status: 400 });
@@ -488,7 +588,12 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     const scope = job.kind === "agent_eval" ? {
       kind: job.kind, protocol: job.protocol, agent: EVAL_AGENTS[job.agent].title, scenario: job.scenario, level: job.level,
       task: EVAL_SCENARIOS[job.scenario], target: scopeTarget(job.target), runtime: vmDir ? "vm" : "docker",
-    } : { kind: job.kind, ...probeScope(job.suite, job.kind === "selfcheck") };
+      cost_estimate: estimateCliEvalCost(job.scenario, job.target, job.protocol),
+    } : {
+      kind: job.kind,
+      ...probeScope(job.suite, job.kind === "selfcheck"),
+      cost_estimate: estimateSuiteCost(job.suite, job.kind === "selfcheck"),
+    };
     return { ...scope, revision: createHash("sha256").update(JSON.stringify(scope)).digest("hex") };
   }
 
@@ -516,73 +621,126 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
     const { suite } = job;
     return launchJob(kind, async (job) => {
       const probes = new Map(suite.probes.map(p => [p.id, p]));
-      const onEvent = (e: SuiteEvent) => emit(job, compactEvent(e, probes));
+      const onEvent = (e: SuiteEvent) => {
+        const c = compactEvent(e, probes) as { type?: string; index?: number; total?: number };
+        if (c.type === "run") { job.index = c.index; job.total = c.total; }
+        emit(job, c);
+      };
       const data = await (kind === "selfcheck"
         ? runSelfcheck(suite.probes, suite.protocols, onEvent, job.controller.signal)
         : runSuite({ ...suite, profiles: loadProfiles(o.profileDirs ?? []), onEvent, signal: job.controller.signal }));
-      const name = `${job.id}-${kind === "selfcheck" ? "selfcheck" : suite.targetNames.join("+")}`.replace(/[^A-Za-z0-9._+-]/g, "_");
+      const name = `${job.id}-${kind === "selfcheck" ? "selfcheck" : suite.targetNames.join("+")}`.replace(/[^A-Za-z0-9._+-]/g, "_").slice(0, 120);
       writeReport(join(outDir, name), data);
       job.report = name;
       job.status = data.cancelled ? "cancelled" : "done";
-      emit(job, { type: "done", status: job.status, report: name, counts: countFindings(confirmedFindings(data)) });
+      emit(job, { type: "done", status: job.status, report: name, counts: countFindings(confirmedFindings(data)), final: { index: job.index ?? 0, total: job.total ?? 0 } });
     });
   }
 
   function saveTarget(name: string, body: any) {
     if (!isSafeName(name)) throw Object.assign(new Error("目标名只能包含字母、数字、. _ -（且不能以符号开头或含 ..）"), { status: 400 });
-    if (typeof body.base_url !== "string" || !/^https?:\/\//.test(body.base_url)) throw Object.assign(new Error("base_url 必须以 http(s):// 开头"), { status: 400 });
+    const rawUrl = typeof body.base_url === "string" ? body.base_url.trim() : "";
+    if (!/^https?:\/\//i.test(rawUrl) || !URL.canParse(rawUrl)) throw Object.assign(new Error("base_url 必须是合法的 http(s):// 地址"), { status: 400 });
     const protocols = (Array.isArray(body.protocols) ? body.protocols : []).filter((p: Protocol) => PROTOCOLS.includes(p));
     const clean = (m: unknown) => (isObj(m) ? Object.fromEntries(Object.entries(m).filter(([k, v]) => PROTOCOLS.includes(k as Protocol) && typeof v === "string" && v.trim())) : {});
     const all = readTargetsRaw(o.targetsFile);
     const prev = all[name] ?? {};
     const envName = (typeof body.api_key_env === "string" && body.api_key_env.trim()) || prev.api_key_env || `${name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
-    const t: Record<string, unknown> = { base_url: body.base_url.trim(), api_key_env: envName, protocols, models: clean(body.models) };
+    // 先校验 env 变量名再落盘：否则 YAML 已写入而 .env 失败，留下半保存的目标。
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(envName)) throw Object.assign(new Error(`key 环境变量名 ${envName} 不合法：需以大写字母或下划线开头，仅含大写字母、数字、下划线。`), { status: 400 });
+    const t: Record<string, unknown> = { base_url: normalizeBaseUrl(rawUrl).base_url, api_key_env: envName, protocols, models: clean(body.models) };
+    if (prev.headers) t.headers = prev.headers;
+    if (prev.timeout_ms !== undefined) t.timeout_ms = prev.timeout_ms;
+    if (prev.claims) t.claims = prev.claims;
+    const pricing = sanitizeTargetPricing(body.pricing);
+    if (pricing) t.pricing = pricing;
     const paths = clean(body.paths);
     if (Object.keys(paths).length) t.paths = paths;
     if (body.anthropic_version) t.anthropic_version = String(body.anthropic_version);
     if (body.upstream_mock_url) t.upstream_mock = { journal_url: String(body.upstream_mock_url) };
-    if (prev.api_key && !body.api_key) t.api_key = prev.api_key; // 例如 mock 的写死 key
+    const trimmedKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
+    if (prev.api_key && !trimmedKey) t.api_key = prev.api_key; // 例如 mock 的写死 key
+    if (trimmedKey) {
+      try {
+        setEnvVar(envFile, envName, trimmedKey);
+      } catch (err) {
+        throw Object.assign(new Error(err instanceof Error ? err.message : String(err)), { status: 400 });
+      }
+    }
     all[name] = t;
     writeTargetsRaw(o.targetsFile, all);
-    if (typeof body.api_key === "string" && body.api_key.trim()) setEnvVar(envFile, envName, body.api_key.trim());
   }
 
   function saveBaseline(reportName: string, target: string, name: string) {
     const reportDir = safeChildDir(outDir, reportName);
     const dir = safeChildDir(baselinesDir, name);
-    const d = JSON.parse(readFileSync(join(reportDir, "results.json"), "utf8")) as ReportData;
+    const d = loadReport(join(reportDir, "results.json"));
     const runs = d.runs.filter((r) => r.target === target);
     if (!runs.length) throw Object.assign(new Error(`报告里没有目标 ${target} 的结果`), { status: 400 });
-    mkdirSync(dir, { recursive: true });
-    for (const r of runs) writeFileSync(join(dir, `${r.probe_id}.${r.protocol}.json`), JSON.stringify(r, null, 2));
-    writeFileSync(join(dir, "index.json"), JSON.stringify({ target, created: d.finished, from_report: reportName, runs: runs.length }, null, 2));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // 快照必须恰好等于本次运行：清掉旧探针记录，否则少跑的探针会残留在基线里。
+    for (const f of readdirSync(dir)) if (f.endsWith(".json")) unlinkSync(join(dir, f));
+    for (const r of runs) writeFileSync(join(dir, `${r.probe_id}.${r.protocol}.json`), JSON.stringify(r, null, 2), { mode: 0o600 });
+    writeFileSync(join(dir, "index.json"), JSON.stringify({ target, created: d.finished, from_report: reportName, runs: runs.length }, null, 2), { mode: 0o600 });
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://ui");
-    const p = url.pathname;
-    const m = req.method ?? "GET";
+    let m = req.method ?? "GET";
+    const isHead = m === "HEAD";
+    if (isHead) {
+      m = "GET";
+      const end = res.end.bind(res);
+      res.end = (() => end()) as typeof res.end;
+    }
     try {
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://ui");
+      } catch {
+        return send(res, 400, { error: "bad request url" });
+      }
+      const p = url.pathname;
       const reqHost = hostNameOf(req.headers.host);
       if (boundLoopback && reqHost && !LOOPBACK_HOSTS.has(reqHost)) {
         return send(res, 403, { error: "forbidden host header" });
       }
       if (typeof req.headers.origin === "string" && req.headers.origin) {
         let originHost = "";
-        try { originHost = new URL(req.headers.origin).hostname.toLowerCase(); } catch {}
+        try { originHost = new URL(req.headers.origin).hostname.toLowerCase().replace(/^\[|\]$/g, ""); } catch {}
         const allowed = boundLoopback ? LOOPBACK_HOSTS.has(originHost) : Boolean(reqHost && originHost === reqHost);
         if (!allowed) return send(res, 403, { error: "cross-origin request blocked" });
       }
       if (m !== "GET" && req.headers["x-gwprobe"] !== "1") return send(res, 403, { error: "missing x-gwprobe header" });
 
-      // 静态页面
+      // 静态页面：优先托管现代化编译产物 dist/ui-web，兼容回退到旧版静态文件
       if (m === "GET" && p === "/customer.css") {
-        res.writeHead(200, { "content-type": MIME[".css"] });
+        res.writeHead(200, { ...SEC_HEADERS, "content-type": MIME[".css"], "cache-control": "no-store" });
         return res.end(customerCss);
       }
-      if (m === "GET" && (p === "/" || /^\/(app\.js|app\.css|case_explorer\.js|ui_utils\.js|ui_targets\.js|ui_run\.js|ui_results\.js|ui_drawer\.js)$/.test(p))) {
-        const file = join(STATIC_DIR, p === "/" ? "index.html" : p.slice(1));
-        res.writeHead(200, { "content-type": MIME[extname(file)] ?? "text/plain", "cache-control": "no-store" });
+      const webDir = resolveWebDistDir();
+      if (m === "GET" && webDir) {
+        if (p === "/" || p === "/index.html") {
+          const indexFile = join(webDir, "index.html");
+          res.writeHead(200, { ...SEC_HEADERS, "content-type": MIME[".html"], "cache-control": "no-store" });
+          return res.end(readFileSync(indexFile));
+        }
+        if (p.startsWith("/assets/") || /^\/[^/]+\.(svg|png|ico|json|js|css|woff2)$/.test(p)) {
+          const rel = p.slice(1);
+          const candidate = resolve(webDir, rel);
+          if (candidate.startsWith(webDir + sep) && existsSync(candidate) && statSync(candidate).isFile()) {
+            const isHashed = p.startsWith("/assets/");
+            res.writeHead(200, {
+              ...SEC_HEADERS,
+              "content-type": MIME[extname(candidate)] ?? "application/octet-stream",
+              "cache-control": isHashed ? "public, max-age=31536000, immutable" : "no-store",
+            });
+            return res.end(readFileSync(candidate));
+          }
+        }
+      }
+      if (m === "GET" && (p === "/" || p === "/legacy" || /^\/(app\.js|app\.css|theme\.css|case_explorer\.js|ui_utils\.js|ui_targets\.js|ui_run\.js|ui_results\.js|ui_drawer\.js)$/.test(p))) {
+        const file = join(STATIC_DIR, p === "/" || p === "/legacy" ? "index.html" : p.slice(1));
+        res.writeHead(200, { ...SEC_HEADERS, "content-type": MIME[extname(file)] ?? "text/plain", "cache-control": "no-store" });
         return res.end(readFileSync(file));
       }
 
@@ -607,7 +765,17 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
           }
         }
         try {
-          const upstream = await fetch(urlEndpoint, { headers, signal: AbortSignal.timeout(10_000) });
+          // 禁用自动跨源重定向，防止 Undici 将 x-api-key / x-goog-api-key 泄漏给第三方跳转域名
+          const upstream = await fetch(urlEndpoint, { headers, redirect: "manual", signal: AbortSignal.timeout(10_000) });
+          if (upstream.status >= 300 && upstream.status < 400) {
+            return send(res, 200, {
+              ok: false,
+              status: upstream.status,
+              error: `上游返回重定向 HTTP ${upstream.status}，出于密钥安全未自动跟随`,
+              normalized_base_url: base_url,
+              detected_protocol,
+            });
+          }
           const rawText = await readLimitedResponseText(upstream, MAX_PROBE_MODELS_BYTES);
           if (rawText === undefined) {
             return send(res, 200, {
@@ -630,15 +798,44 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
             });
           }
           const ids = new Set<string>();
+          const model_pricing: Record<string, ReturnType<typeof sanitizePricing>> = {};
+          const extractModelPricing = (id: string, p: unknown) => {
+            if (!isObj(p)) return;
+            const scale = (rawVal: unknown): number | undefined => {
+              const v = typeof rawVal === "number" ? rawVal : typeof rawVal === "string" && rawVal.trim() !== "" ? Number(rawVal) : NaN;
+              if (!Number.isFinite(v) || v < 0) return undefined;
+              // OpenRouter 等 /v1/models 返回每 token 美元单价，换算成 $/M tokens
+              return +(v * 1_000_000).toFixed(6);
+            };
+            const cleaned = sanitizePricing({
+              prompt: scale(p.prompt),
+              completions: scale(p.completion ?? p.completions),
+              cache_read: scale(p.input_cache_read ?? p.cache_read),
+              cache_write: scale(p.input_cache_write ?? p.cache_write),
+            });
+            if (cleaned) model_pricing[id] = cleaned;
+          };
           if (Array.isArray(json?.data)) {
-            for (const x of json.data) if (typeof x?.id === "string" && x.id) ids.add(x.id);
+            for (const x of json.data) {
+              if (typeof x?.id === "string" && x.id) {
+                ids.add(x.id);
+                if (x.pricing) extractModelPricing(x.id, x.pricing);
+              }
+            }
           }
           if (Array.isArray(json?.models)) {
-            for (const x of json.models) if (typeof x?.name === "string" && x.name) ids.add(x.name.replace(/^models\//, ""));
+            for (const x of json.models) {
+              if (typeof x?.name === "string" && x.name) {
+                const id = x.name.replace(/^models\//, "");
+                ids.add(id);
+                if (x.pricing) extractModelPricing(id, x.pricing);
+              }
+            }
           }
           return send(res, 200, {
             ok: true,
             models: [...ids].sort((a, b) => a.localeCompare(b)),
+            ...(Object.keys(model_pricing).length ? { model_pricing } : {}),
             normalized_base_url: base_url,
             detected_protocol,
           });
@@ -653,13 +850,15 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       }
 
       let mt = /^\/api\/targets\/([^/]+)$/.exec(p);
-      if (mt && m === "PUT") {
-        saveTarget(decodeURIComponent(mt[1]), await readBody(req));
-        return send(res, 200, configPayload());
-      }
-      if (mt && m === "DELETE") {
+      if (mt && (m === "PUT" || m === "DELETE")) {
+        let targetName: string;
+        try { targetName = decodeURIComponent(mt[1]); } catch { return send(res, 400, { error: "bad name" }); }
+        if (m === "PUT") {
+          saveTarget(targetName, await readBody(req));
+          return send(res, 200, configPayload());
+        }
         const all = readTargetsRaw(o.targetsFile);
-        delete all[decodeURIComponent(mt[1])];
+        delete all[targetName];
         writeTargetsRaw(o.targetsFile, all);
         return send(res, 200, configPayload());
       }
@@ -682,10 +881,14 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       if (mt) {
         const job = jobs.get(mt[1]);
         if (!job) return send(res, 404, { error: "no such job" });
-        if (mt[2] === "cancel" && m === "POST") {
+        if (isHead) return send(res, 405, { error: "method not allowed" });
+        if (mt[2] === "cancel") {
+          if (m !== "POST") return send(res, 405, { error: "method not allowed" });
+          if (job.status !== "running") return send(res, 409, { error: "任务已结束" });
           job.controller.abort();
           return send(res, 200, { ok: true });
         }
+        if (m !== "GET") return send(res, 405, { error: "method not allowed" });
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
         for (const ev of job.events) res.write(`data: ${JSON.stringify(ev)}\n\n`);
         if (job.status !== "running") return res.end();
@@ -697,7 +900,8 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
       if (m === "GET" && p === "/api/reports") return send(res, 200, listReports());
       mt = /^\/api\/reports\/([^/]+)(\/(?:report|customer)\.(?:md|html)|\/summary\.md|\/overview|\/evidence|\/baseline)?$/.exec(p);
       if (mt) {
-        const name = decodeURIComponent(mt[1]);
+        let name: string;
+        try { name = decodeURIComponent(mt[1]); } catch { return send(res, 400, { error: "bad name" }); }
         if (!isSafeName(name)) return send(res, 400, { error: "bad name" });
         const reportDir = safeChildDir(outDir, name);
         const agentFile = join(reportDir, "agent-eval.json");
@@ -705,29 +909,46 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
           if (m !== "GET" || mt[2] && mt[2] !== "/overview") return send(res, 400, { error: "CLI 任务报告使用独立的 JSON 记录" });
           return send(res, 200, JSON.parse(readFileSync(agentFile, "utf8")));
         }
+        if (mt[2] === "/baseline" && m !== "POST") return send(res, 405, { error: "method not allowed" });
         if (mt[2] === "/baseline" && m === "POST") {
           const b = await readBody(req);
-          saveBaseline(name, String(b.target), String(b.name));
+          const snapName = typeof b.name === "string" ? b.name.trim() : "";
+          if (!snapName || snapName.length > 64 || !isSafeName(snapName)) return send(res, 400, { error: "快照名称需为 1–64 个字母、数字、. _ -" });
+          saveBaseline(name, String(b.target), snapName);
           return send(res, 200, listBaselines());
         }
         const file = join(reportDir, "results.json");
         if (!existsSync(file)) return send(res, 404, { error: "no such report" });
         if (m !== "GET") return send(res, 405, { error: "method not allowed" });
-        const data = JSON.parse(readFileSync(file, "utf8")) as ReportData;
-        if (mt[2] === "/overview") return send(res, 200, {
-          started: data.started, targets: data.targets, cancelled: data.cancelled,
-          insights: {
-            customer_html: customerHtml(buildCustomerReport(data), true),
-            ledger: buildAuditLedger(data),
-            credibility: buildCredibility(data),
-            attribution: data.attribution,
-            gateway: data.gateway,
-            limits: buildLimitsComparison(data).map(({ probe_id, title, cells }) => ({
-              probe_id, title,
-              cells: Object.values(cells).map(({ target, protocol, display }) => ({ target, protocol, display })),
-            })),
-          },
-        });
+        const data = loadReport(file);
+        if (mt[2] === "/overview") {
+          const key = reportKey(file);
+          let payload = overviewCache.get(key);
+          if (!payload) {
+            const stats = buildTargetStats(data);
+            const brief = buildCustomerReport(data, stats);
+            payload = JSON.stringify({
+              started: data.started, finished: data.finished, targets: data.targets, cancelled: data.cancelled,
+              insights: {
+                customer_report: brief,
+                stats,
+                readiness: buildAgentReadiness(data, stats),
+                customer_html: customerHtml(brief, true),
+                ledger: buildAuditLedger(data),
+                credibility: buildCredibility(data),
+                attribution: data.attribution,
+                gateway: data.gateway,
+                limits: buildLimitsComparison(data).map(({ probe_id, title, cells }) => ({
+                  probe_id, title,
+                  cells: Object.values(cells).map(({ target, protocol, display }) => ({ target, protocol, display })),
+                })),
+              },
+            });
+            overviewCache.set(key, payload);
+            while (overviewCache.size > 6) overviewCache.delete(overviewCache.keys().next().value as string);
+          }
+          return sendBig(req, res, 200, "application/json; charset=utf-8", payload);
+        }
         if (mt[2] === "/evidence") {
           const id = url.searchParams.get("probe"), protocol = url.searchParams.get("protocol"), target = url.searchParams.get("target");
           const matches = (r: { probe_id: string; protocol: Protocol; target: string }) => r.probe_id === id && r.protocol === protocol && r.target === target;
@@ -755,31 +976,42 @@ export async function startUi(o: UiOptions): Promise<{ url: string; close(): Pro
           return send(res, 200, payload);
         }
         const html = mt[2].endsWith(".html");
-        res.writeHead(200, {
-          "content-type": `${html ? "text/html" : "text/markdown"}; charset=utf-8`,
-          "content-disposition": `${html ? "inline" : "attachment"}; filename="${mt[2].slice(1)}"`,
-        });
+        const type = `${html ? "text/html" : "text/markdown"}; charset=utf-8`;
+        const disp = `${html ? "inline" : "attachment"}; filename="${mt[2].slice(1)}"`;
         if (mt[2] === "/summary.md") {
-          return res.end(customerSummaryMarkdown(buildCustomerReport(data)));
+          return sendBig(req, res, 200, type, customerSummaryMarkdown(buildCustomerReport(data)), { "content-disposition": disp });
         }
         if (mt[2].startsWith("/customer.")) {
           const brief = buildCustomerReport(data);
-          return res.end(html ? customerPage(brief) : customerMarkdown(brief));
+          return sendBig(req, res, 200, type, html ? customerPage(brief) : customerMarkdown(brief), { "content-disposition": disp });
         }
-        return res.end(html ? renderHtml(data) : renderMarkdown(data));
+        return sendBig(req, res, 200, type, html ? renderHtml(data) : renderMarkdown(data), { "content-disposition": disp });
       }
       if (m === "GET" && p === "/api/baselines") return send(res, 200, listBaselines());
 
       send(res, 404, { error: `no route ${m} ${p}` });
     } catch (e: any) {
-      send(res, e?.status ?? 500, { error: e instanceof Error ? e.message : String(e) });
+      send(res, e?.status ?? 500, { error: fsSafeMessage(e) });
     }
   });
 
-  await new Promise<void>((ok) => server.listen(o.port, o.host, ok));
+  await new Promise<void>((ok, fail) => {
+    const onErr = (err: Error) => fail(err);
+    server.once("error", onErr);
+    server.listen(o.port, o.host, () => {
+      server.off("error", onErr);
+      ok();
+    });
+  });
   const addr = server.address() as AddressInfo;
-  return { url: `http://${addr.address}:${addr.port}`, close: () => {
+  const displayHost = addr.family === "IPv6" || addr.address.includes(":") ? `[${addr.address}]` : addr.address;
+  return { url: `http://${displayHost}:${addr.port}`, close: () => {
     if (active?.status === "running") active.controller.abort();
+    for (const job of jobs.values()) {
+      for (const l of job.listeners) try { l.end(); } catch {}
+      job.listeners.clear();
+    }
+    server.closeAllConnections?.();
     return new Promise<void>((ok) => server.close(() => ok()));
   } };
 }

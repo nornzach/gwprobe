@@ -49,6 +49,9 @@ export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise
   let rejectAt: number | undefined;
   let rejectMessage: string | undefined;
   let rejectStatusSeen: number | undefined;
+  let crashedAt: number | undefined;
+  let crashStatus: number | undefined;
+  let crashMessage: string | undefined;
 
   let ignored = false;
   const probe = async (n: number): Promise<LimitTrial["verdict"]> => {
@@ -68,10 +71,20 @@ export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise
       await sleepAbortable(spec.retry_delay_ms ?? 400 * attempt, signal);
       if (signal?.aborted) break;
       o = await trial(n);
+      if (o.ignored) {
+        ignored = true;
+        trials.push({ n, status: o.status, verdict: "inconclusive", message: o.message });
+        return "inconclusive";
+      }
       v = verdictOf(o, rejectStatus);
     }
     trials.push({ n, status: o.status, verdict: v, message: o.ok ? undefined : o.message });
     if (v !== "inconclusive") cache.set(n, v);
+    if (!signal?.aborted && v === "inconclusive" && o.status >= 500 && o.status <= 599 && (crashedAt === undefined || n < crashedAt)) {
+      crashedAt = n;
+      crashStatus = o.status;
+      crashMessage = o.message;
+    }
     // 记下"最小的被拒取值"的错误消息：它最接近边界，措辞里常带着上限数字
     if (v === "reject" && (rejectAt === undefined || n < rejectAt)) {
       rejectAt = n;
@@ -80,7 +93,15 @@ export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise
     }
     return v;
   };
-  const done = (r: Omit<LimitResult, "var" | "trials">): LimitResult => ({ var: name, trials, reject_message: rejectMessage, reject_status: rejectStatusSeen, ...(ignored ? { ignored: true } : {}), ...r });
+  const done = (r: Omit<LimitResult, "var" | "trials">): LimitResult => ({
+    var: name,
+    trials,
+    reject_message: rejectMessage,
+    reject_status: rejectStatusSeen,
+    ...(crashedAt !== undefined ? { crashed_at: crashedAt, crash_status: crashStatus, crash_message: crashMessage } : {}),
+    ...(ignored ? { ignored: true } : {}),
+    ...r,
+  });
   const room = () => trials.length < maxTrials && !signal?.aborted;
 
   let lo: number | undefined;
@@ -105,7 +126,8 @@ export async function searchLimit(spec: LimitSpec, trial: (n: number) => Promise
   } else {
     hi = n;
     while (hi > spec.min && room()) {
-      const next = Math.max(spec.min, Math.floor(hi / growth));
+      const next = Math.max(spec.min, Math.min(hi - 1, Math.floor(hi / growth)));
+      if (next >= hi) break;
       const v = await probe(next);
       if (v === "inconclusive") return done({ first_reject: hi, bounded: "inconclusive" });
       if (v === "ok") {

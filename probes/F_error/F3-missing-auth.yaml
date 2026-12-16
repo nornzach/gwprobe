@@ -1,0 +1,20 @@
+id: F3-missing-auth
+group: F 错误
+title: 缺失鉴权头应拒绝
+description: >
+  完全不带 Authorization / x-api-key / x-goog-api-key 发送请求。
+  必须返回 401（或 403），绝不允许因为网关默认注入了全局上游 Key 而绕过鉴权返回 200。
+scope: protocol
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
+oracle: [should_fail, baseline_diff]
+cost: zero
+mock_script: text_only
+auth: none
+request:
+  max_tokens: 16
+  messages:
+    - role: user
+      content: "hi"
+expect:
+  ok: false
+  status: [401, 403]

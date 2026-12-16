@@ -4,7 +4,7 @@ title: 零参数工具的参数表示
 description: >
   无参数工具被调用时，参数是 "" 还是 "{}"，官方文档未规定，以基线为准。
   网关常在这里产生 "" / "{}" / null 的差异。
-protocols: [openai_chat, anthropic_messages, openai_responses]
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
 oracle: [shape, baseline_diff]
 cost: low
 mock_script: zero_arg_tool

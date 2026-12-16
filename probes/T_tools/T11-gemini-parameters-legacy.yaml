@@ -1,0 +1,32 @@
+id: T11-gemini-parameters-legacy
+group: T 内置工具与搜索
+title: Gemini 旧版 OpenAPI parameters（大写类型）函数声明
+description: >
+  Gemini 原生函数声明同时支持旧版 OpenAPI 3.0 子集 parameters（大写 OBJECT/STRING）与新版 parametersJsonSchema，
+  且两者互斥。部分网关只转换 parametersJsonSchema、误将大写类型原样发往 OpenAI，或同时保留两字段导致 Gemini 400。
+scope: edge
+protocols: [gemini_generate]
+oracle: [shape, baseline_diff]
+cost: low
+mock_script: single_tool_call
+request:
+  max_tokens: 256
+  messages:
+    - role: user
+      content: "What is the current weather in Paris? Call get_weather."
+extra:
+  gemini_generate:
+    tools:
+      - functionDeclarations:
+          - name: get_weather
+            description: "Get the current weather for a city."
+            parameters:
+              type: OBJECT
+              properties:
+                city:
+                  type: STRING
+                  description: "City name"
+              required: [city]
+expect:
+  ok: true
+  tool_calls_min: 1

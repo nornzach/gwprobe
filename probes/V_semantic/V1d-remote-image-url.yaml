@@ -1,0 +1,37 @@
+id: V1d-remote-image-url
+group: V 语义验证
+title: 远程 HTTPS 图片 URL 传递与抓取
+description: >
+  通过远程 HTTPS URL（而非 base64 data URL）传入图片。仅支持 base64 转换、未实现 URL 代理抓取或直接丢弃
+  image_url / source.type=url 的网关会拒绝或答非所问。因依赖外网可达性，本例仅作真实上游对照观察。
+scope: edge
+real_only: true
+protocols: [openai_chat, anthropic_messages, openai_responses]
+oracle: [shape, baseline_diff]
+cost: low
+request:
+  max_tokens: 128
+  temperature: 0
+  messages:
+    - role: user
+      content: "placeholder"
+extra:
+  openai_chat:
+    messages:
+      - role: user
+        content:
+          - { type: text, text: "Briefly describe what you see in this image." }
+          - { type: image_url, image_url: { url: "https://httpbin.org/image/png" } }
+  anthropic_messages:
+    messages:
+      - role: user
+        content:
+          - { type: text, text: "Briefly describe what you see in this image." }
+          - { type: image, source: { type: url, url: "https://httpbin.org/image/png" } }
+  openai_responses:
+    input:
+      - role: user
+        content:
+          - { type: input_text, text: "Briefly describe what you see in this image." }
+          - { type: input_image, image_url: "https://httpbin.org/image/png" }
+expect: {}

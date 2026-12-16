@@ -8,6 +8,7 @@ export class SseParser {
   private t0: number;
   private comments: string[] = [];
   private noSpaceLines = 0;
+  private started = false;
 
   constructor(t0 = performance.now()) {
     this.t0 = t0;
@@ -18,6 +19,10 @@ export class SseParser {
   }
 
   push(chunk: string): SseEvent[] {
+    if (!this.started && chunk.length) {
+      this.started = true;
+      if (chunk.charCodeAt(0) === 0xfeff) chunk = chunk.slice(1);
+    }
     this.buf += chunk;
     const out: SseEvent[] = [];
     let pos = 0;

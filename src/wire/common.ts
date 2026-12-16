@@ -113,9 +113,9 @@ export function httpErrorRule(protocol: Protocol, status: number, contentType: u
   if (protocol === "anthropic_messages") return messages.error;
   if (protocol === "gemini_generate") return google.error;
   const path = url?.pathname;
-  if (protocol === "openai_chat" && path && /\/v1\/chat\/completions\/?$/.test(path) &&
+  if (protocol === "openai_chat" && path && /\/chat\/completions\/?$/.test(path) &&
     (status === 400 || status === 401 && mime(contentType) !== "text/plain" || status === 404 || status === 429 || status === 500 || status === 503)) return chatHttpError;
-  if (protocol === "openai_responses" && path && /\/v1\/responses\/?$/.test(path) &&
+  if (protocol === "openai_responses" && path && /\/responses\/?$/.test(path) &&
     (status === 400 || status === 404 || status === 429 || status === 503)) return responsesHttpError;
   return undefined;
 }
@@ -124,7 +124,9 @@ export function inspectHttpError(protocol: Protocol, body: unknown, status: numb
   const rule = httpErrorRule(protocol, status, contentType, url);
   // MIME 已为 JSON，或确实保存了 JSON 容器。空的路由 404 和代理 HTML 不足以确认 API 错误体。
   if (!rule || body === undefined || !jsonMime.test(contentType) && !isObj(body) && !Array.isArray(body)) return false;
-  inspectError(rule, body, emit, status);
+  // Google :streamGenerateContent 的 HTTP 错误响应是 1 元素数组 [{ error: {...} }]
+  const unwrapped = protocol === "gemini_generate" && Array.isArray(body) && body.length === 1 && isObj(body[0]) ? body[0] : body;
+  inspectError(rule, unwrapped, emit, status);
   if (contentType !== undefined) field(emit, rule, "Content-Type", contentType, jsonMime);
   return true;
 }

@@ -222,3 +222,43 @@ test("1P platform probes and AUTO probes are separated from core compatibility p
   assert.doesNotMatch(summary, /data:image\/svg\+xml;base64,/);
   assert.doesNotMatch(summary, /private-customer-instruction/);
 });
+
+test("customerHtml renders KPI strip, P0/P1/P2 issue tiers, status pills, and hides untested routes from SVG charts", () => {
+  const coreOk = run("A1-single-tool-roundtrip", [turn(200, 120, 40, envelope({ content: "ok" }), { model: "demo", messages: base.request.messages })]);
+  const coreS2 = run("E4-json-schema-output", [turn(200, 180, 60, envelope({ content: "not-json" }))]);
+  const edgeProbe: Probe = { ...base, id: "X1-edge-strict", scope: "edge", expect: { ok: true, schema_valid: true } };
+  const edgeRun = run("X1-edge-strict", [turn(200, 50, 10, envelope({ content: "not-json" }))]);
+  const report = data([
+    { ...base, id: "A1-single-tool-roundtrip", expect: { ok: true, text_matches: ["ok"] } },
+    base,
+    edgeProbe,
+  ], [coreOk, coreS2, edgeRun]);
+  report.findings.push(
+    { probe_id: "E4-json-schema-output", target: "fixture", protocol: "openai_chat", label: "SEMANTIC_DEGRADED", severity: "S2", evidence_tier: "behavioral", message: "schema failed", turn: 1 },
+    { probe_id: "X1-edge-strict", target: "fixture", protocol: "openai_chat", label: "MISSING", severity: "S3", evidence_tier: "deterministic", message: "edge optional field missing", turn: 1 },
+  );
+  const brief = buildCustomerReport(report);
+  const html = customerPage(brief);
+  assert.match(html, /class="cr-kpis"/);
+  assert.match(html, /P0 高优/);
+  assert.match(html, /class="cr-tier cr-tier-p2"/);
+  assert.match(html, /class="cc-pill" data-v="pass"/);
+  assert.match(html, /class="cc-pill" data-v="difference"/);
+  // 已有执行路由时，未执行的 Gemini 不再占用柱状图行
+  const outcomeSvg = html.match(/<svg[^>]*aria-label="核心协议兼容分布"[\s\S]*?<\/svg>/)![0]!;
+  assert.match(outcomeSvg, /OpenAI Chat Completions/);
+  assert.doesNotMatch(outcomeSvg, /Gemini GenerateContent/);
+
+  // 结论报告与技术报告双视图分离，且默认结论报告不直接暴露底层术语或原始探针 ID 文本
+  assert.match(html, /data-report-tab="executive" aria-selected="true" tabindex="0"/);
+  assert.match(html, /data-report-tab="technical" aria-selected="false" tabindex="-1"/);
+  const execStart = html.indexOf('id="cr-pane-executive"');
+  const techStart = html.indexOf('id="cr-pane-technical"');
+  assert.ok(execStart > 0 && techStart > execStart);
+  const execPane = html.slice(execStart, techStart);
+  const execVisibleText = execPane.replace(/<[^>]+>/g, " ");
+  assert.match(execPane, /常见能力支持一览/);
+  assert.match(execPane, /主要问题摘要/);
+  assert.match(execPane, /href="#review\?/);
+  assert.doesNotMatch(execVisibleText, /\bS1\b|\bS2\b|Wilson|SEMANTIC_DEGRADED|E4-json-schema-output/);
+});

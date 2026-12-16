@@ -150,6 +150,9 @@ export function diffReports(before: ReportData, after: ReportData): ReportDiff {
     let change: GradeChange;
     if (!b && a) change = "added";
     else if (b && !a) change = "removed";
+    else if (b!.grade === "untested" && a!.grade === "untested") change = "same";
+    else if (b!.grade === "untested") change = "added";
+    else if (a!.grade === "untested") change = "removed";
     else {
       const rb = GRADE_RANK[b!.grade];
       const ra = GRADE_RANK[a!.grade];
@@ -216,7 +219,14 @@ export function diffReports(before: ReportData, after: ReportData): ReportDiff {
     if (!b || !a) continue;
     const rb = verdictRank(b.verdict, b.severity);
     const ra = verdictRank(a.verdict, a.severity);
-    if (ra > rb && (a.verdict === "difference" || a.verdict === "access")) {
+    if (
+      ra > rb
+      && (
+        a.verdict === "difference"
+        || a.verdict === "access"
+        || ((b.verdict === "pass" || b.verdict === "expected") && (a.verdict === "unverified" || a.verdict === "optional" || a.verdict === "setup"))
+      )
+    ) {
       regressed_probes.push({
         route: a.route,
         probe_id: a.probe_id,
@@ -229,6 +239,8 @@ export function diffReports(before: ReportData, after: ReportData): ReportDiff {
       });
     } else if (
       ra < rb
+      && a.verdict !== "difference"
+      && a.verdict !== "access"
       && (
         b.verdict === "difference"
         || b.verdict === "access"
@@ -296,7 +308,7 @@ export function renderDiffMarkdown(diff: ReportDiff): string {
     for (const p of diff.regressed_probes) {
       const b = p.before_severity ? `${p.before_verdict}(${p.before_severity})` : p.before_verdict;
       const a = p.after_severity ? `${p.after_verdict}(${p.after_severity})` : p.after_verdict;
-      lines.push(`| ${p.route} | ${p.probe_id} | ${b} → ${a} | ${p.summary.replaceAll("|", "\\|")} |`);
+      lines.push(`| ${p.route} | ${p.probe_id} | ${b} → ${a} | ${p.summary.replace(/[\r\n]+/g, " ").replaceAll("|", "\\|")} |`);
     }
   }
 
@@ -322,7 +334,7 @@ export function renderDiffMarkdown(diff: ReportDiff): string {
     lines.push("| :--- | :--- | :--- | :--- |");
     for (const p of addedFailing) {
       const a = p.after_severity ? `${p.after_verdict}(${p.after_severity})` : p.after_verdict;
-      lines.push(`| ${p.route} | ${p.probe_id} | ${a} | ${p.summary.replaceAll("|", "\\|")} |`);
+      lines.push(`| ${p.route} | ${p.probe_id} | ${a} | ${p.summary.replace(/[\r\n]+/g, " ").replaceAll("|", "\\|")} |`);
     }
   }
 

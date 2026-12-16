@@ -1,7 +1,7 @@
 id: E6-structured-${key}
 group: E Schema
 title: 结构化输出的非正常终态（${key}）
-protocols: [openai_chat, openai_responses, anthropic_messages]
+protocols: [openai_chat, openai_responses, anthropic_messages, gemini_generate]
 oracle: [shape, baseline_diff]
 mock_only: true
 cost: zero
@@ -15,5 +15,5 @@ request:
     schema: { type: object, properties: { answer: { type: string } }, required: [answer], additionalProperties: false }
 expect: { ok: true, finish: '${finish}', stream_valid: true }
 expand:
-  - { key: refusal, vars: { script: schema_refusal, finish: [refusal] } }
+  - { key: refusal, vars: { script: schema_refusal, finish: [refusal, content_filter] } }
   - { key: truncated, vars: { script: schema_truncated, finish: [length] } }

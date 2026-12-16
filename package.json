@@ -18,6 +18,8 @@
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "ui": "node --env-file-if-exists=.env src/cli.ts ui",
+    "build:web": "npm --prefix web run build",
+    "dev:web": "npm --prefix web run dev",
     "build:desktop": "node scripts/build-desktop.mjs",
     "desktop": "node scripts/build-desktop.mjs && electron desktop/main.mjs",
     "build:eval-vm": "node scripts/build-eval-vm.mjs",

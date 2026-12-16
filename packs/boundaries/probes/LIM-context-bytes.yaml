@@ -1,0 +1,23 @@
+id: LIM-context-bytes
+group: LIM
+title: 单次请求文本负载体积上限（字节）
+description: >
+  用可重复但低压缩率的英文词表将单条 user 消息从 4 KB 递增至 4 MB，二分定位网关或反向代理的请求体字节上限
+  （例如 Nginx 默认 client_max_body_size 1MB 触发 413、或中间代理缓冲截断 / 5xx 崩溃）。
+capability: boundary.context.max_bytes
+cost: high
+oracle: [baseline_diff]
+mock_script: text_only
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
+request:
+  messages:
+    - role: user
+      content: { $gen: text, chars: "${n}" }
+  max_tokens: 16
+limit:
+  signal: context.max_bytes
+  min: 4096
+  max: 4000000
+  start: 65536
+  growth: 4
+  max_trials: 20

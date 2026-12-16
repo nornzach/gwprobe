@@ -24,7 +24,7 @@ import type {
   ResponseIR,
   Severity,
 } from "./types.ts";
-import { flattenLeaves, getPath, getPathAll, idClass, isObj, mean, shapeOf, stableStringify, truncate, tryJson } from "./util.ts";
+import { flattenLeaves, getPath, getPathAll, idClass, INVALID_KEY, isObj, mean, shapeOf, stableStringify, truncate, tryJson } from "./util.ts";
 import { requestIssues } from "./wire_contracts.ts";
 
 type Add = (label: Label, severity: Severity, message: string, extra?: { turn?: number; evidence?: unknown; tier?: EvidenceTier; code?: FindingCode }) => void;
@@ -72,15 +72,17 @@ export function evaluate(probe: Probe, run: ProbeRun, baseline?: ProbeRun | null
   const generic = auxiliary(probe, run);
   if (!generic) {
     run.turns.forEach((t, i) => {
-      staticChecks(run.protocol, t.ir, i + 1, addDet);
+      const sentBody = run.sent_bodies[i];
+      staticChecks(run.protocol, t.ir, i + 1, addDet, { sentBody, targetUrl: t.exchange.url, rawResponse: t.exchange.raw });
       if (t.exchange.status >= 400) {
         const issues = recordedErrorIssues(probe, run, i + 1, t.exchange.json ?? t.ir.body);
         if (issues.length) addDet("TYPE_CHANGED", "S3", `error response fields: ${issues.join(". ")}`, { turn: i + 1, code: "ERROR_ENVELOPE_INVALID", evidence: issues });
       }
       const choices = t.ir.candidates;
       const primary = choices?.find((c) => c.index === 0) ?? choices?.[0];
-      for (const c of choices ?? []) if (c !== primary) staticChecks(run.protocol, { ...t.ir, ...c, stream: undefined, usage: undefined }, i + 1, (label, severity, msg, extra) => addDet(label, severity, `candidate[${c.index}]: ${msg}`, extra));
-      modelEchoCheck(run.protocol, typeof run.sent_bodies[i]?.model === "string" ? run.sent_bodies[i]!.model : run.model, t.ir, i + 1, addDet);
+      for (const c of choices ?? []) if (c !== primary) staticChecks(run.protocol, { ...t.ir, ...c, stream: undefined, usage: undefined }, i + 1, (label, severity, msg, extra) => addDet(label, severity, `candidate[${c.index}]: ${msg}`, extra), { sentBody, targetUrl: t.exchange.url });
+      const urlModel = run.protocol === "gemini_generate" ? /\/models\/([^/:?#]+)(?::|$)/.exec(t.exchange.url ?? "")?.[1] : undefined;
+      modelEchoCheck(run.protocol, typeof sentBody?.model === "string" ? sentBody.model : (run.model ?? (urlModel ? decodeURIComponent(urlModel) : undefined)), t.ir, i + 1, addDet);
     });
     if (run.turns.length > 2) agentInvariants(run, addDet);
   }
@@ -172,6 +174,15 @@ function timingChecks(run: ProbeRun, baseline: ProbeRun | null | undefined, add:
       );
       return;
     }
+    if (timing.total_ms >= 3000 && timing.max_gap_ms >= 2500 && timing.max_gap_ms / timing.total_ms >= 0.72) {
+      add(
+        "STREAM_BUFFERED",
+        "S2",
+        `coarse stream stalling/chunk batching: max inter-chunk gap ${timing.max_gap_ms}ms out of ${timing.total_ms}ms (${Math.round((timing.max_gap_ms / timing.total_ms) * 100)}%)`,
+        { turn, code: "STREAM_STALL", evidence: timing },
+      );
+      return;
+    }
     const baseTiming = baseline?.turns[idx]?.ir.stream?.timing;
     if (baseTiming && baseTiming.total_ms >= 250 && baseTiming.span_ratio >= 0.35 && timing.span_ratio < 0.15) {
       add(
@@ -187,12 +198,44 @@ function timingChecks(run: ProbeRun, baseline: ProbeRun | null | undefined, add:
 // ---------- 1. 静态不变量 ----------
 
 
-function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add) {
+const LEAK_SECRET_RE = /(?:sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|Authorization:\s*Bearer\s+[A-Za-z0-9._-]{20,})(?![A-Za-z0-9_-]|\*{2,}|\.{3})/g;
+const LEAK_STACK_RE = /(?:goroutine\s+\d+\s+\[|Traceback \(most recent call last\):|panic:\s+runtime error:|\bat\s+(?:async\s+)?(?:\S+\s+\()?[^\s()"'\\]+\.(?:js|ts|mjs|cjs):\d+:\d+)/;
+const LEAK_PRIVATE_URL_RE = /(?:https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|\[f[cd][0-9a-f]{2}:[^\]]+\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|[a-z0-9-]+\.[a-z0-9-]+\.svc\.cluster\.local)(?::\d+)?|(?:dial tcp|ECONNREFUSED|connect)\s+(?:127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|\[::1\]):\d+)/i;
+
+function isLoopbackUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const h = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || /^10\.|^192\.168\.|^172\.(?:1[6-9]|2\d|3[01])\.|^f[cd][0-9a-f]{2}:/.test(h);
+  } catch {
+    return false;
+  }
+}
+
+function checkErrorInfoLeak(ir: ResponseIR, turn: number, add: Add, ctx?: { targetUrl?: string; rawResponse?: string }) {
+  const sample = `${ir.error?.message ?? ""}\n${typeof ctx?.rawResponse === "string" ? ctx.rawResponse.slice(0, 4000) : ""}`;
+  if (!sample.trim()) return;
+  const secrets = [...sample.matchAll(LEAK_SECRET_RE)].map((m) => m[0]).filter((tok) => tok !== INVALID_KEY && !tok.startsWith("sk-gwprobe-"));
+  if (secrets.length) {
+    add("RESPONSE_REWRITE", "S2", "error response appears to leak an upstream API key / credential", { turn, code: "ERROR_INFO_LEAK", evidence: { kind: "credential", count: secrets.length } });
+    return;
+  }
+  if (LEAK_STACK_RE.test(sample)) {
+    add("RESPONSE_REWRITE", "S2", "error response leaks raw gateway/runtime stack trace to client", { turn, code: "ERROR_INFO_LEAK", evidence: { kind: "stack_trace", snippet: truncate(sample.trim(), 180) } });
+    return;
+  }
+  if (!isLoopbackUrl(ctx?.targetUrl) && LEAK_PRIVATE_URL_RE.test(sample)) {
+    add("RESPONSE_REWRITE", "S2", "error response leaks internal/private upstream network address", { turn, code: "ERROR_INFO_LEAK", evidence: { kind: "private_address" } });
+  }
+}
+
+function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add, ctx?: { sentBody?: Obj; targetUrl?: string; rawResponse?: string }) {
   if (ir.status === 0) {
     add("INCONCLUSIVE", "S4", `request failed: ${ir.error?.message ?? "network error"}`, { turn, code: "NETWORK_ERROR" });
     return;
   }
   if (!ir.ok) {
+    if (ir.status >= 400) checkErrorInfoLeak(ir, turn, add, ctx);
     if (ir.stream) {
       for (const v of ir.stream.violations) add("STREAM_GRAMMAR", "S2", v, { turn, code: /usage chunks/i.test(v) ? "STREAM_USAGE_VIOLATION" : "STREAM_VIOLATION" });
       return;
@@ -206,6 +249,10 @@ function staticChecks(protocol: Protocol, ir: ResponseIR, turn: number, add: Add
       return;
     }
     return;
+  }
+  const hasReplacementChar = ir.text.includes("\uFFFD") || ir.tool_calls.some((tc) => typeof tc.arguments_raw === "string" ? tc.arguments_raw.includes("\uFFFD") : JSON.stringify(tc.arguments_raw ?? "").includes("\uFFFD"));
+  if (hasReplacementChar && !(ctx?.sentBody && JSON.stringify(ctx.sentBody).includes("\uFFFD"))) {
+    add("SEMANTIC_DEGRADED", "S2", "response contains U+FFFD replacement character (multi-byte UTF-8 / Emoji likely split across SSE chunks or corrupted in transit)", { turn, code: "UTF8_CORRUPTION" });
   }
   if (ir.finish_raw === "error") {
     add("SEMANTIC_DEGRADED", "S2", "response terminated with finish_reason=error", { turn, code: "FINISH_ERROR" });
@@ -311,14 +358,14 @@ function twinChecks(a: ResponseIR, b: ResponseIR, add: Add, expect?: Expect) {
 
 const canon = (v: unknown): unknown => (Array.isArray(v) ? v.map(canon) : isObj(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
 
-/** 模型名归一：去提供商前缀、日期后缀、-latest，点换成横线。只用来比较"是不是同一个模型"。 */
+/** 模型名归一：去多级提供商路径前缀、Bedrock 区域前缀、版本号/日期后缀、-latest，点换成横线。只用来比较"是不是同一个模型"。 */
 export function normalizeModelName(m: string): string {
-  return m
-    .toLowerCase()
-    .replace(/^models\//, "")
-    .replace(/^[^/]*\//, "")
+  const leaf = m.trim().toLowerCase().split("/").at(-1) ?? "";
+  return leaf
+    .replace(/^(?:us|eu|ap|global)\.(?:anthropic|amazon|meta|mistral|cohere|deepseek)\./, "")
     .replace(/[@:].*$/, "")
-    .replace(/-(20\d{2}-?\d{2}-?\d{2}|latest|preview.*)$/, "")
+    .replace(/-v\d+$/, "")
+    .replace(/-(?:20\d{2}-?\d{2}-?\d{2}|latest|preview(?:-[\w.-]+)?|exp(?:-\d{4})?)$/, "")
     .replace(/\./g, "-");
 }
 
@@ -328,15 +375,38 @@ export function echoedModel(ir: ResponseIR): string | undefined {
   return typeof m === "string" && m ? m : undefined;
 }
 
-/** 响应里回显的模型与请求的模型不是同一个：换芯 / 别名悄悄指向别的模型（OpenRouter docs#601、new-api#2714 同类） */
+const MODEL_TIER_TOKENS = new Set([
+  "mini", "nano", "lite", "flash", "haiku", "sonnet", "opus", "pro", "ultra", "turbo",
+  "spark", "small", "medium", "large", "fast", "air", "plus", "max", "codex", "coder",
+  "reasoner", "thinking", "chat", "vision", "audio", "realtime", "instant",
+  "standard", "economy", "distill", "search",
+]);
+const MODEL_SIZE_RE = /^\d+(?:\.\d+)?[bm]$/;
+const BENIGN_MODEL_SUFFIX = new Set(["instruct", "exp", "beta", "alpha", "fp8", "bf16", "free", "online", "nitro", "extended", "it"]);
+
+function modelTierSet(normalized: string): Set<string> {
+  return new Set(normalized.split("-").filter((tok) => MODEL_TIER_TOKENS.has(tok) || MODEL_SIZE_RE.test(tok)));
+}
+
+/** 响应里回显的模型与请求的模型不是同一个：换芯 / 悄悄降级成 mini/flash/haiku（OpenRouter docs#601、new-api#2714 同类） */
 function modelEchoCheck(protocol: Protocol, requested: string | undefined, ir: ResponseIR, turn: number, add: Add) {
   if (!requested || !ir.ok) return;
   const got = echoedModel(ir);
   if (!got) return;
   const a = normalizeModelName(requested);
   const b = normalizeModelName(got);
-  if (a === b || a.startsWith(b) || b.startsWith(a)) return;
-  add("SEMANTIC_DEGRADED", "S3", `response model "${got}" is not the requested model "${requested}" (silently served by a different model, or aliased by the gateway)`, { turn, tier: "behavioral", code: "MODEL_ECHO_MISMATCH", evidence: { requested, echoed: got } });
+  if (a === b) return;
+  const ta = modelTierSet(a);
+  const tb = modelTierSet(b);
+  const tiersMatch = ta.size === tb.size && [...ta].every((t) => tb.has(t));
+  const toksA = a.split("-");
+  const toksB = b.split("-");
+  const [shorter, longer] = toksA.length <= toksB.length ? [toksA, toksB] : [toksB, toksA];
+  const isTokenPrefix = shorter.every((tok, i) => longer[i] === tok);
+  const extraTokens = isTokenPrefix ? longer.slice(shorter.length) : [];
+  if (tiersMatch && isTokenPrefix && extraTokens.every((t) => BENIGN_MODEL_SUFFIX.has(t))) return;
+  const sev: Severity = tiersMatch ? "S3" : "S2";
+  add("SEMANTIC_DEGRADED", sev, `response model "${got}" is not the requested model "${requested}" (${tiersMatch ? "silently served by a different model, or aliased by the gateway" : "model tier/variant mismatch — possible silent downgrade"})`, { turn, tier: "behavioral", code: "MODEL_ECHO_MISMATCH", evidence: { requested, echoed: got } });
 }
 
 export function usageChecks(protocol: Protocol, u: Obj | undefined, turn: number, add: Add) {
@@ -449,7 +519,7 @@ function checkExpect(probe: Probe, e: Expect, view: SampleView, turn: number, ad
     else add("INCONCLUSIVE", "S4", `this request did not verify the capability (HTTP ${ir.status}); no paired acceptance shown`, { turn, code: "EXPECT_REJECT_FLIP" });
   }
   if (e.ok === false && ir.ok) {
-    const native = probe.auth === "invalid" || !!sent && (!probe.http && !!requestIssues(ir.protocol, sent).length || inputRule(probe, ir.protocol, sent)?.scope === "outside");
+    const native = probe.auth === "invalid" || probe.auth === "none" || !!sent && (!probe.http && !!requestIssues(ir.protocol, sent).length || inputRule(probe, ir.protocol, sent)?.scope === "outside");
     add(native ? "ACCEPT_FLIP" : "INCONCLUSIVE", native ? probe.severity ?? "S2" : "S4", `expected the request to be rejected, but got HTTP ${ir.status}`, { turn, tier: native ? "deterministic" : "behavioral", code: "EXPECT_ACCEPT_FLIP" });
   }
   if (e.status && !e.status.includes(ir.status) && (e.ok === undefined || e.ok === ir.ok)) {
@@ -569,12 +639,20 @@ function limitChecks(probe: Probe, run: ProbeRun, baseline: ProbeRun | null | un
   const l = run.limit;
   if (!l) return;
   if (l.bounded === "inconclusive") {
+    const hadOk = l.value !== undefined || l.trials.some((t) => t.verdict === "ok");
+    if (l.crashed_at !== undefined && hadOk) {
+      add("LIMIT_DIFF", "S2", `${probe.id}: target crashed with HTTP ${l.crash_status} at ${l.var}=${l.crashed_at} instead of rejecting cleanly with 4xx${l.crash_message ? ` (${truncate(l.crash_message, 120)})` : ""}`, { code: "LIMIT_CRASH_5XX", evidence: { crashed_at: l.crashed_at, crash_status: l.crash_status, last_ok: l.value } });
+      return;
+    }
     add("INCONCLUSIVE", "S4", `limit search did not converge: ${l.trials.map((t) => `${t.n}→${t.status}`).join(", ")}`, { code: "LIMIT_INCONCLUSIVE" });
     return;
   }
   const e = probe.expect_limit;
   const v = l.value;
-  if (e && v !== undefined) {
+  if (e && l.bounded === "below_min") {
+    if (e.min !== undefined) add("LIMIT_DIFF", "S3", `${probe.id}: measured limit ${describeLimit(l)} is below the required minimum ${e.min}`, { code: "LIMIT_DIFF" });
+    else if (e.equals !== undefined) add("LIMIT_DIFF", "S3", `${probe.id}: measured limit ${describeLimit(l)}, expected exactly ${e.equals}`, { code: "LIMIT_DIFF" });
+  } else if (e && v !== undefined) {
     if (e.equals !== undefined && v !== e.equals) add("LIMIT_DIFF", "S3", `${probe.id}: measured limit ${describeLimit(l)}, expected exactly ${e.equals}`, { code: "LIMIT_DIFF" });
     if (e.min !== undefined && v < e.min) add("LIMIT_DIFF", "S3", `${probe.id}: measured limit ${describeLimit(l)} is below the required minimum ${e.min}`, { code: "LIMIT_DIFF" });
     if (e.max !== undefined && v > e.max) add("LIMIT_DIFF", "S3", `${probe.id}: measured limit ${describeLimit(l)} exceeds the expected maximum ${e.max}`, { code: "LIMIT_DIFF" });
@@ -586,12 +664,24 @@ function limitChecks(probe: Probe, run: ProbeRun, baseline: ProbeRun | null | un
     return;
   }
   const b = baseline.limit;
+  if (l.bounded === "below_min" && b.bounded !== "below_min" && b.value !== undefined) {
+    add("LIMIT_DIFF", "S3", `${probe.id}: this target rejects even at ${l.first_reject}, while the baseline accepts up to ${b.value}`, { code: "LIMIT_DIFF", evidence: { target: l, baseline: b } });
+    return;
+  }
+  if (b.bounded === "below_min" && l.bounded !== "below_min" && l.value !== undefined) {
+    add("LIMIT_DIFF", "S3", `${probe.id}: this target accepts up to ${l.value}, while the baseline rejects at ${b.first_reject}`, { code: "LIMIT_DIFF", evidence: { target: l, baseline: b } });
+    return;
+  }
   const mine = l.value ?? 0;
   const theirs = b.value ?? 0;
   // 相邻（exact）或相对间隔 < 0.1% 的区间都视为已收敛
   const exact = (x: typeof l) => x.bounded === "exact" || (x.bounded === "range" && x.value !== undefined && x.first_reject !== undefined && (x.first_reject - x.value) / x.first_reject < 0.001);
   const open = (x: typeof l) => x.bounded === "at_least_max";
-  if (exact(l) && exact(b) && mine !== theirs) {
+  const closeRange = (x: typeof l, y: typeof l) =>
+    x.bounded === "range" || y.bounded === "range"
+      ? Math.abs(mine - theirs) <= Math.max((x.first_reject ?? mine) - mine, (y.first_reject ?? theirs) - theirs)
+      : false;
+  if (exact(l) && exact(b) && mine !== theirs && !closeRange(l, b)) {
     add("LIMIT_DIFF", "S3", `${probe.id}: this target accepts up to ${mine}, the baseline accepts up to ${theirs} (${mine < theirs ? "stricter than" : "looser than"} the upstream)`, { code: "LIMIT_DIFF", evidence: { target: l, baseline: b } });
   } else if (exact(l) && open(b) && mine < theirs) {
     add("LIMIT_DIFF", "S3", `${probe.id}: this target rejects at ${l.first_reject}, the baseline accepts at least ${theirs}`, { code: "LIMIT_DIFF", evidence: { target: l, baseline: b } });

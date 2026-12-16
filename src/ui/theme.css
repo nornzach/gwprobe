@@ -1,0 +1,163 @@
+/* gwprobe 设计令牌：控制台与离线报告共用同一份。改这里，不改各页面。 */
+:root {
+  color-scheme: light dark;
+
+  --bg: #f2f4f7;
+  --surface: #ffffff;
+  --surface-2: #f7f8fb;
+  --surface-3: #eceff4;
+  --line: #e2e6ec;
+  --line-strong: #cfd6df;
+  --ink: #15181d;
+  --ink-2: #3d444e;
+  --muted: #626a76;
+  --scrim: rgb(12 16 22 / 0.38);
+  --shadow-1: 0 1px 2px rgb(16 22 32 / 0.05), 0 1px 3px rgb(16 22 32 / 0.04);
+  --shadow-2: 0 4px 16px rgb(16 22 32 / 0.08), 0 1px 3px rgb(16 22 32 / 0.05);
+  --shadow-3: 0 18px 48px rgb(16 22 32 / 0.16);
+
+  --accent: #2f5bea;
+  --accent-strong: #2447c4;
+  --accent-ink: #ffffff;
+  --accent-tint: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  --accent-line: color-mix(in srgb, var(--accent) 34%, var(--line));
+
+  --ok-solid: #16a34a; --ok-fg: #146c34;
+  --warn-solid: #d97706; --warn-fg: #92400e;
+  --bad-solid: #dc2626; --bad-fg: #b91c1c;
+  --info-solid: #2563eb; --info-fg: #1d4ed8;
+  --mute-solid: #64748b; --mute-fg: #475569;
+  --violet-solid: #7c3aed; --violet-fg: #6d28d9;
+  --teal-solid: #0d9488; --teal-fg: #0f766e;
+
+  --ok-tint: color-mix(in srgb, var(--ok-solid) 10%, var(--surface));
+  --warn-tint: color-mix(in srgb, var(--warn-solid) 12%, var(--surface));
+  --bad-tint: color-mix(in srgb, var(--bad-solid) 9%, var(--surface));
+  --info-tint: color-mix(in srgb, var(--info-solid) 9%, var(--surface));
+  --mute-tint: color-mix(in srgb, var(--mute-solid) 10%, var(--surface));
+  --violet-tint: color-mix(in srgb, var(--violet-solid) 10%, var(--surface));
+
+  /* 协议身份色：只用于小圆点与图例，不承担状态语义 */
+  --proto-chat: #2f5bea;
+  --proto-messages: #7c3aed;
+  --proto-responses: #0d9488;
+  --proto-gemini: #c2610c;
+
+  /* 兼容旧类名 */
+  --s1: var(--bad-solid); --s2: #ea580c; --s3: #ca8a04;
+  --ok: var(--ok-solid); --inc: var(--violet-solid);
+
+  --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --fs-xs: 12px; --fs-sm: 13px; --fs-base: 14px; --fs-md: 16px; --fs-lg: 20px; --fs-xl: 24px; --fs-2xl: 28px;
+  --lh: 1.55; --lh-tight: 1.35;
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
+  --r-xs: 4px; --r-sm: 6px; --r-md: 8px; --r-lg: 10px; --r-xl: 14px; --r-pill: 999px;
+  --dur-fast: 120ms; --dur: 180ms; --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+  --top-h: 56px;
+
+  font-family: var(--font);
+  font-size: var(--fs-base);
+  line-height: var(--lh);
+  color: var(--ink);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* 深色令牌在两处出现：系统偏好与显式选择。修改时保持同步。 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0b0e11;
+    --surface: #141a21;
+    --surface-2: #1a222b;
+    --surface-3: #212b36;
+    --line: #232d38;
+    --line-strong: #33404e;
+    --ink: #e8ecf1;
+    --ink-2: #b7c0cb;
+    --muted: #8d97a4;
+    --scrim: rgb(0 0 0 / 0.55);
+    --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
+    --shadow-2: 0 6px 20px rgb(0 0 0 / 0.45);
+    --shadow-3: 0 20px 56px rgb(0 0 0 / 0.6);
+    --accent: #8aa6ff;
+    --accent-strong: #a5bbff;
+    --accent-ink: #0b1020;
+    --ok-solid: #34d399; --ok-fg: #4ade80;
+    --warn-solid: #f59e0b; --warn-fg: #fbbf24;
+    --bad-solid: #ef4444; --bad-fg: #f87171;
+    --info-solid: #3b82f6; --info-fg: #93c5fd;
+    --mute-solid: #64748b; --mute-fg: #9aa7b8;
+    --violet-solid: #8b5cf6; --violet-fg: #c4b5fd;
+    --teal-solid: #14b8a6; --teal-fg: #5eead4;
+    --s2: #fb923c; --s3: #facc15;
+    --proto-chat: #8aa6ff;
+    --proto-messages: #c4b5fd;
+    --proto-responses: #5eead4;
+    --proto-gemini: #fbbf24;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0e11;
+  --surface: #141a21;
+  --surface-2: #1a222b;
+  --surface-3: #212b36;
+  --line: #232d38;
+  --line-strong: #33404e;
+  --ink: #e8ecf1;
+  --ink-2: #b7c0cb;
+  --muted: #8d97a4;
+  --scrim: rgb(0 0 0 / 0.55);
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-2: 0 6px 20px rgb(0 0 0 / 0.45);
+  --shadow-3: 0 20px 56px rgb(0 0 0 / 0.6);
+  --accent: #8aa6ff;
+  --accent-strong: #a5bbff;
+  --accent-ink: #0b1020;
+  --ok-solid: #34d399; --ok-fg: #4ade80;
+  --warn-solid: #f59e0b; --warn-fg: #fbbf24;
+  --bad-solid: #ef4444; --bad-fg: #f87171;
+  --info-solid: #3b82f6; --info-fg: #93c5fd;
+  --mute-solid: #64748b; --mute-fg: #9aa7b8;
+  --violet-solid: #8b5cf6; --violet-fg: #c4b5fd;
+  --teal-solid: #14b8a6; --teal-fg: #5eead4;
+  --s2: #fb923c; --s3: #facc15;
+  --proto-chat: #8aa6ff;
+  --proto-messages: #c4b5fd;
+  --proto-responses: #5eead4;
+  --proto-gemini: #fbbf24;
+}
+:root[data-theme="light"] { color-scheme: light; }
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+/* 切换主题时不做颜色过渡，避免中间态文字不可读 */
+:root[data-theme-switching] *, :root[data-theme-switching] *::before, :root[data-theme-switching] *::after { transition: none !important; }
+::selection { background: color-mix(in srgb, var(--accent) 26%, transparent); }
+
+:where(a) { color: var(--accent); text-underline-offset: 2px; }
+.skip-link { position: absolute; left: 8px; top: -48px; z-index: 90; padding: 8px 14px; border-radius: var(--r-md); background: var(--accent); color: var(--accent-ink); font-size: var(--fs-sm); font-weight: 500; text-decoration: none; transition: top var(--dur-fast) var(--ease); }
+.skip-link:focus-visible { top: 8px; }
+:where(code, kbd, samp) { font-family: var(--mono); font-size: 13px; }
+:where(button, input, select, textarea) { font: inherit; color: inherit; }
+:where(h1, h2, h3, h4, h5) { line-height: var(--lh-tight); font-weight: 600; }
+
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+
+/* 滚动条跟随主题，不用浏览器默认样式 */
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: var(--r-pill); border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--accent) 55%, var(--line-strong)); background-clip: content-box; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

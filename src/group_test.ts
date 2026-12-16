@@ -80,10 +80,11 @@ async function runChunk(
   target: Target,
   protocol: Protocol,
   bisected: boolean,
+  signal?: AbortSignal,
 ): Promise<{ runs: ProbeRun[]; calls: number }> {
-  if (chunk.length === 0) return { runs: [], calls: 0 };
+  if (chunk.length === 0 || signal?.aborted) return { runs: [], calls: 0 };
   if (chunk.length === 1) {
-    const r = await runProbe(chunk[0]!, target, protocol);
+    const r = await runProbe(chunk[0]!, target, protocol, signal);
     if (bisected) {
       r.batch = { id: `bisect-${randHex(4)}`, size: 1, bisected: true };
     }
@@ -92,14 +93,15 @@ async function runChunk(
 
   const batchId = randHex(6);
   const composite = buildCompositeProbe(chunk, batchId, protocol);
-  const compRun = await runProbe(composite, target, protocol);
+  const compRun = await runProbe(composite, target, protocol, signal);
+  if (signal?.aborted) return { runs: [], calls: 1 };
   const t = compRun.turns.at(-1);
 
   // 被服务端明确拒绝（400/413/422）：自动二分查找导致拒绝的具体成员
   if (t && !t.ir.ok && REJECT_STATUS.has(t.exchange.status)) {
     const mid = Math.ceil(chunk.length / 2);
-    const left = await runChunk(chunk.slice(0, mid), target, protocol, true);
-    const right = await runChunk(chunk.slice(mid), target, protocol, true);
+    const left = await runChunk(chunk.slice(0, mid), target, protocol, true, signal);
+    const right = await runChunk(chunk.slice(mid), target, protocol, true, signal);
     return { runs: [...left.runs, ...right.runs], calls: 1 + left.calls + right.calls };
   }
 
@@ -108,7 +110,8 @@ async function runChunk(
     const atomRuns: ProbeRun[] = [];
     let calls = 1;
     for (const p of chunk) {
-      const r = await runProbe(p, target, protocol);
+      if (signal?.aborted) break;
+      const r = await runProbe(p, target, protocol, signal);
       r.batch = { id: batchId, size: chunk.length, bisected: true };
       atomRuns.push(r);
       calls += r.turns.length;
@@ -124,7 +127,8 @@ async function runChunk(
     const atomRuns: ProbeRun[] = [];
     let calls = 1;
     for (const p of chunk) {
-      const r = await runProbe(p, target, protocol);
+      if (signal?.aborted) break;
+      const r = await runProbe(p, target, protocol, signal);
       r.batch = { id: batchId, size: chunk.length, bisected: true };
       atomRuns.push(r);
       calls += r.turns.length;
@@ -135,13 +139,14 @@ async function runChunk(
   const out: ProbeRun[] = [];
   let extraCalls = 0;
   for (let i = 0; i < chunk.length; i++) {
+    if (signal?.aborted) break;
     const member = chunk[i]!;
     const propVal = val[`k${i}`];
     const subSchema = member.request.response_format!.schema.properties.v;
     const missingOrInvalid = propVal === undefined || validate(propVal, subSchema).length > 0;
     if (missingOrInvalid) {
       // 某成员在复合响应里未通过：单独原子重跑确认是 enforced 还是 violated
-      const single = await runProbe(member, target, protocol);
+      const single = await runProbe(member, target, protocol, signal);
       single.batch = { id: batchId, size: chunk.length, bisected: true };
       out.push(single);
       extraCalls += single.turns.length;
@@ -171,12 +176,14 @@ export async function runSchemaGroupBatch(
   target: Target,
   protocol: Protocol,
   batchSize = 6,
+  opts: { signal?: AbortSignal; concurrency?: number } = {},
 ): Promise<{ runs: ProbeRun[]; savedRequests: number }> {
+  const { signal, concurrency = 4 } = opts;
   const runnable: Probe[] = [];
   const skippedRuns: ProbeRun[] = [];
   for (const p of probes) {
     if (probeSkipReason(p, target, protocol)) {
-      skippedRuns.push(await runProbe(p, target, protocol));
+      skippedRuns.push(await runProbe(p, target, protocol, signal));
     } else {
       runnable.push(p);
     }
@@ -189,9 +196,19 @@ export async function runSchemaGroupBatch(
     chunks.push(expectPass.slice(i, i + batchSize));
   }
   for (const p of expectReject) chunks.push([p]);
-  const chunkResults = await Promise.all(chunks.map((c) => runChunk(c, target, protocol, false)));
-  const runs = [...skippedRuns, ...chunkResults.flatMap((x) => x.runs)];
-  const totalCalls = chunkResults.reduce((s, x) => s + x.calls, 0);
+  const chunkResults: { runs: ProbeRun[]; calls: number }[] = new Array(chunks.length);
+  const limit = Number.isFinite(concurrency) && concurrency >= 1 ? Math.floor(concurrency) : 1;
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length && !signal?.aborted) {
+      const idx = next++;
+      chunkResults[idx] = await runChunk(chunks[idx]!, target, protocol, false, signal);
+    }
+  };
+  if (chunks.length) await Promise.all(Array.from({ length: Math.min(limit, chunks.length) }, worker));
+  const completed = chunkResults.filter((x): x is { runs: ProbeRun[]; calls: number } => !!x);
+  const runs = [...skippedRuns, ...completed.flatMap((x) => x.runs)];
+  const totalCalls = completed.reduce((s, x) => s + x.calls, 0);
   const savedRequests = Math.max(0, runnable.length - totalCalls);
   return { runs, savedRequests };
 }

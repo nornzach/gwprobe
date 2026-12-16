@@ -31,23 +31,24 @@ function renderTools(tools: SemanticTool[]): any[] {
 }
 
 const partsText = (parts: Obj[] | undefined, thought: boolean) =>
-  (parts ?? []).filter((p) => typeof p.text === "string" && !!p.thought === thought).map((p) => p.text).join("");
+  (parts ?? []).filter((p) => isObj(p) && typeof p.text === "string" && !!p.thought === thought).map((p) => p.text).join("");
 
 function parseCandidate(cand: Obj, index: number): CandidateIR {
-  const parts: Obj[] = cand.content?.parts ?? [];
+  const safeCand = isObj(cand) ? cand : {};
+  const parts: Obj[] = (Array.isArray(safeCand.content?.parts) ? safeCand.content.parts : []).filter(isObj);
   const tool_calls = parts.filter((p) => isObj(p.functionCall)).map((p) =>
     makeToolCall(p.functionCall.id, p.functionCall.name, p.functionCall.args ?? {}, { signature: p.thoughtSignature }));
   const server_tools: string[] = [];
   if (parts.some((p) => p.executableCode || p.codeExecutionResult)) server_tools.push("code_execution");
-  const gm = cand.groundingMetadata ?? {};
-  if (gm.webSearchQueries?.length || gm.groundingChunks?.some((c: Obj) => c.web)) server_tools.push("googleSearch");
-  if (cand.urlContextMetadata?.urlMetadata?.length) server_tools.push("url_context");
+  const gm = safeCand.groundingMetadata ?? {};
+  if (gm.webSearchQueries?.length || gm.groundingChunks?.some((c: Obj) => c?.web)) server_tools.push("googleSearch");
+  if (safeCand.urlContextMetadata?.urlMetadata?.length) server_tools.push("url_context");
   const reasoning_chars = charLen(partsText(parts, true));
-  const raw: string | undefined = cand.finishReason;
+  const raw: string | undefined = safeCand.finishReason;
   if (parts.some((p) => p.toolCall?.toolType === "GOOGLE_SEARCH_WEB") && !server_tools.includes("googleSearch")) server_tools.push("googleSearch");
   const finish = raw ? FINISH[raw] ?? "other" : undefined;
   return {
-    index: cand.index ?? index, text: partsText(parts, false), tool_calls, server_tools,
+    index: safeCand.index ?? index, text: partsText(parts, false), tool_calls, server_tools,
     reasoning_present: reasoning_chars > 0, reasoning_chars, reasoning_field: parts.some((p) => p.thought) ? "thought_part" : undefined,
     citations: gm.groundingSupports?.length ?? 0,
     finish: finish === "stop" && tool_calls.length ? "tool_call" : finish, finish_raw: raw,
@@ -154,12 +155,15 @@ export const geminiGenerate: Adapter = {
       const { candidates: frameCandidates, usageMetadata, ...meta } = c;
       Object.assign(body, meta);
       for (const [pos, cand] of (Array.isArray(frameCandidates) ? frameCandidates : []).entries()) {
+        if (!isObj(cand)) { v.push("non-object candidate in stream"); continue; }
         const index = cand.index ?? pos;
         if (!Number.isSafeInteger(index) || index < 0) { v.push("invalid candidate.index"); continue; }
         let state = candidates.get(index);
         if (!state) { state = { index }; candidates.set(index, state); }
         const { groundingMetadata, content, ...info } = cand;
-        if (state.finishReason && (content?.parts?.length || cand.finishReason)) v.push(`candidate[${index}] data after finishReason`);
+        const isTerminalFinish = (r: unknown): r is string => typeof r === "string" && !!r && r !== "FINISH_REASON_UNSPECIFIED";
+        if (isTerminalFinish(state.finishReason) && (content?.parts?.length || isTerminalFinish(cand.finishReason))) v.push(`candidate[${index}] data after finishReason`);
+        if (!isTerminalFinish(info.finishReason)) delete info.finishReason;
         Object.assign(state, info);
         if (groundingMetadata) {
           const grounding = state.groundingMetadata ??= {};
@@ -168,12 +172,13 @@ export const geminiGenerate: Adapter = {
             else grounding[k] = value;
           }
         }
-        if (cand.finishReason) toks.push("F");
+        if (isTerminalFinish(cand.finishReason)) toks.push("F");
         if (!content) continue;
         state.content ??= { role: "model", parts: [] };
         if (content.role) state.content.role = content.role;
         const parts: Obj[] = state.content.parts;
         for (const [partIndex, part] of (Array.isArray(content.parts) ? content.parts as Obj[] : []).entries()) {
+          if (!isObj(part)) { v.push("non-object part in stream"); continue; }
           if (typeof part.text === "string") {
             const last = parts.at(-1);
             const kind = part.thought ? "Th" : "T";
@@ -223,7 +228,8 @@ export const geminiGenerate: Adapter = {
       .filter((p) => isObj(p.functionCall))
       .map((p) => {
         const fc = p.functionCall;
-        const r = resolve({ id: fc.id, name: fc.name, arguments_raw: fc.args, arguments_type: "object", arguments: isObj(fc.args) ? fc.args : undefined, arguments_valid: isObj(fc.args) });
+        const argsObj = fc.args === undefined ? {} : isObj(fc.args) ? fc.args : undefined;
+        const r = resolve({ id: fc.id, name: fc.name, arguments_raw: fc.args ?? {}, arguments_type: "object", arguments: argsObj, arguments_valid: argsObj !== undefined });
         const response = r.is_error ? { error: resultText(r) } : isObj(r.content) ? r.content : { result: r.content };
         return { functionResponse: { ...(fc.id ? { id: fc.id } : {}), name: fc.name, response } };
       });

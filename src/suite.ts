@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { sanitizeTargetPricing } from "./cost.ts";
 import { fingerprint } from "./fingerprint.ts";
 import { isGroupTestableSchemaProbe, runSchemaGroupBatch } from "./group_test.ts";
 import { buildAuditLedger } from "./insights.ts";
@@ -11,7 +12,7 @@ import { startMock } from "./mock/server.ts";
 import { evaluate, evaluateCompare } from "./oracle.ts";
 import type { ReportData } from "./report.ts";
 import { runProbe } from "./runner.ts";
-import { type Finding, PROTOCOLS, type Probe, type ProbeRun, type Protocol, type ReportMeta, type Target } from "./types.ts";
+import { type Finding, type ModelPricing, PROTOCOLS, type Probe, type ProbeRun, type Protocol, type ReportMeta, type Target } from "./types.ts";
 
 export const runKey = (probeId: string, protocol: Protocol) => `${probeId}::${protocol}`;
 
@@ -53,6 +54,8 @@ export const planFor = (probes: Probe[], protocols: Protocol[]) =>
 /** 受限并发的 map，结果保持输入顺序；onDone 按完成顺序回调 */
 async function pool<T, R>(items: T[], limit: number, fn: (x: T, i: number) => Promise<R>, signal?: AbortSignal): Promise<(R | undefined)[]> {
   const out: (R | undefined)[] = new Array(items.length);
+  if (!items.length) return out;
+  const safeLimit = Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 1;
   let next = 0;
   const worker = async () => {
     while (next < items.length && !signal?.aborted) {
@@ -60,7 +63,7 @@ async function pool<T, R>(items: T[], limit: number, fn: (x: T, i: number) => Pr
       out[i] = await fn(items[i], i);
     }
   };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(safeLimit, items.length)) }, worker));
   return out;
 }
 
@@ -68,7 +71,7 @@ export async function runSuite(o: SuiteOptions): Promise<ReportData> {
   const emit = o.onEvent ?? (() => {});
   const started = new Date().toISOString();
   const plan = planFor(o.probes, o.protocols);
-  const limit = o.concurrency ?? 4;
+  const limit = Number.isFinite(o.concurrency) && (o.concurrency ?? 0) >= 1 ? Math.floor(o.concurrency!) : 4;
   const liveBaseline = o.baseline && "target" in o.baseline ? o.targets[o.baseline.target] : undefined;
   for (const n of o.targetNames) if (!o.targets[n]) throw new Error(`unknown target ${n}`);
   if (o.baseline && "target" in o.baseline && !liveBaseline) throw new Error(`unknown baseline target ${o.baseline.target}`);
@@ -89,9 +92,10 @@ export async function runSuite(o: SuiteOptions): Promise<ReportData> {
     baseline = new Map();
     if (groupEligible.length) {
       for (const proto of o.protocols) {
+        if (o.signal?.aborted) break;
         const ps = groupEligible.filter((p) => p.protocols.includes(proto));
         if (!ps.length) continue;
-        const { runs: gRuns, savedRequests } = await runSchemaGroupBatch(ps, liveBaseline, proto);
+        const { runs: gRuns, savedRequests } = await runSchemaGroupBatch(ps, liveBaseline, proto, 6, { signal: o.signal, concurrency: limit });
         totalSavedRequests += savedRequests;
         for (const r of gRuns) {
           baseline.set(runKey(r.probe_id, proto), r);
@@ -129,7 +133,7 @@ export async function runSuite(o: SuiteOptions): Promise<ReportData> {
         if (o.signal?.aborted) break;
         const ps = groupEligible.filter((p) => p.protocols.includes(proto));
         if (!ps.length) continue;
-        const { runs: gRuns, savedRequests } = await runSchemaGroupBatch(ps, o.targets[name]!, proto);
+        const { runs: gRuns, savedRequests } = await runSchemaGroupBatch(ps, o.targets[name]!, proto, 6, { signal: o.signal, concurrency: limit });
         totalSavedRequests += savedRequests;
         for (const r of gRuns) {
           const probe = probeById.get(r.probe_id)!;
@@ -165,7 +169,8 @@ export async function runSuite(o: SuiteOptions): Promise<ReportData> {
     const fv = collectFeatures(targetRuns);
     features[name] = featuresToJson(fv);
     const tCfg = o.targets[name]!;
-    const inferredFams = [...new Set(tCfg.protocols.map((p) => tCfg.models[p]).filter((m): m is string => !!m).map(inferModelFamily).filter((x): x is string => !!x))];
+    const activeProtos = tCfg.protocols.filter((p) => o.protocols.includes(p));
+    const inferredFams = [...new Set(activeProtos.map((p) => tCfg.models[p]).filter((m): m is string => !!m).map(inferModelFamily).filter((x): x is string => !!x))];
     const effectiveClaims = tCfg.claims?.model_family || inferredFams.length !== 1 ? tCfg.claims : { ...(tCfg.claims ?? {}), model_family: inferredFams[0] };
     if (o.profiles?.some((p) => (p.layer ?? "upstream") === "upstream")) attribution[name] = summarizeAttribution(attribute(o.profiles, fv), effectiveClaims);
     if (o.profiles?.some((p) => p.layer === "gateway")) gateway[name] = summarizeAttribution(attribute(o.profiles, fv, "gateway"));
@@ -295,10 +300,18 @@ function buildMeta(o: SuiteOptions, runs: ProbeRun[], started: string, finished:
   if (o.probes.some((p) => p.oracle.includes("timing"))) oracleModes.push("流式时序检测");
   if (o.groupTest) oracleModes.push("先合后拆分组探测");
   const target_models: ReportMeta["target_models"] = {};
-  for (const n of o.targetNames) {
+  const target_pricing: NonNullable<ReportMeta["target_pricing"]> = {};
+  const liveBaselineName = o.baseline && "target" in o.baseline ? o.baseline.target : undefined;
+  for (const n of [...new Set([...o.targetNames, ...(liveBaselineName ? [liveBaselineName] : [])])]) {
     const m: Partial<Record<Protocol, string>> = {};
     for (const p of o.protocols) if (o.targets[n]?.models?.[p]) m[p] = o.targets[n]!.models[p];
-    target_models[n] = m;
+    if (o.targetNames.includes(n)) target_models[n] = m;
+    const tp = sanitizeTargetPricing(o.targets[n]?.pricing);
+    if (tp) {
+      const filtered: Partial<Record<Protocol, ModelPricing>> = {};
+      for (const p of o.protocols) if (tp[p]) filtered[p] = tp[p];
+      if (Object.keys(filtered).length) target_pricing[n] = filtered;
+    }
   }
   const git_commit = readGitCommit();
   const h = createHash("sha256");
@@ -310,19 +323,21 @@ function buildMeta(o: SuiteOptions, runs: ProbeRun[], started: string, finished:
   }
   const probes_digest = h.digest("hex").slice(0, 16);
 
-  const { http_requests, input_tokens, output_tokens, cached_tokens, duration_ms, samples_max } = buildAuditLedger({ runs, started, finished });
+  const { http_requests, input_tokens, output_tokens, cached_tokens, cache_write_tokens, duration_ms, samples_max } = buildAuditLedger({ runs, started, finished });
   return {
     gwprobe_version: readPkgVersion(),
     node_version: process.version,
     ...(git_commit ? { git_commit } : {}),
     oracle_modes: oracleModes,
     target_models,
+    ...(Object.keys(target_pricing).length ? { target_pricing } : {}),
     execution_mode: o.groupTest ? "group_test" : "atomic",
     probes_digest,
     http_requests,
     input_tokens,
     output_tokens,
     cached_tokens,
+    cache_write_tokens,
     duration_ms,
     ...(savedRequests > 0 ? { group_test_saved_requests: savedRequests } : {}),
     samples_max,

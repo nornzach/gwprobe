@@ -1,5 +1,6 @@
 // 结果分析、可信度评估、根因聚类、证据分级与 Agent 就绪度评分（同时供 report.md / report.html / Web UI 使用）。
 import { createHash } from "node:crypto";
+import { calculateActualCost, type ActualCostSummary } from "./cost.ts";
 import { toCurl } from "./executor.ts";
 import { assessProbe, effectiveFindings, reviewProbe, type ProbeReview } from "./probe_assessment.ts";
 import { generationProbe, isPlatformProbe, negative, probeLayer, type ProbeLayer } from "./probe_policy.ts";
@@ -22,12 +23,12 @@ export const CORE_MUST_PASS_PROBES = [
 export type CompatibilityGrade = "compatible" | "degraded" | "limited" | "failed" | "unverified" | "untested";
 
 export const GRADE_LABEL: Record<CompatibilityGrade, string> = {
-  compatible: "通过核心验证",
-  degraded: "基本可用（有差异）",
-  limited: "核心能力受限",
-  failed: "接入失败",
-  unverified: "生成未验证",
-  untested: "未执行",
+  compatible: "表现良好",
+  degraded: "基本可用",
+  limited: "能力受限",
+  failed: "无法接入",
+  unverified: "尚未验证",
+  untested: "未测试",
 };
 
 const GRADE_SEVERITY: Record<CompatibilityGrade, number> = {
@@ -114,6 +115,10 @@ const DETERMINISTIC_CODES = new Set([
   "SCHEMA_VIOLATION",
   "WEB_CITATION_ISSUE",
   "JOURNAL_UNAVAILABLE",
+  "UTF8_CORRUPTION",
+  "ERROR_INFO_LEAK",
+  "LIMIT_CRASH_5XX",
+  "HTTP_2XX_ERROR_PAYLOAD",
 ]);
 
 export function classifyEvidenceTier(f: Finding): EvidenceTier {
@@ -147,6 +152,8 @@ export interface AuditLedger {
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
+  cache_write_tokens: number;
+  cost?: ActualCostSummary;
   duration_ms: number;
   group_test_saved_requests: number;
   samples_max: number;
@@ -250,7 +257,7 @@ export interface TargetColumnStats {
 
 export interface AgentReadiness {
   target: string;
-  agent: "Claude Code" | "Codex CLI" | "opencode" | "pi" | "Cursor / Cline";
+  agent: "Claude Code" | "Codex CLI" | "opencode" | "pi" | "Cursor / Cline" | "Gemini CLI";
   protocol: Protocol;
   protocols?: Protocol[];
   status: "ready" | "degraded" | "blocked" | "untested";
@@ -414,6 +421,7 @@ export function buildAuditLedger(data: Pick<ReportData, "runs" | "started" | "fi
   let input_tokens = 0;
   let output_tokens = 0;
   let cached_tokens = 0;
+  let cache_write_tokens = 0;
   let samples_max = 1;
   let multi_sample_runs = 0;
   let flaky_runs = 0;
@@ -422,6 +430,7 @@ export function buildAuditLedger(data: Pick<ReportData, "runs" | "started" | "fi
     input_tokens += ir.metrics?.input ?? 0;
     output_tokens += ir.metrics?.output ?? 0;
     cached_tokens += ir.metrics?.cached ?? 0;
+    cache_write_tokens += ir.metrics?.cache_write ?? 0;
   }
 
   for (const r of data.runs) {
@@ -456,6 +465,7 @@ export function buildAuditLedger(data: Pick<ReportData, "runs" | "started" | "fi
   }
   const m = data.meta;
   const dur = m?.duration_ms ?? Math.max(0, Date.parse(data.finished) - Date.parse(data.started));
+  const cost = calculateActualCost(data);
   return {
     execution_mode: m?.execution_mode ?? (inferredSaved > 0 ? "group_test" : "atomic"),
     probes_digest: m?.probes_digest,
@@ -463,6 +473,8 @@ export function buildAuditLedger(data: Pick<ReportData, "runs" | "started" | "fi
     input_tokens,
     output_tokens,
     cached_tokens,
+    cache_write_tokens,
+    cost,
     duration_ms: Number.isFinite(dur) ? dur : 0,
     group_test_saved_requests: m?.group_test_saved_requests ?? inferredSaved,
     samples_max: m?.samples_max ?? samples_max,
@@ -756,11 +768,12 @@ export function buildTargetStats(data: ReportData): TargetColumnStats[] {
 }
 
 const AGENT_DEFS: { agent: AgentReadiness["agent"]; protocols: Protocol[]; core: RegExp; variants?: RegExp }[] = [
-  { agent: "Claude Code", protocols: ["anthropic_messages"], core: /^(?:K-CC1-replay$|K-CC9-multiturn-session$|KR-claude-|G7[a-z]?-)/, variants: /^K-CC[2-8]-/ },
-  { agent: "Codex CLI", protocols: ["openai_responses"], core: /^(?:K-CX1-replay$|K-CX6-multiturn-session$|K-CX7-parallel-tools$|KR-codex-|G8[a-z]?-)/, variants: /^K-CX[2-5]-/ },
-  { agent: "opencode", protocols: ["openai_chat", "anthropic_messages"], core: /^(?:K-OC1-replay$|K-OC7-multiturn-session$|K-OC8-parallel-tools$|KR-opencode-)/, variants: /^K-OC[2-6]-/ },
-  { agent: "pi", protocols: ["openai_chat", "anthropic_messages"], core: /^(?:K-PI1-replay$|K-PI6-multiturn-session$|K-PI7-parallel-tools$|KR-pi-)/, variants: /^K-PI[2-5]-/ },
+  { agent: "Claude Code", protocols: ["anthropic_messages"], core: /^(?:K-CC1-replay$|K-CC9-multiturn-session$|KR-claude-|G7[a-z]?-)/, variants: /^K-CC[2-8][a-z]?-/ },
+  { agent: "Codex CLI", protocols: ["openai_responses"], core: /^(?:K-CX1-replay$|K-CX6-multiturn-session$|K-CX7-parallel-tools$|KR-codex-|G8[a-z]?-)/, variants: /^K-CX[2-5][a-z]?-/ },
+  { agent: "opencode", protocols: ["openai_chat", "anthropic_messages"], core: /^(?:K-OC1-replay$|K-OC7-multiturn-session$|K-OC8-parallel-tools$|KR-opencode-)/, variants: /^K-OC[2-6][a-z]?-/ },
+  { agent: "pi", protocols: ["openai_chat", "anthropic_messages"], core: /^(?:K-PI1-replay$|K-PI6-multiturn-session$|K-PI7-parallel-tools$|KR-pi-)/, variants: /^K-PI[2-5][a-z]?-/ },
   { agent: "Cursor / Cline", protocols: ["openai_chat"], core: /^G9[a-z]?-/ },
+  { agent: "Gemini CLI", protocols: ["gemini_generate"], core: /^K-GM1-replay$/, variants: /^K-GM[2-9][a-z]?-/ },
 ];
 
 export function agentProbeOwner(id: string, protocol: Protocol): { agent: AgentReadiness["agent"]; kind: "core" | "variant" } | undefined {
@@ -843,15 +856,15 @@ export function buildAgentReadiness(data: ReportData, stats = buildTargetStats(d
         protocol: def.protocols[0]!,
         protocols: def.protocols,
         status,
-        tested_probes: coreIds.size,
+        tested_probes: coreRuns.length,
         generated_replays,
         rejected_replays,
-        variant_probes: variantIds.size,
+        variant_probes: variantRuns.length,
         variant_passed,
         variant_differences,
         variant_optional,
         probe_ids: [...new Set([...coreIds, ...variantIds])],
-        agent_specific_probes: coreIds.size + variantIds.size,
+        agent_specific_probes: coreRuns.length + variantRuns.length,
         s1,
         s2,
         s3,
@@ -982,7 +995,9 @@ export function buildLimitsComparison(data: ReportData): LimitComparisonRow[] {
         : l.bounded === "below_min"
           ? `< ${l.first_reject}`
           : l.bounded === "inconclusive"
-            ? `不确定${l.value !== undefined ? ` (≥${l.value})` : ""}`
+            ? (l.crashed_at !== undefined
+              ? `5xx崩溃@${l.crashed_at}${l.value !== undefined ? ` (已过${l.value})` : ""}`
+              : `不确定${l.value !== undefined ? ` (≥${l.value})` : ""}`)
             : String(l.value ?? "—");
     const numeric = l.ignored || l.bounded === "inconclusive" || l.bounded === "below_min" ? undefined : l.value;
     let row = rows.get(r.probe_id);

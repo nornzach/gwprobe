@@ -10,7 +10,7 @@ export function webCitations(protocol: Protocol, body: Obj, request?: Obj): { li
   const links: WebCitation[] = [];
   const issues: string[] = [];
   const list = (x: unknown): Obj[] => Array.isArray(x) ? x.filter((entry) => entry && typeof entry === "object") : [];
-  const filter = list(request?.tools).find((t) => t.type === "web_search" || t.name === "web_search");
+  const filter = list(request?.tools).find((t) => t.type === "web_search" || (typeof t.type === "string" && t.type.startsWith("web_search_preview")) || t.name === "web_search");
   const domains = filter?.filters ?? filter;
   const checkURL = (value: unknown): value is string => {
     if (typeof value !== "string" || !URL.canParse(value) || !/^https?:\/\//i.test(value)) {
@@ -19,7 +19,7 @@ export function webCitations(protocol: Protocol, body: Obj, request?: Obj): { li
     }
     const host = new URL(value).hostname.toLowerCase();
     const matches = (domain: unknown) => typeof domain === "string" && (host === domain.toLowerCase() || host.endsWith(`.${domain.toLowerCase()}`));
-    if ((Array.isArray(domains?.allowed_domains) && !domains.allowed_domains.some(matches)) || (Array.isArray(domains?.blocked_domains) && domains.blocked_domains.some(matches))) issues.push(`source outside requested domains: ${host}`);
+    if ((Array.isArray(domains?.allowed_domains) && domains.allowed_domains.length > 0 && !domains.allowed_domains.some(matches)) || (Array.isArray(domains?.blocked_domains) && domains.blocked_domains.some(matches))) issues.push(`source outside requested domains: ${host}`);
     return true;
   };
   const rangeOK = (start: number, end: number, length: number) => Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= length;
@@ -52,34 +52,38 @@ export function webCitations(protocol: Protocol, body: Obj, request?: Obj): { li
     const calls = new Set<string>();
     const sources = new Set<string>();
     const blocks = list(body.content);
+    let sawToolResult = false;
     for (const b of blocks) {
-      if (b.type === "server_tool_use" && b.name === "web_search") calls.add(b.id);
+      if (b.type === "server_tool_use" && b.name === "web_search" && typeof b.id === "string" && b.id) calls.add(b.id);
       if (b.type !== "web_search_tool_result") continue;
-      if (!calls.has(b.tool_use_id)) issues.push("web_search_tool_result has no matching server_tool_use");
+      sawToolResult = true;
+      if (typeof b.tool_use_id !== "string" || !calls.has(b.tool_use_id)) issues.push("web_search_tool_result has no matching server_tool_use");
       if (b.content?.type === "web_search_tool_result_error") issues.push(`web search failed: ${b.content.error_code}`);
       for (const s of list(b.content)) if (s.type === "web_search_result" && checkURL(s.url)) sources.add(s.url);
     }
     for (const b of blocks) for (const c of list(b.citations)) {
       if (c.type !== "web_search_result_location" || !checkURL(c.url)) continue;
-      if (sources.size && !sources.has(c.url)) issues.push(`citation absent from web_search_tool_result: ${c.url}`);
+      if (!sawToolResult || !sources.has(c.url)) issues.push(`citation absent from web_search_tool_result: ${c.url}`);
       if (typeof c.cited_text !== "string" || !c.cited_text) issues.push("web citation has no cited_text");
       else links.push({ text: c.cited_text, url: c.url });
     }
   } else {
     for (const c of list(body.candidates)) {
-      const gm = c.groundingMetadata;
-      const chunks = Array.isArray(gm?.groundingChunks) ? gm.groundingChunks : [];
-      for (const support of list(gm?.groundingSupports)) {
+      const gm = c.groundingMetadata ?? c.grounding_metadata;
+      const chunks = Array.isArray(gm?.groundingChunks) ? gm.groundingChunks : Array.isArray(gm?.grounding_chunks) ? gm.grounding_chunks : [];
+      for (const support of list(gm?.groundingSupports ?? gm?.grounding_supports)) {
         const seg = support.segment;
-        const text = c.content?.parts?.[seg?.partIndex ?? 0]?.text;
+        const partIndex = seg?.partIndex ?? seg?.part_index ?? 0;
+        const text = c.content?.parts?.[partIndex]?.text;
         const bytes = typeof text === "string" ? Buffer.from(text) : undefined;
-        const start = seg?.startIndex ?? 0;
-        const end = seg?.endIndex;
+        const start = seg?.startIndex ?? seg?.start_index ?? 0;
+        const end = seg?.endIndex ?? seg?.end_index;
         if (!bytes || !rangeOK(start, end, bytes.length)) { issues.push("grounding segment outside its text part"); continue; }
         const span = bytes.subarray(start, end);
         const quote = span.toString("utf8");
         if (!Buffer.from(quote).equals(span) || (seg.text !== undefined && seg.text !== quote)) { issues.push("grounding segment does not match its UTF-8 byte range"); continue; }
-        for (const i of Array.isArray(support.groundingChunkIndices) ? support.groundingChunkIndices : []) {
+        const chunkIndices = support.groundingChunkIndices ?? support.grounding_chunk_indices;
+        for (const i of Array.isArray(chunkIndices) ? chunkIndices : []) {
           if (!Number.isInteger(i) || i < 0 || i >= chunks.length) { issues.push(`invalid groundingChunkIndices entry ${i}`); continue; }
           const web = chunks[i]?.web;
           if (web && checkURL(web.uri)) links.push({ text: quote, url: web.uri });

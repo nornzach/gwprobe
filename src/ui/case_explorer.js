@@ -4,7 +4,7 @@
   if (window.gwprobeExplore) return;
   const mounted = new WeakMap(), detailsData = new WeakMap();
   const tiers = { deterministic: "规则检查", baseline_diff: "基线对照", behavioral: "行为采样" };
-  const labels = { ACCEPT_FLIP: "拒绝预期未满足", REJECT_FLIP: "成功预期未满足", MISSING: "字段缺失", EXTRA: "额外字段", TYPE_CHANGED: "类型不同", ENUM_REMAPPED: "枚举不同", ORDER_CHANGED: "顺序不同", ID_SHAPE: "标识符命名观察", SEMANTIC_DEGRADED: "行为差异", PARAM_IGNORED: "参数效果待核", STREAM_GRAMMAR: "流式事件结构", STREAM_BUFFERED: "流式片段集中到达", USAGE_ARITH: "用量计算", REQUEST_REWRITE: "请求改写", RESPONSE_REWRITE: "响应改写", UPSTREAM_INVALID: "上游校验", SIGNATURE_FORGED: "签名校验", LIMIT_DIFF: "实测边界差异", INCONCLUSIVE: "证据不足" };
+  const labels = { ACCEPT_FLIP: "拒绝预期未满足", REJECT_FLIP: "成功预期未满足", MISSING: "字段缺失", EXTRA: "额外字段", TYPE_CHANGED: "类型不同", ENUM_REMAPPED: "枚举不同", ORDER_CHANGED: "顺序不同", ID_SHAPE: "标识符命名", SEMANTIC_DEGRADED: "行为差异", PARAM_IGNORED: "参数效果待核", STREAM_GRAMMAR: "流式事件结构", STREAM_BUFFERED: "流式片段集中到达", USAGE_ARITH: "用量计算", REQUEST_REWRITE: "请求改写", RESPONSE_REWRITE: "响应改写", UPSTREAM_INVALID: "上游校验", SIGNATURE_FORGED: "签名被改写", LIMIT_DIFF: "实测边界差异", INCONCLUSIVE: "证据不足" };
   const names = { target: "目标", protocol: "协议", http: "HTTP", verdict: "用例结论", sev: "记录等级", tier: "证据类型", rule: "规则索引", wire: "结构核对", turn: "轮次", twin: "流式对照", sample: "采样序号", trial: "边界试验", probe: "探针", outcome: "图表分组", timing: "计时", q: "搜索", hide200: "隐藏纯 HTTP 200", group: "探针组", layer: "探针分层", capability: "能力索引", generated: "成功生成", executed: "执行状态" };
   const isReview = hash => hash === "#review" || hash.startsWith("#review?");
   const paramsOf = hash => new URLSearchParams(isReview(hash) ? hash.slice(8) : "");
@@ -17,6 +17,7 @@
     return p.size ? `#review?${p}` : "#review";
   }
   const formatStatus = s => s === 0 ? "无 HTTP 响应" : `HTTP ${s}`;
+  const ms = v => `${Number(v.toFixed(2))} ms`;
   const sameOrigin = (a, b) => a.turn === b.turn && !!a.twin === !!b.twin && (a.sample ?? 1) === (b.sample ?? 1) && a.trial === b.trial;
   const originOf = t => ({ turn: t.turn, twin: t.kind === "twin", sample: t.sample, trial: t.kind === "limit" ? t.turn : undefined });
   function httpMatches(s, value) {
@@ -77,6 +78,30 @@
     }
     return { row, exchanges, wires, findings };
   }
+  const SEV_RANK = { S1: 0, S2: 1, S3: 2, S4: 3 };
+  const LAYER_NAME = { core: "核心", edge: "边缘", platform: "平台", auto: "自动" };
+  const worstSeverityOf = row => {
+    let best = null, bestRank = 9;
+    for (const s of row.severity ?? []) {
+      if (Object.hasOwn(SEV_RANK, s) && SEV_RANK[s] < bestRank) { bestRank = SEV_RANK[s]; best = s; }
+    }
+    return best;
+  };
+  const rowPriority = row => {
+    if (row.skipped) return 100;
+    if (row.verdict === "access") return 0;
+    const sevOffset = (row.layer ?? "core") === "core" ? 0 : 0.5;
+    if (row.verdict === "difference") {
+      const s = worstSeverityOf(row);
+      return 1 + (s ? SEV_RANK[s] : 4) + sevOffset;
+    }
+    if (row.verdict === "setup") return 10;
+    if (row.verdict === "unverified") return 12;
+    if (row.verdict === "optional" || row.verdict === "observation") return 20;
+    if (row.verdict === "expected") return 30;
+    if (row.verdict === "pass") return 40;
+    return 50;
+  };
   // Shared page model: the case count is distinct from a chart's deduplicated exchange, rule or finding count.
   function select(rows, params) {
     const f = options(params), hits = [];
@@ -92,6 +117,7 @@
       if (f.timing === "total" || f.timing === "ttfb") result.peak = result.exchanges.reduce((n, x) => Math.max(n, x[f.timing]), 0);
     }
     if (f.timing === "total" || f.timing === "ttfb") hits.sort((a, b) => b.peak - a.peak);
+    else hits.sort((a, b) => rowPriority(a.row) - rowPriority(b.row));
     const size = f.size === "50" ? 50 : 25, pages = Math.max(1, Math.ceil(hits.length / size));
     const page = Math.max(1, Math.min(pages, Number.isSafeInteger(Number(f.page)) ? Number(f.page) : 1));
     return { total: hits.length, observations, wireSamples, findingCount, page, pages, size, items: hits.slice((page - 1) * size, page * size), f };
@@ -141,7 +167,7 @@
       const selected = exchanges?.some(matches) || wires?.some(matches) || findings?.some(matches);
       const group = el("section", undefined, `ce-turn${selected ? " ce-hit" : ""}`);
       const x = row.exchanges?.find(matches);
-      const timing = [x?.status === undefined ? "" : formatStatus(x.status), x?.total ? `总耗时 ${x.total} ms` : "", x?.ttfb ? `首字节 ${x.ttfb} ms` : "",
+      const timing = [x?.status === undefined ? "" : formatStatus(x.status), x?.total ? `总耗时 ${ms(x.total)}` : "", x?.ttfb ? `首字节 ${ms(x.ttfb)}` : "",
         x?.stream ? "有流式计时" : "", x?.buffered ? "疑似集中缓冲" : "", x?.counted === false ? "此观测不重复计入图表" : ""].filter(Boolean);
       group.append(el("h5", `${selected ? "命中筛选 · " : ""}${t.label || `第 ${t.turn} 轮`}`));
       if (timing.length) group.append(el("p", timing.join(" · "), "ce-meta"));
@@ -151,7 +177,7 @@
         const id = `case-rule-${encodeURIComponent(JSON.stringify([row.target, row.protocol, v.rule]))}`;
         const title = document.getElementById(id)?.querySelector("summary")?.textContent;
         const item = el("span", wires?.includes(v) ? "命中筛选 · " : "");
-        item.append(title ? link(title, `#${encodeURIComponent(id)}`) : `规则 ${v.rule}`, ` · ${v.ok ? "匹配" : "不匹配"}${v.detail ? `：${v.detail}` : ""}`);
+        item.append(title ? link(title, `#${id}`) : `规则 ${v.rule}`, ` · ${v.ok ? "匹配" : "不匹配"}${v.detail ? `：${v.detail}` : ""}`);
         return item;
       }), !!wires?.some(matches)));
       if (desktop && (!t.kind || t.kind === "main" || t.kind === "twin")) {
@@ -185,17 +211,44 @@
         field.value = value;
       }
     }
+    const qTabs = root.querySelector(".ce-quick-tabs");
+    if (qTabs) {
+      qTabs.replaceChildren();
+      const allN = state.rows.length;
+      const errN = state.rows.filter(r => r.verdict === "access" || r.verdict === "difference").length;
+      const coreErrN = state.rows.filter(r => (r.layer ?? "core") === "core" && (r.verdict === "access" || r.verdict === "difference")).length;
+      const accessN = state.rows.filter(r => r.verdict === "access").length;
+      const passN = state.rows.filter(r => r.verdict === "pass" || r.verdict === "expected").length;
+      const edgeN = state.rows.filter(r => r.layer === "edge").length;
+      const hasLayered = state.rows.some(r => r.layer && r.layer !== "core");
+      const curVerdict = params.get("verdict") || "";
+      const curLayer = params.get("layer") || "";
+      const tabs = [
+        { text: `全部（${allN}）`, changes: { verdict: null, layer: null, outcome: null, sev: null, http: null, q: null, page: null }, active: !curVerdict && !curLayer && !params.get("http") && !params.get("outcome") },
+        { text: `报错与差异（${errN}）`, changes: { verdict: "access,difference", layer: null, page: null }, active: curVerdict === "access,difference" && !curLayer, cls: errN ? "bad" : "" },
+        ...(hasLayered ? [{ text: `核心问题 (${coreErrN})`, changes: { verdict: "access,difference", layer: "core", page: null }, active: curVerdict === "access,difference" && curLayer === "core", cls: coreErrN ? "bad" : "" }] : []),
+        ...(accessN ? [{ text: `接入失败 (${accessN})`, changes: { verdict: "access", layer: null, page: null }, active: curVerdict === "access", cls: "bad" }] : []),
+        { text: `通过 (${passN})`, changes: { verdict: "pass,expected", layer: null, page: null }, active: curVerdict === "pass,expected" },
+        ...(edgeN ? [{ text: `边缘/校验 (${edgeN})`, changes: { verdict: null, layer: "edge", page: null }, active: curLayer === "edge" && !curVerdict }] : []),
+      ];
+      for (const tab of tabs) {
+        const a = link(tab.text, caseHref(params, tab.changes));
+        a.className = `ce-qtab${tab.cls ? " " + tab.cls : ""}`;
+        if (tab.active) a.setAttribute("aria-current", "true");
+        qTabs.append(a);
+      }
+    }
     const active = root.querySelector(".ce-active"); active.replaceChildren();
     for (const key of new Set(params.keys())) {
       if (!Object.hasOwn(names, key)) continue;
       const raw = params.getAll(key).join(key === "verdict" ? "," : "、");
-      const value = ["hide200", "executed", "generated", "twin"].includes(key) ? (raw === "1" ? "是" : "否") : optionText(form, key, raw);
+      const value = key === "executed" ? (raw === "1" ? "已执行" : "已跳过") : key === "generated" ? (raw === "1" ? "有生成结果" : "无生成结果") : ["hide200", "twin"].includes(key) ? (raw === "1" ? "是" : "否") : optionText(form, key, raw);
       const chip = link(`${names[key]}：${value} ×`, caseHref(params, { [key]: null, page: null })); chip.setAttribute("aria-label", `移除条件：${names[key]}，${value}`); active.append(chip);
     }
     const source = history.state?.gwprobeSource, back = root.querySelector("[data-ce-return]");
     back.hidden = !source; back.href = source?.hash || "#"; back.textContent = source ? `返回来源：${source.label}` : "返回来源";
     const from = (page - 1) * size + 1, to = Math.min(page * size, total);
-    const counts = [`命中 ${total} / ${state.rows.length} 个用例`];
+    const counts = [`命中 ${total} / ${state.rows.length} 个用例（按问题优先级排序）`];
     if (f.http) counts.push(`计入图表的状态观测 ${model.observations} 次`);
     if (f.timing === "total" || f.timing === "ttfb") counts.push(`有效计时样本 ${model.observations} 次，按用例最慢样本排列`);
     if (!f.http && (f.timing === "stream" || f.timing === "buffered")) counts.push(`计入图表的流式用例 ${model.observations} 个`);
@@ -207,12 +260,24 @@
     if (!total) list.append(el("p", state.rows.length ? "没有同时符合这些条件的用例。" : "报告中没有用例记录。"));
     for (const result of model.items) {
       const { row } = result, summary = el("summary"), details = el("details", undefined, "ce-case");
-      summary.append(el("strong", row.label, "ce-label"), el("span", row.title || row.feature), "　", el("code", row.id, "ce-id"));
+      const worstSev = worstSeverityOf(row);
+      details.dataset.verdict = row.verdict;
+      if (worstSev) details.dataset.sev = worstSev;
+      const sumRow = el("span", undefined, "ce-sum-row");
+      sumRow.append(el("span", row.label, "ce-badge"));
+      if (worstSev) sumRow.append(el("span", worstSev, `sev ${worstSev}`));
+      if (row.layer && row.layer !== "core") sumRow.append(el("span", LAYER_NAME[row.layer] ?? row.layer, "ce-layer"));
+      sumRow.append(el("span", row.title || row.feature), el("code", row.id, "ce-id"));
+      summary.append(sumRow);
       const codes = [...new Set(row.statuses)].map(formatStatus);
       const meta = [row.target, optionText(form, "protocol", row.protocol), row.group, row.feature !== row.title ? row.feature : "", codes.join(" / "),
-        row.notes.length ? `附带观察 ${row.notes.length} 条` : "", row.severity.length ? `记录等级 ${row.severity.join(" / ")}` : "",
-        result.peak !== undefined ? `${f.timing === "ttfb" ? "最长首字节等待" : "最长耗时"} ${result.peak} ms` : ""].filter(Boolean);
+        row.notes.length ? `附带观察 ${row.notes.length} 条` : "",
+        result.peak !== undefined ? `${f.timing === "ttfb" ? "最长首字节等待" : "最长耗时"} ${ms(result.peak)}` : ""].filter(Boolean);
       summary.append(el("span", meta.join(" · "), "ce-meta"));
+      if (row.verdict === "access" || row.verdict === "difference" || row.verdict === "setup" || row.verdict === "unverified") {
+        const preview = row.findings?.find(x => x.actual)?.actual || row.walkthrough?.reason;
+        if (preview) summary.append(el("span", preview.length > 140 ? `${preview.slice(0, 140)}…` : preview, "ce-preview"));
+      }
       details.append(summary); detailsData.set(details, { result, desktop: root.dataset.desktop === "1" });
       if (total === 1) { explain(details); details.open = true; }
       list.append(details);
@@ -250,8 +315,26 @@
     }
     return root.querySelector(selector || "h2");
   }
+  function switchReportView(report, view) {
+    if (!report) return;
+    for (const pane of report.querySelectorAll?.("[data-report-pane]") ?? []) {
+      pane.hidden = pane.dataset.reportPane !== view;
+    }
+    for (const btn of report.querySelectorAll?.('[role="tab"][data-report-tab]') ?? []) {
+      const on = btn.dataset.reportTab === view;
+      btn.setAttribute("aria-selected", String(on));
+      btn.tabIndex = on ? 0 : -1;
+    }
+    const act = document.activeElement;
+    const head = report.querySelector?.(`[data-report-pane="${view}"] h2`);
+    if (head && act && act !== document.body && !act.getClientRects().length) { head.tabIndex = -1; head.focus({ preventScroll: true }); }
+    const app = report.closest?.(".results-shell")?.querySelector?.(".technical-appendix");
+    if (app) app.hidden = view !== "technical";
+  }
   function reveal(node, focus) {
     if (!node) return;
+    const pane = node.closest?.("[data-report-pane]");
+    if (pane?.hidden) switchReportView(pane.closest(".customer-report"), pane.dataset.reportPane);
     for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) if (ancestor.tagName === "DETAILS") ancestor.open = true;
     if (focus) { if (!node.hasAttribute("tabindex") && !node.matches("a,button,summary,input,select")) node.tabIndex = -1; node.focus({ preventScroll: true }); }
     node.scrollIntoView({ block: "start" });
@@ -259,6 +342,9 @@
   const historyKey = () => JSON.stringify([location.hash, history.state?.gwprobeSource, history.state?.gwprobeFocus]);
   let initialJump = true, currentEntry = historyKey();
   function mount(container = document) {
+    const reports = container.matches?.(".customer-report") ? [container] : container.querySelectorAll?.(".customer-report") ?? [];
+    const wantTech = isReview(location.hash) || /^#(?:section-|case-rule|tech)/.test(location.hash);
+    for (const report of reports) switchReportView(report, wantTech ? "technical" : "executive");
     const roots = container.matches?.(".case-explorer") ? [container] : container.querySelectorAll(".case-explorer");
     for (const root of roots) {
       const script = root.querySelector(".ce-data");
@@ -298,9 +384,40 @@
     currentEntry = historyKey(); initialJump = !root; redraw(hash);
     reveal(destination(hash, root, selector), true);
   }
+  document.addEventListener("keydown", event => {
+    const tab = event.target.closest?.('[role="tab"][data-report-tab]');
+    if (!tab || !["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+    const tabs = [...tab.closest('[role="tablist"]').querySelectorAll('[role="tab"]')];
+    const i = tabs.indexOf(tab);
+    const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs[tabs.length - 1] : tabs[(i + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+    event.preventDefault();
+    next.focus();
+    next.click();
+  });
   document.addEventListener("click", event => {
     if (event.defaultPrevented || event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const node = event.target, inside = node.closest?.(".case-explorer");
+    const tab = node.closest?.("[data-report-tab]");
+    if (tab) {
+      const report = tab.closest(".customer-report") || document.querySelector(".customer-report");
+      if (report) {
+        switchReportView(report, tab.dataset.reportTab);
+        if (tab.classList?.contains("exec-cta-btn") || tab.classList?.contains("cr-back-btn")) report.scrollIntoView({ block: "start" });
+      }
+      return;
+    }
+    const techAnchor = node.closest?.('a[href^="#section-"], a[href^="#case-rule"]');
+    if (techAnchor) {
+      const report = techAnchor.closest(".customer-report") || document.querySelector(".customer-report");
+      const id = techAnchor.getAttribute("href").slice(1);
+      if (report && id) {
+        event.preventDefault();
+        switchReportView(report, "technical");
+        const target = document.getElementById(id);
+        if (target) reveal(target, true);
+      }
+      return;
+    }
     const head = node.closest?.(".ce-case>summary");
     if (head) { explain(head.parentElement); return; }
     const back = node.closest?.("[data-ce-return]");

@@ -102,6 +102,18 @@ function measuredLimit(s: Subject, r: ProbeRun, fs: readonly Finding[]): Assessm
   const l = r.limit, trials = Array.isArray(l?.trials) ? l.trials.length : 0;
   const state = l?.bounded;
   const reject = num(l?.first_reject) ? `首次拒绝值为 ${l.first_reject}` : "未测到拒绝值";
+  const crash = fs.find(f => f.code === "LIMIT_CRASH_5XX");
+  if (crash && l && num(l.crashed_at)) {
+    return row(
+      s,
+      1,
+      "difference",
+      `共试了 ${trials} 个取值${num(l.value) ? `（已通过最大值 ${l.value}）` : ""}，在 ${l.var}=${l.crashed_at} 处触发 HTTP ${l.crash_status ?? 500} 服务端错误而非规范 4xx 拒绝。`,
+      "网关或代理在触及请求规模边界时出现 5xx 崩溃而非优雅拒绝，高负载/大请求下易导致业务中断。",
+      "检查网关、反向代理的请求体大小限制及错误映射，确保超限时返回规范的 400/413。",
+      "依据本次边界二分试验中的 5xx 崩溃记录。",
+    );
+  }
   const actual = !l ? "未保存边界试验。" : l.ignored ? "请求被接受，但响应未满足探针用来确认功能生效的条件。" : `共试了 ${trials} 个取值。${num(l.value) ? `已通过的最大值为 ${l.value}；` : ""}${reject}。`;
   const usable = !!l && !l.ignored && state !== "inconclusive" && (num(l.value) || num(l.first_reject));
   const diff = fs.find(f => f.label === "LIMIT_DIFF");
@@ -114,7 +126,7 @@ function measuredLimit(s: Subject, r: ProbeRun, fs: readonly Finding[]): Assessm
 // Saved regexes are untrusted. The suite's literal alternatives and simple separators do not need arbitrary regex programs.
 function textCheck(text: string, e: Expect): boolean | undefined {
   for (const [patterns, want] of [[e.text_matches, true], [e.text_not_matches, false]] as const) for (const pattern of patterns ?? []) {
-    if (pattern.length > 180 || !/^(?:[\p{L}\p{N} _:,?^$|.\-]|\\[b\[\]]|\\s\*|\^\([\w|-]+\)\$)+$/u.test(pattern)) return;
+    if (pattern.length > 180 || !/^(?:[\p{L}\p{N}\p{So}\u200D\uFE0F _:,?^$|.\-]|\\[b\[\]]|\\s\*|\^\([\w|-]+\)\$)+$/u.test(pattern)) return;
     try { if (new RegExp(pattern, "i").test(text) !== want) return false; }
     catch { return; }
   }
@@ -145,7 +157,7 @@ function core(s: Subject, p: Probe | undefined, r: ProbeRun, fs: readonly Findin
   }
   if (neg && (mutateNA || ((p?.agent?.mutate || p?.followup) && r.turns.length < 2 && !failed(t)))) return result("uncertain", "前一轮没有提供可修改或回填的内容，计划中的负向输入没有得到验证。", "不能把前一轮成功当作异常输入被接受。", "先取得可用的调用或签名，再测试异常回传。");
   if (neg && !(i === 0 && (p?.agent?.mutate || p?.followup) && r.turns.length < 2)) {
-    const wanted = !!status && (e.status?.length ? e.status.includes(status) : status === 400 || status === 413 || status === 422 || p?.auth === "invalid" && status === 401);
+    const wanted = !!status && (e.status?.length ? e.status.includes(status) : status === 400 || status === 413 || status === 422 || (p?.auth === "invalid" || p?.auth === "none") && (status === 401 || status === 403));
     if (wanted && failed(t) && (!e.stream_error || t.ir?.stream && t.ir.error?.message)) return result("expected", `本轮${code}，按计划返回错误${e.stream_error ? "，完整记录中含有流内错误" : ""}。`, "这是预期的拒绝或错误传递，不是正向功能故障。", "将本例与正常输入的成功情况分开看。");
     if (!failed(t)) return result("difference", `本例刻意发送异常输入，端点仍返回 ${code}。`, "这表示校验比探针预期宽松；没有证据表明参数生效、被删除或被改写。", "用相同版本的原生接口对照，并核查异常字段是否真的起作用。");
     if (status === 400 || status === 413 || status === 422) return result("uncertain", `端点拒绝了请求（${code}），但与探针设定的状态不同。`, "仅凭预设的状态不能证明服务违反协议。", "核对适用版本与本项原生错误条件，必要时使用直连对照。");
@@ -407,7 +419,33 @@ function observation(f: Finding, p: Probe | undefined, r: ProbeRun, s: Subject, 
   if (q === "openai_chat" && (c === "STREAM_USAGE_CHUNK_COUNT" || c === "STREAM_USAGE_VIOLATION" || c === "STREAM_USAGE_WARNING" || (!c && /usage (?:chunk|arrived)|include_usage:/.test(m)))) return usageAssessment(r, n);
   if (f.label === "STREAM_BUFFERED") {
     const timing = ir?.stream?.timing ?? (isObj(ev.target) ? ev.target : ev);
+    if (c === "STREAM_STALL") {
+      return out(
+        "流式传输长间隔卡顿",
+        timing && num(timing.max_gap_ms) && num(timing.total_ms) ? "difference" : "uncertain",
+        "体验指标，流式响应不应出现长达数秒的整块停顿批吐",
+        "流式分片应随上游生成平稳到达，而非长时间阻塞后一次性倾倒。",
+        num(timing?.max_gap_ms) && num(timing.total_ms)
+          ? `最大帧间隔达 ${Math.round(timing.max_gap_ms)} 毫秒，占总耗时 ${Math.round(timing.total_ms)} 毫秒的 ${Math.round((timing.max_gap_ms / timing.total_ms) * 100)}%。`
+          : "报告记录了流式传输出现长间隔卡顿，但缺少完整分片计时。",
+        "交互客户端在生成中途会长时间卡死无输出，疑似代理层缓冲或上游阻塞。",
+        "检查网关/反向代理的响应缓冲配置（如 proxy_buffering）与上游流式转发实现。",
+        "依据客户端实收 SSE 事件的时间戳间隔。",
+      );
+    }
     return out("流式内容到达时间", timing && num(timing.content_chunks) ? "difference" : "uncertain", "体验指标，协议未保证固定分片间隔", "交互客户端希望内容随生成陆续到达，而不是集中在末尾。", num(timing?.content_chunks) && num(timing.span_ms) && num(timing.total_ms) ? `${timing.content_chunks} 个内容片段集中在 ${Math.round(timing.span_ms)} 毫秒内到达；总耗时 ${Math.round(timing.total_ms)} 毫秒。` : "报告记录了到达时间过于集中，但旧记录缺少完整的分片计时。", "用户可能要等较久才看到文字；不能由此断言网关伪造流式。", "重复测量，并分别记录上游、代理与客户端的首片时间。", "依据客户端实收事件的时间戳。");
+  }
+  if (c === "UTF8_CORRUPTION") {
+    return out("UTF-8 编码完整性", "difference", NATIVE, "流式与文本输出及工具参数应保持有效 UTF-8，不得在多字节字符或 Emoji 边界截断产生 U+FFFD 替换符。", f.message, "多字节中文或 Emoji 被截断损坏成乱码，可能破坏正文内容或工具调用 JSON 参数。", "检查网关 SSE 转发或代理缓冲区是否按字节而非 UTF-8 码点切片。");
+  }
+  if (c === "ERROR_INFO_LEAK") {
+    return out("错误响应敏感信息泄漏", "difference", NATIVE, "4xx/5xx 错误响应只应返回安全的协议错误结构，不得暴露上游密钥、服务堆栈或内网拓扑地址。", f.message, "上游密钥、运行时堆栈或内部服务地址泄漏给调用方，存在直接安全隐患。", "在网关错误拦截层清洗上游错误体，禁止透传原始堆栈、内网地址与凭据。");
+  }
+  if (c === "HTTP_2XX_ERROR_PAYLOAD") {
+    return out("HTTP 2xx 包装错误体", "difference", NATIVE, "错误响应必须使用 4xx/5xx HTTP 状态码，而非 HTTP 200 搭配 error 错误对象。", f.message, "客户端按 2xx 判定成功并尝试读取正文或工具调用时会静默失败或异常崩溃。", "检查网关错误状态码映射逻辑，确保上游错误以正确的非 2xx 状态码返回。");
+  }
+  if (c === "TOOL_CALL_ID_REUSED") {
+    return out("跨轮次 tool_call_id 冲突", "difference", NATIVE, "多轮 Agent 对话中每次工具调用必须分配全局唯一的 tool_call_id，不得复用历史轮次的 ID。", f.message, "回填 tool_result 时会与历史调用混淆，导致多轮工具循环错乱或被上游拒绝。", "检查网关在跨协议转译时生成或重写 tool_call_id 的逻辑，确保每轮唯一。");
   }
   if (f.label === "STREAM_GRAMMAR" || c === "STREAM_MISSING" || c === "STREAM_ERROR_SWALLOWED" || (!c && /mid-stream|stream.error/.test(m))) {
     const issue = c === "STREAM_MISSING" ? "请求期待事件流，实际未识别到 SSE 响应"
@@ -449,7 +487,18 @@ function observation(f: Finding, p: Probe | undefined, r: ProbeRun, s: Subject, 
     const path = typeof ev.path === "string" ? ev.path : (!c ? /^response body (?:has no )?"([^"]{1,150})"/.exec(m)?.[1] : undefined);
     if (path) return bodyCheck(s, n, t, path, typeof ev.pattern === "string" ? ev.pattern : e.body_matches?.[path]);
   }
-  if (c === "MODEL_ECHO_MISMATCH" || (!c && /^response model/.test(m))) return out("模型标识回显", "difference", "模型别名观察，不是模型身份的证明", "请求模型与响应 model 或 modelVersion 可逐项对照。", "本次响应的模型标识与请求不同（不展示私有标识）。", "可能是部署别名，不能认定换了底层模型。", "核对该端点公开的别名映射和实际路由日志。");
+  if (c === "MODEL_ECHO_MISMATCH" || (!c && /^response model/.test(m))) {
+    const isTierDowngrade = f.severity === "S1" || f.severity === "S2";
+    return out(
+      isTierDowngrade ? "模型档位疑似降级" : "模型标识回显",
+      "difference",
+      isTierDowngrade ? "请求模型与回显模型档位/规格不一致" : "模型别名观察，不是模型身份的证明",
+      "请求模型与响应 model 或 modelVersion 的家族和档位应一致。",
+      isTierDowngrade ? f.message : "本次响应的模型标识与请求不同（不展示私有标识）。",
+      isTierDowngrade ? "网关可能将旗舰模型静默路由到了低档位/轻量模型（如 mini/flash/haiku），直接影响推理与工具能力。" : "可能是部署别名，不能认定换了底层模型。",
+      isTierDowngrade ? "立即核对网关模型映射与渠道路由配置，确认未发生降级替换。" : "核对该端点公开的别名映射和实际路由日志。",
+    );
+  }
   if (c === "TOOL_CALL_WIRE_INVALID" || c === "TOOL_CALL_MISSING_ID" || c === "TOOL_CALL_MISSING_NAME" || (!c && /^tool_call\[\d+\] (?:arguments|has no)/.test(m))) return out("工具调用的名称、标识与参数", "difference", NATIVE, TOOL_CALL[q] + "。", (c === "TOOL_CALL_MISSING_ID" || (!c && /has no id/.test(m))) ? "实际返回的调用缺少可回填的标识。" : (c === "TOOL_CALL_MISSING_NAME" || (!c && /has no name/.test(m))) ? "实际调用没有工具名。" : `本轮有 ${calls(q, t).filter(c => !c.valid).length} 个调用的标识、名称或参数未能按原生类型解析。`, "客户端可能无法分派调用或回填对应结果。", "检查调用的原生字段和 JSON 类型，并区分普通函数与自定义文本工具。", recorded, TOOL_DOC[q]);
   if (c === "TOOL_CALLS_COUNT_MISMATCH" || c === "TOOL_DISALLOWED" || c === "TOOL_NEVER_CALLED" || (!c && /^(?:\d+ tool call\(s\), expected|call to disallowed tool|tool ".+?" was never called)/.test(m))) {
     const actual = calls(q, t).length;
@@ -666,6 +715,8 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
   if (run.skipped || (!turns.length && !run.limit)) return [row(s, 1, "untested", run.skipped ? "此场景被跳过，没有发送可用于判断的请求。" : "没有保存此场景的 HTTP 往返。", "未测试不是不支持。", "确认此端点、模型与测试前提后，再运行所需场景。", "无可用往返。")];
   if (probe?.limit || run.limit) {
     const a = measuredLimit(s, run, findings);
+    const crashed = findings.some(f => f.code === "LIMIT_CRASH_5XX");
+    if (crashed && a.state === "difference") return [withIssue(a, "LIMIT_DIFF", "S2", "deterministic")];
     const paired = findings.some(f => f.label === "LIMIT_DIFF" && isObj(f.evidence) && isObj(f.evidence.baseline) && isObj(f.evidence.target) && !f.evidence.baseline.ignored && !f.evidence.target.ignored && f.evidence.baseline.bounded !== "inconclusive" && f.evidence.target.bounded !== "inconclusive");
     return [paired && a.state === "difference" ? withIssue(a, "LIMIT_DIFF", "S3", "baseline_diff") : a];
   }
@@ -675,7 +726,7 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     primary = { ...primary, state: "uncertain", actual: `首次请求在 HTTP 2xx 下未满足行为期望，但自动补采的 ${resampled.total} 次复核中有 ${resampled.ok} 次通过，表现存在随机波动。`, impact: "单次模型输出波动不足以证明网关剥离或破坏了协议字段。", next: "增加固定输入采样或开启直连基线对照，区分模型概率随机性与稳定故障。" };
   }
   if (primary.state === "difference") {
-    const t = turns[i], explicitBadInput = negative(probe, e) && !failed(t) && (rule?.scope === "outside" || probe?.auth === "invalid" || !auxiliary(probe, run) && !!fixtureError(run.protocol, b));
+    const t = turns[i], explicitBadInput = negative(probe, e) && !failed(t) && (rule?.scope === "outside" || probe?.auth === "invalid" || probe?.auth === "none" || !auxiliary(probe, run) && !!fixtureError(run.protocol, b));
     if (explicitBadInput) primary = withIssue(primary, "ACCEPT_FLIP", probe?.severity ?? "S2");
     else if (rule?.scope === "supported" && isObj(requestedSchema(run.protocol, body)) && (probe?.classify === "schema" || e.schema_valid || e.schema_key_order) || e.json_text && (body.response_format?.type === "json_object" || body.text?.format?.type === "json_object")) primary = withIssue(primary, "SEMANTIC_DEGRADED", "S2");
     else if (e.cache_stable && primary.feature.includes("缓存")) primary = withIssue(primary, "SEMANTIC_DEGRADED", "S2", "behavioral");
@@ -706,7 +757,7 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     const n = Number.isSafeInteger(f.turn) && f.turn! > 0 ? f.turn! : i + 1;
     const test = { ...(n === 1 ? probe?.expect_first : {}), ...probe?.expect_each, ...(n === turns.length ? e : {}) };
     if (n > turns.length) { if (!rows.some(a => a.turn === n)) rows.push(row(s, n, "uncertain", "报告提及这一轮，但没有保存它的请求或响应。", "不能借用其他轮次的数据判断本轮。", "保留对应轮次的完整记录。")); continue; }
-    if (f.label === "ID_SHAPE" || f.code === "ERROR_ENVELOPE_INVALID" || f.code === "TOOL_CALL_WIRE_INVALID" || f.code === "TOOL_CALL_MISSING_ID" || f.code === "TOOL_CALL_MISSING_NAME" || (!f.code && /error envelope|error\.message is missing|error response fields|^tool_call\[\d+\] (?:arguments is|has no)/i.test(f.message))) continue;
+    if ((f.label === "ID_SHAPE" && f.code !== "TOOL_CALL_ID_REUSED") || f.code === "ERROR_ENVELOPE_INVALID" || f.code === "TOOL_CALL_WIRE_INVALID" || f.code === "TOOL_CALL_MISSING_ID" || f.code === "TOOL_CALL_MISSING_NAME" || (!f.code && /error envelope|error\.message is missing|error response fields|^tool_call\[\d+\] (?:arguments is|has no)/i.test(f.message))) continue;
     const a = observation(f, probe, run, s, n, test);
     if (!a || rows.some(x => x.feature === a.feature && x.state === a.state && x.turn === a.turn && x.actual === a.actual)) continue;
     const t = turns[n - 1], ev = isObj(f.evidence) ? f.evidence : {};
@@ -727,8 +778,11 @@ export function assessProbe(probe: Probe | undefined, run: ProbeRun, findings: r
     const spoofing = f.code === "MODEL_SPOOF_TOKENIZER" || f.code === "ATTRIBUTION_MISMATCH" || (!f.code && /^(?:suspected model spoofing:|attribution mismatch)/.test(f.message));
     const toolFinish = f.code === "TOOL_FINISH_MISMATCH" || (!f.code && /tool call\(s\) but finish reason is/.test(f.message));
     const zeroReasoning = f.code === "REASONING_TOKENS_ZERO" || (!f.code && /reasoning_tokens=0/.test(f.message));
-    if (a.state === "difference" && (paired || journal || stream || usage || arithmetic || twin || spoofing || toolFinish || zeroReasoning)) {
-      const tier = paired ? "baseline_diff" : twin ? "behavioral" : spoofing && f.evidence_tier ? f.evidence_tier : "deterministic";
+    const deterministicAudit = f.code === "UTF8_CORRUPTION" || f.code === "ERROR_INFO_LEAK" || f.code === "HTTP_2XX_ERROR_PAYLOAD" || f.code === "TOOL_CALL_ID_REUSED";
+    const tierDowngrade = f.code === "MODEL_ECHO_MISMATCH" && (f.severity === "S1" || f.severity === "S2");
+    const streamStall = f.code === "STREAM_STALL";
+    if (a.state === "difference" && (paired || journal || stream || usage || arithmetic || twin || spoofing || toolFinish || zeroReasoning || deterministicAudit || tierDowngrade || streamStall)) {
+      const tier = paired ? "baseline_diff" : (twin || streamStall) ? "behavioral" : spoofing && f.evidence_tier ? f.evidence_tier : "deterministic";
       const result = withIssue(a, f.label, f.severity, tier);
       if (twin && t.ir.ok && !run.twin!.ir.ok) result.issue!.twin = true;
       rows.push(result);
@@ -745,10 +799,12 @@ export function reviewProbe(probe: Probe | undefined, run: ProbeRun, findings: r
   const [primary] = assessments, i = primary.turn - 1, sent = requestOf(run, i), b = isObj(sent) ? sent : {}, e = { ...probe?.expect, ...probe?.expect_by_protocol?.[run.protocol] };
   const index = run.batch && !run.batch.bisected ? /_m(\d+)$/.exec(run.run_id)?.[1] : undefined;
   const rule = inputRule(probe, run.protocol, b, run.turns?.[i]?.exchange?.request_headers, index === undefined ? undefined : Number(index)), kind = policyKind(probe, run, b, e, rule), status = statusOf(run.turns?.[i]);
-  const issue = assessments.find(a => a.issue && a.feature !== "错误响应结构" && a.issue.label !== "INCONCLUSIVE");
+  const leakIssue = assessments.find(a => a.issue && a.feature === "错误响应敏感信息泄漏");
+  const issue = assessments.find(a => a.issue && a.feature !== "错误响应敏感信息泄漏" && a.feature !== "错误响应结构" && a.issue.label !== "INCONCLUSIVE");
   const inconclusiveIssue = assessments.find(a => a.issue && a.issue.label === "INCONCLUSIVE");
   let verdict: ProbeReview["verdict"], summary = primary;
   if (run.skipped) verdict = "skipped";
+  else if (leakIssue) { verdict = "difference"; summary = leakIssue; }
   else if (primary.state === "expected") verdict = "expected";
   else if (primary.state === "setup") verdict = "setup";
   else if (status === 404 || status === 405 || status === 401 || status === 403 || status === 0) verdict = isPlatformProbe(probe, run.probe_id) && status === 404 && !issue ? "optional" : "access";

@@ -24,6 +24,9 @@ const SHORT: Record<string, string> = {
   "response.function_call_arguments.delta": "fa",
   "response.function_call_arguments.done": "fa.",
   "response.reasoning_summary_text.delta": "rs",
+  "response.reasoning_summary_text.done": "rs.",
+  "response.reasoning_text.delta": "rt",
+  "response.reasoning_text.done": "rt.",
   "response.completed": "completed",
   "response.incomplete": "incomplete",
   "response.failed": "failed",
@@ -92,8 +95,10 @@ export const openaiResponses: Adapter = {
     const server_tools: string[] = [];
     const tool_calls = [];
     for (const item of Array.isArray(body.output) ? body.output : []) {
+      if (!isObj(item)) continue;
       if (item.type === "message") {
-        for (const c of item.content ?? []) {
+        for (const c of Array.isArray(item.content) ? item.content : []) {
+          if (!isObj(c)) continue;
           if (c.type === "output_text") {
             text += c.text ?? "";
             if (Array.isArray(c.annotations)) citations += c.annotations.filter((a: Obj) => a.type === "url_citation" || a.type === "file_citation").length;
@@ -150,6 +155,7 @@ export const openaiResponses: Adapter = {
     const fragments = new Map<Obj, Set<string>>();
     const fieldEvents: Record<string, [string, string]> = {
       "response.output_text": ["output_text", "text"], "response.refusal": ["refusal", "refusal"],
+      "response.reasoning_summary_text": ["summary_text", "text"], "response.reasoning_text": ["reasoning_text", "text"],
       "response.function_call_arguments": ["function_call", "arguments"], "response.custom_tool_call_input": ["custom_tool_call", "input"],
       "response.mcp_call_arguments": ["mcp_call", "arguments"], "response.code_interpreter_call_code": ["code_interpreter_call", "code"],
     };
@@ -165,10 +171,17 @@ export const openaiResponses: Adapter = {
       items.set(d.output_index, initial);
       return initial;
     };
-    const atPart = (d: Obj, hint?: string): Obj => {
-      const item = atItem(d, "message");
+    const atPart = (d: Obj, hint?: string, itemHint = "message"): Obj => {
+      const item = atItem(d, itemHint);
       item.content ??= [];
-      return item.content[d.content_index] ??= hint ? { type: hint } : {};
+      const idx = Number.isSafeInteger(d.content_index) && d.content_index >= 0 ? d.content_index : 0;
+      return item.content[idx] ??= hint ? { type: hint } : {};
+    };
+    const atSummaryPart = (d: Obj): Obj => {
+      const item = atItem(d, "reasoning");
+      item.summary ??= [];
+      const idx = Number.isSafeInteger(d.summary_index) && d.summary_index >= 0 ? d.summary_index : 0;
+      return item.summary[idx] ??= { type: "summary_text" };
     };
     const reconcile = (seen: Obj, next: Obj, where: string, complete: boolean): void => {
       for (const key of ["id", "type", "call_id", "name", "arguments", "input", "code", "text", "refusal"]) {
@@ -176,12 +189,12 @@ export const openaiResponses: Adapter = {
           v.push(`${where} ${key} changed or dropped between stream events and final snapshot`);
         }
       }
-      for (const key of ["content", "annotations"] as const) if (Array.isArray(seen[key])) {
+      for (const key of ["content", "summary", "annotations"] as const) if (Array.isArray(seen[key])) {
         seen[key].forEach((entry: Obj, i: number) => {
           const child = next[key]?.[i];
           if (!child) {
             if (complete) v.push(`${where}.${key}[${i}] missing from snapshot`);
-          } else if (key === "content") reconcile(entry, child, `${where}.${key}[${i}]`, complete);
+          } else if (key === "content" || key === "summary") reconcile(entry, child, `${where}.${key}[${i}]`, complete);
           else if (stableStringify(entry) !== stableStringify(child)) v.push(`${where}.annotations[${i}] changed`);
         });
       }
@@ -223,7 +236,11 @@ export const openaiResponses: Adapter = {
       const eventField = fieldEvents[t.slice(0, delim)];
       if (eventField && (t.endsWith(".delta") || t.endsWith(".done"))) {
         const [hint, field] = eventField;
-        const out = hint === "output_text" || hint === "refusal" ? atPart(d, hint) : atItem(d, hint);
+        const out =
+          hint === "output_text" || hint === "refusal" ? atPart(d, hint) :
+          hint === "summary_text" ? atSummaryPart(d) :
+          hint === "reasoning_text" ? atPart(d, hint, "reasoning") :
+          atItem(d, hint);
         if (t.endsWith(".delta")) {
           if (typeof d.delta !== "string") v.push(`${t} is missing its string delta`);
           else {
@@ -251,9 +268,18 @@ export const openaiResponses: Adapter = {
         }
         case "response.content_part.added":
         case "response.content_part.done": {
-          const part = atPart(d);
+          const part = atPart(d, undefined, d.part?.type === "reasoning_text" ? "reasoning" : "message");
           if (isObj(d.part)) {
             if (t.endsWith(".done")) reconcile(part, d.part, `output[${d.output_index}].content[${d.content_index}]`, true);
+            Object.assign(part, d.part);
+          }
+          break;
+        }
+        case "response.reasoning_summary_part.added":
+        case "response.reasoning_summary_part.done": {
+          const part = atSummaryPart(d);
+          if (isObj(d.part)) {
+            if (t.endsWith(".done")) reconcile(part, d.part, `output[${d.output_index}].summary[${d.summary_index ?? 0}]`, true);
             Object.assign(part, d.part);
           }
           break;
@@ -280,10 +306,12 @@ export const openaiResponses: Adapter = {
           }
           break;
         }
-        case "error":
-          streamError = { error: { code: d.code, message: d.message, param: d.param } };
+        case "error": {
+          const errObj = isObj(d.error) ? d.error : d;
+          streamError = { error: { type: errObj.type, code: errObj.code, message: errObj.message, param: errObj.param } };
           v.push(`error event in stream: ${truncate(JSON.stringify(d), 120)}`);
           break;
+        }
         default:
           if (TERMINAL.has(t)) terminal = d.response;
       }
@@ -317,9 +345,9 @@ export const openaiResponses: Adapter = {
     let applied = false;
     for (const item of out) {
       if (item.type !== "reasoning" || !item.encrypted_content) continue;
-      if (opts.mutate === "tamper_signature") item.encrypted_content = flipLastChar(item.encrypted_content);
-      if (opts.mutate === "drop_signature") delete item.encrypted_content;
-      applied = !!opts.mutate;
+      if (opts.mutate === "tamper_signature") { item.encrypted_content = flipLastChar(item.encrypted_content); applied = true; }
+      else if (opts.mutate === "drop_signature") { delete item.encrypted_content; applied = true; }
+      else if (opts.mutate === "empty_signature") { item.encrypted_content = ""; applied = true; }
     }
     const outputs: Obj[] = out
       .filter((i) => i.type === "function_call" || i.type === "custom_tool_call")

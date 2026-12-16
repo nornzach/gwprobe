@@ -24,7 +24,7 @@ export function auxiliary(p: Probe | undefined, r: ProbeRun): boolean {
 }
 
 export const errorFingerprint = (p: Probe | undefined, id: string) => (Array.isArray(p?.capability) ? p.capability.includes("identity.error_wording") : p?.capability === "identity.error_wording") || /^ID-[a-z]+-err-/.test(id);
-export const negative = (p: Probe | undefined, e: Expect) => e.ok === false || e.ok !== true && (p?.auth === "invalid" || !!p?.oracle?.includes("should_fail") || !!e.status?.length && e.status.every(s => s >= 400));
+export const negative = (p: Probe | undefined, e: Expect) => e.ok === false || e.ok !== true && (p?.auth === "invalid" || p?.auth === "none" || !!p?.oracle?.includes("should_fail") || !!e.status?.length && e.status.every(s => s >= 400));
 
 export function generationProbe(p: Probe | undefined, r: ProbeRun): boolean {
   return !auxiliary(p, r) && !errorFingerprint(p, r.probe_id) && !negative(p, { ...p?.expect, ...p?.expect_by_protocol?.[r.protocol] }) && ![p?.expect_first, p?.expect_each].some(e => e && negative(undefined, e));
@@ -33,7 +33,7 @@ export function generationProbe(p: Probe | undefined, r: ProbeRun): boolean {
 export type ProbeLayer = "core" | "edge" | "platform" | "auto";
 
 const LEGACY_PLATFORM_ID = /^(?:CAP-ant-(?:computer-use|code-execution(?:-result)?|skills|web-fetch|fast-mode|inference-geo|service-tier|context-1m)|CAP-oai-(?:code-interpreter(?:-result)?|image-generation|background|audio-out|predicted-outputs)|CAP-gem-(?:code-execution|google-maps|url-context|image-generation|tts|service-tier|tool-combination)|EP-(?:oai|gem)-|T1-web-search-|T2-pause-turn|T4-anthropic-builtin-client-tool|T5-previous-response-id|T6-previous-response-id-bogus|T7-|T8-search-)/;
-const LEGACY_EDGE_ID = /^(?:SM-|P3-|P6-|H[123]-|ID-|LIM-|G5b-|R[12346789]-|R10-|T3-|T9-|CAP-|C2-|D5-|E1[a-z]?-|E2-|E3-|E5-|P1[bc]-|P2b-|P10[a-z]?-|P11-|P12[bc]-|P13[a-z]?-|P14[a-z]?-|P15[a-z]?-|P16[a-z]?-|V1c-|K-(?:CC[2-8]|CX[2-5]|OC[2-6]|PI[2-5])[a-z]?-)/;
+const LEGACY_EDGE_ID = /^(?:SM-|P3-|P6-|H[123]-|ID-|LIM-|G5b-|G11-|R[12346789]-|R10-|T3-|T9-|T11-|CAP-|C2-|D5-|E1[a-z]?-|E2-|E3-|E5-|P1[bc]-|P2b-|P10[a-z]?-|P11-|P12[bc]-|P13[a-z]?-|P14[a-z]?-|P15[a-z]?-|P16[a-z]?-|P17-|P18-|V1[cd]-|K-(?:CC[2-8]|CX[2-5]|OC[2-6]|PI[2-5]|GM[2-9])[a-z]?-)/;
 
 export function isPlatformProbe(p: Probe | undefined, id = p?.id ?? ""): boolean {
   if (p?.scope === "platform") return true;
@@ -157,6 +157,24 @@ export function inputRule(p: Probe | undefined, q: Protocol, b: Obj, headers?: R
   }
   if (q === "anthropic_messages" && (JSON.stringify([b.system, b.tools, b.messages]).match(/"cache_control"/g) ?? []).length > PARAM_LIMITS.cacheControlMax) {
     return { scope: "outside", detail: `Anthropic Messages 单次请求最多允许 ${PARAM_LIMITS.cacheControlMax} 个 cache_control 断点，超出应返回 HTTP 400。`, source: "https://platform.claude.com/docs/en/build-with-claude/prompt-caching" };
+  }
+  if (q === "openai_chat" && Array.isArray(b.messages) && b.messages.length === 0) {
+    return { scope: "outside", detail: "OpenAI Chat 的 messages 不能为空数组，按规范应返回 HTTP 400。", source: toolDoc(q) };
+  }
+  if (q === "gemini_generate" && Array.isArray(b.contents) && b.contents.length === 0) {
+    return { scope: "outside", detail: "Gemini 的 contents 不能为空数组，按规范应返回 HTTP 400。", source: toolDoc(q) };
+  }
+  if (q === "openai_responses" && b.input === undefined && !b.previous_response_id && !b.prompt && !b.conversation) {
+    return { scope: "outside", detail: "OpenAI Responses 未提供 input（且无 previous_response_id / prompt / conversation），按规范应返回 HTTP 400。", source: "https://developers.openai.com/api/reference/resources/responses/methods/create" };
+  }
+  if (q === "anthropic_messages" && isObj(b.thinking) && b.thinking.type === "enabled") {
+    const budget = b.thinking.budget_tokens;
+    if (typeof budget !== "number" || !Number.isInteger(budget) || budget < 1024) {
+      return { scope: "outside", detail: `Anthropic thinking.budget_tokens 需为 ≥ 1024 的整数，本例为 ${budget}。按规范应返回 HTTP 400。`, source: "https://platform.claude.com/docs/en/build-with-claude/extended-thinking" };
+    }
+    if (typeof b.max_tokens === "number" && budget >= b.max_tokens) {
+      return { scope: "outside", detail: `Anthropic 要求 max_tokens (${b.max_tokens}) 严格大于 thinking.budget_tokens (${budget})。按规范应返回 HTTP 400。`, source: "https://platform.claude.com/docs/en/build-with-claude/extended-thinking" };
+    }
   }
   return undefined;
 }

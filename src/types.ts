@@ -119,6 +119,9 @@ export type FindingCode =
   | "STREAM_ERROR_SWALLOWED"
   | "STREAM_USAGE_CHUNK_COUNT"
   | "STREAM_BUFFERED"
+  | "STREAM_STALL"
+  | "UTF8_CORRUPTION"
+  | "ERROR_INFO_LEAK"
   | "USAGE_ARITH_ERROR"
   | "USAGE_HISTORY_DROPPED"
   | "MODEL_ECHO_MISMATCH"
@@ -165,6 +168,7 @@ export type FindingCode =
   | "EXPECT_REJECT_FLIP"
   | "EXPECT_ACCEPT_FLIP"
   | "LIMIT_INCONCLUSIVE"
+  | "LIMIT_CRASH_5XX"
   | "LIMIT_DIFF"
   | "LIMIT_WORDING_DIFF"
   | (string & {});
@@ -290,6 +294,10 @@ export interface LimitResult {
   /** 首个拒绝响应的错误消息（规范化后）——本身就是很强的来源指纹 */
   reject_message?: string;
   reject_status?: number;
+  /** 搜索过程中触发 HTTP 5xx（服务端崩溃/OOM/代理异常而非 4xx 校验拒绝）的最小取值 */
+  crashed_at?: number;
+  crash_status?: number;
+  crash_message?: string;
 }
 
 /** 非"生成"类端点（/v1/models、/count_tokens、files、batches 等）的通用 HTTP 探针 */
@@ -451,7 +459,7 @@ export interface Probe {
   mock_only?: boolean;
   /** 只有真实厂商才会产生被检查的行为（例如服务端工具真的执行了）：mock 上游目标上跳过 */
   real_only?: boolean;
-  auth?: "default" | "invalid";
+  auth?: "default" | "invalid" | "none";
   request: SemanticRequest;
   /** 按协议合并到请求体，保留显式 JSON null。 */
   extra?: Partial<Record<Protocol, Obj>>;
@@ -504,12 +512,25 @@ export interface Probe {
 
 // ---------- 目标 ----------
 
+export interface ModelPricing {
+  /** Prompt / uncached input price (USD / 1M tokens) */
+  prompt?: number;
+  /** Completions / output price (USD / 1M tokens) */
+  completions?: number;
+  /** Prompt cache read price (USD / 1M tokens) */
+  cache_read?: number;
+  /** Prompt cache write / creation price (USD / 1M tokens) */
+  cache_write?: number;
+}
+
 export interface Target {
   name: string;
   base_url: string;
   api_key?: string;
   protocols: Protocol[];
   models: Partial<Record<Protocol, string>>;
+  /** 模型单价（USD / M tokens），按协议配置用于成本预估与费用核算 */
+  pricing?: Partial<Record<Protocol, ModelPricing>>;
   headers?: Record<string, string>;
   /** 覆盖默认路径；可含 {model} 占位符 */
   paths?: Partial<Record<Protocol, string>>;
@@ -605,12 +626,14 @@ export interface ReportMeta {
   git_commit?: string;
   oracle_modes: string[];
   target_models: Record<string, Partial<Record<Protocol, string>>>;
+  target_pricing?: Record<string, Partial<Record<Protocol, ModelPricing>>>;
   execution_mode?: "atomic" | "group_test";
   probes_digest?: string;
   http_requests?: number;
   input_tokens?: number;
   output_tokens?: number;
   cached_tokens?: number;
+  cache_write_tokens?: number;
   duration_ms?: number;
   group_test_saved_requests?: number;
   samples_max?: number;

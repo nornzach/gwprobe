@@ -118,3 +118,16 @@ test("page sizes are bounded; timing samples, generation and skips have distinct
   assert.equal(page(streams, "timing=stream").observations, 1, "stream chart counts cases");
   assert.equal(page(streams, "timing=stream&http=200").observations, 2, "HTTP counts the matching exchanges");
 });
+
+test("select sorts access failures and core S1/S2 differences ahead of S3/S4, pass, and skipped while preserving tie order", () => {
+  const passA = entry({ id: "pass-a", verdict: "pass", outcome: "passed" });
+  const passB = entry({ id: "pass-b", verdict: "pass", outcome: "passed" });
+  const skipped = entry({ id: "skipped-a", verdict: "skipped", outcome: "skipped", skipped: "no model" });
+  const edgeS2 = entry({ id: "edge-s2", layer: "edge", verdict: "difference", outcome: "difference", severity: ["S2"] });
+  const coreS3 = entry({ id: "core-s3", layer: "core", verdict: "difference", outcome: "difference", severity: ["S3"] });
+  const coreS1 = entry({ id: "core-s1", layer: "core", verdict: "difference", outcome: "difference", severity: ["S1"] });
+  const coreS2 = entry({ id: "core-s2", layer: "core", verdict: "difference", outcome: "difference", severity: ["S2"] });
+  const access = entry({ id: "access-err", layer: "core", verdict: "access", outcome: "refused" });
+  const sorted = Array.from(page([skipped, passA, edgeS2, coreS3, passB, coreS2, coreS1, access]).items, (x) => x.row.id);
+  assert.deepEqual(sorted, ["access-err", "core-s1", "core-s2", "edge-s2", "core-s3", "pass-a", "pass-b", "skipped-a"]);
+});

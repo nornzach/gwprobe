@@ -5,7 +5,7 @@ description: >
   指定工具名强制调用。注意 2026 年起 Claude Opus 5.5 / Sonnet 5.5 / Fable 5.1+ 会以 400 拒绝
   tool_choice any/tool，所以这里不写固定期望，靠基线差分：基线 400 而网关 200 即 ACCEPT_FLIP
   （说明 tool_choice 被丢弃或换了模型）。
-protocols: [openai_chat, anthropic_messages, openai_responses]
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
 oracle: [shape, baseline_diff]
 cost: low
 mock_script: single_tool_call
@@ -28,3 +28,4 @@ request:
 expect_by_protocol:
   openai_chat: { ok: true, tool_calls_min: 1 }
   openai_responses: { ok: true, tool_calls_min: 1 }
+  gemini_generate: { ok: true, tool_calls_min: 1 }

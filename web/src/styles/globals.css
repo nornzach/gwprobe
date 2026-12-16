@@ -1,0 +1,121 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg-canvas: #f5f7fb;
+    --bg-surface: #ffffff;
+    --bg-subtle: #f1f5f9;
+    --border-hairline: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text-primary: #0f172a;
+    --text-secondary: #334155;
+    --text-muted: #64748b;
+    --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px -10px rgba(15, 23, 42, 0.08);
+    --shadow-hover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 14px 28px -12px rgba(37, 99, 235, 0.14);
+    color-scheme: light;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  code, pre, .font-mono {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+/* Crisp studio backdrop — subtle architectural grid, zero murky glow */
+.bg-studio-canvas {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(ellipse 65% 40% at 12% 0%, rgba(37, 99, 235, 0.06), transparent 65%),
+    radial-gradient(ellipse 55% 35% at 88% 0%, rgba(14, 165, 233, 0.05), transparent 65%),
+    radial-gradient(circle at 1px 1px, rgba(15, 23, 42, 0.055) 1px, transparent 0);
+  background-size: 100% 100%, 100% 100%, 28px 28px;
+}
+
+/* 4K-aware fluid layout container */
+.app-container {
+  width: 100%;
+  max-width: 2360px;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: clamp(16px, 2.2vw, 56px);
+  padding-right: clamp(16px, 2.2vw, 56px);
+}
+
+.studio-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+}
+
+.studio-card-hover {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, box-shadow 180ms ease;
+}
+.studio-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: #93c5fd;
+  box-shadow: var(--shadow-hover);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp Light-mode Grade Crests */
+.grade-crest-S {
+  background: linear-gradient(135deg, #059669 0%, #10b981 100%);
+  box-shadow: 0 10px 24px -8px rgba(5, 150, 105, 0.45);
+}
+.grade-crest-A {
+  background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
+  box-shadow: 0 10px 24px -8px rgba(37, 99, 235, 0.4);
+}
+.grade-crest-B {
+  background: linear-gradient(135deg, #d97706 0%, #f59e0b 100%);
+  box-shadow: 0 10px 24px -8px rgba(217, 119, 6, 0.38);
+}
+.grade-crest-C {
+  background: linear-gradient(135deg, #ea580c 0%, #f97316 100%);
+  box-shadow: 0 10px 24px -8px rgba(234, 88, 12, 0.38);
+}
+.grade-crest-F {
+  background: linear-gradient(135deg, #e11d48 0%, #be123c 100%);
+  box-shadow: 0 10px 24px -8px rgba(225, 29, 72, 0.42);
+}
+
+/* Crisp light scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Light-mode crisp JSON syntax highlighting */
+.json-key { color: #1d4ed8; font-weight: 500; }
+.json-str { color: #047857; }
+.json-num { color: #b45309; }
+.json-bool { color: #7c3aed; }
+.json-null { color: #64748b; }

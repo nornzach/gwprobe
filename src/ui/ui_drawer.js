@@ -1,7 +1,7 @@
 // Evidence drawer, per-turn exchange inspection, and SSE timeline extracted from app.js.
 import {
   $, h, api, toast, jsonView, svg,
-  safeText, safeUrl, safePath, safeHeaders, wireMethod, wireEndpoint, hasWireBody, toCurl, runTable, httpLabel,
+  safeText, safeUrl, safePath, safeHeaders, wireMethod, wireEndpoint, hasWireBody, toCurl, runTable, httpLabel, skipReasonText,
 } from "./ui_utils.js";
 
 function nativeResponseError(ex, ir) {
@@ -28,7 +28,7 @@ function turnView(t, probe, tab = "request") {
     const complete = body != null && !body.__omitted_bytes;
     const canCopy = !!safeUrl(ex?.url) && (!bodySent || complete);
     content = h("div", {},
-      h("p", { class: "small muted" }, "执行器记录的协议请求。查询参数与敏感值已隐藏。"),
+      h("p", { class: "small muted" }, "查询参数与敏感值已隐藏。"),
       ex?.request_headers ? h("details", {}, h("summary", {}, "请求头（脱敏）"), jsonView(safeHeaders(ex.request_headers))) : null,
       bodySent ? complete ? jsonView(body) : h("p", {}, "记录未保存完整请求体。") : h("p", {}, "此请求不带请求体。"),
       canCopy ? h("div", { class: "row report-toolbar" }, h("button", { class: "btn sm", onclick: async () => {
@@ -49,10 +49,14 @@ function turnView(t, probe, tab = "request") {
       ex.headers ? h("details", {}, h("summary", {}, "响应头（脱敏）"), jsonView(safeHeaders(ex.headers))) : null,
       ex.events
         ? h(
-            "table",
-            { class: "plain" },
-            h("thead", {}, h("tr", {}, h("th", {}, "t"), h("th", {}, "event"), h("th", {}, "data"))),
-            h("tbody", {}, ex.events.map((e) => h("tr", {}, h("td", { class: "mono" }, `${e.t}ms`), h("td", { class: "mono" }, safeText(e.event)), h("td", {}, e.data === "[DONE]" ? h("code", {}, "[DONE]") : jsonView(e.data))))),
+            "div",
+            { class: "table-scroll" },
+            h(
+              "table",
+              { class: "plain" },
+              h("thead", {}, h("tr", {}, h("th", {}, "t"), h("th", {}, "event"), h("th", {}, "data"))),
+              h("tbody", {}, ex.events.map((e) => h("tr", {}, h("td", { class: "mono" }, `${e.t}ms`), h("td", { class: "mono" }, safeText(e.event)), h("td", {}, e.data === "[DONE]" ? h("code", {}, "[DONE]") : jsonView(e.data))))),
+            ),
           )
         : ex.json !== undefined || ex.raw ? jsonView(ex.json ?? ex.raw) : h("p", {}, "未保存响应体。"),
     );
@@ -68,18 +72,19 @@ function turnView(t, probe, tab = "request") {
           const yOf = (i) => padT + plotH - ((i + 1) / evs.length) * plotH;
           return h(
             "div",
-            { class: "chart-box" },
+            { class: "chart-box", tabindex: "0", role: "region", "aria-label": "SSE 事件到达时间轴图" },
             h("div", { class: "small muted", style: "margin-bottom:4px" }, "SSE 事件到达时间轴（横轴 t ms，纵轴累计事件数；虚线为 TTFB）"),
             svg(
               "svg",
-              { viewBox: `0 0 ${w} ${hh}`, width: "100%", style: `max-width:${w}px;display:block` },
+              { viewBox: `0 0 ${w} ${hh}`, width: "100%", style: `width:${w}px;display:block`, role: "img", "aria-label": `SSE 事件到达时间轴，共 ${evs.length} 个事件，最长 ${maxT} 毫秒` },
+              svg("title", {}, "SSE 事件到达时间轴"),
               svg("line", { x1: padL, y1: padT, x2: padL, y2: padT + plotH, stroke: "var(--line)" }),
               svg("line", { x1: padL, y1: padT + plotH, x2: padL + plotW, y2: padT + plotH, stroke: "var(--line)" }),
-              svg("line", { x1: xOf(ex.ttfb_ms).toFixed(1), y1: padT, x2: xOf(ex.ttfb_ms).toFixed(1), y2: padT + plotH, stroke: "#0ca678", "stroke-dasharray": "3 3" }),
+              svg("line", { x1: xOf(ex.ttfb_ms).toFixed(1), y1: padT, x2: xOf(ex.ttfb_ms).toFixed(1), y2: padT + plotH, stroke: "var(--teal-fg)", "stroke-dasharray": "3 3" }),
               svg("polyline", { fill: "none", stroke: "var(--accent)", "stroke-width": 1.6, points: evs.map((e, i) => `${xOf(e.t).toFixed(1)},${yOf(i).toFixed(1)}`).join(" ") }),
               ...evs.map((e, i) => svg("circle", { cx: xOf(e.t).toFixed(1), cy: yOf(i).toFixed(1), r: 2.5, fill: e.data === "[DONE]" ? "var(--ok)" : "var(--accent)" }, svg("title", {}, `#${i + 1} t=${e.t}ms ${safeText(e.event)}`))),
-              svg("text", { x: padL, y: hh - 4, "font-size": 10, fill: "var(--muted)", class: "mono" }, "0ms"),
-              svg("text", { x: padL + plotW - 42, y: hh - 4, "font-size": 10, fill: "var(--muted)", class: "mono" }, `${maxT}ms`),
+              svg("text", { x: padL, y: hh - 4, "font-size": 12, fill: "var(--muted)", class: "mono" }, "0ms"),
+              svg("text", { x: padL + plotW - 42, y: hh - 4, "font-size": 12, fill: "var(--muted)", class: "mono" }, `${maxT}ms`),
             ),
             timing
               ? h("div", { class: "row small mono", style: "margin-top:6px" }, h("span", { class: "chip" }, `TTFB ${timing.ttfb_ms}ms (${Math.round(timing.ttfb_ratio * 100)}%)`), h("span", { class: "chip" }, `总耗时 ${timing.total_ms}ms`), h("span", { class: "chip" }, `内容跨度 ${timing.span_ms}ms (${Math.round(timing.span_ratio * 100)}%)`), h("span", { class: "chip" }, `最大间隔 ${timing.max_gap_ms}ms`), h("span", { class: "chip" }, `尾部爆发 ${Math.round(timing.tail_burst_ratio * 100)}%`))
@@ -93,16 +98,16 @@ function turnView(t, probe, tab = "request") {
       timeline,
       h("div", { class: "small muted", style: "margin-bottom:6px" }, "事件语法串（连续相同事件折叠为 +）"),
       h("div", { class: "grammar" }, safeText(ir.stream.grammar).split(" ").map((g) => h("span", {}, g))),
-      h("h4", {}, "异常"),
+      h("h3", {}, "异常"),
       ir.stream.violations?.length ? ir.stream.violations.map((v) => h("div", { class: "notice bad" }, safeText(v))) : h("div", { class: "small muted" }, "无"),
-      h("h4", {}, "警告"),
+      h("h3", {}, "警告"),
       ir.stream.warnings?.length ? ir.stream.warnings.map((v) => h("div", { class: "notice" }, safeText(v))) : h("div", { class: "small muted" }, "无"),
     );
   } else {
     content = h(
       "div",
       {},
-      h("p", { class: "small muted" }, "gwprobe 将响应归一化为内部字段，供跨协议比较。原生字段可在响应记录中查看。"),
+      h("p", { class: "small muted" }, "原生字段可在响应记录中查看。"),
       h(
         "dl",
         { class: "kv" },
@@ -115,16 +120,20 @@ function turnView(t, probe, tab = "request") {
       ),
       ir.tool_calls?.length
         ? [
-            h("h4", {}, `工具调用（${ir.tool_calls.length}）`),
+            h("h3", {}, `工具调用（${ir.tool_calls.length}）`),
             h(
-              "table",
-              { class: "plain" },
-              h("thead", {}, h("tr", {}, ...["id", "name", "参数类型", "参数", "合法"].map((x) => h("th", {}, x)))),
-              h("tbody", {}, ir.tool_calls.map((tc) => h("tr", {}, h("td", { class: "mono small" }, safeText(tc.id) || "—", tc.item_id ? h("div", { class: "muted" }, safeText(tc.item_id)) : null), h("td", { class: "mono" }, safeText(tc.name) || "—"), h("td", { class: "mono" }, safeText(tc.arguments_type)), h("td", {}, jsonView(tc.arguments_raw)), h("td", {}, tc.arguments_valid ? "✓" : "✗")))),
+              "div",
+              { class: "table-scroll" },
+              h(
+                "table",
+                { class: "plain" },
+                h("thead", {}, h("tr", {}, ...["id", "name", "参数类型", "参数", "合法"].map((x) => h("th", {}, x)))),
+                h("tbody", {}, ir.tool_calls.map((tc) => h("tr", {}, h("td", { class: "mono small" }, safeText(tc.id) || "—", tc.item_id ? h("div", { class: "muted" }, safeText(tc.item_id)) : null), h("td", { class: "mono" }, safeText(tc.name) || "—"), h("td", { class: "mono" }, safeText(tc.arguments_type)), h("td", {}, jsonView(tc.arguments_raw)), h("td", {}, tc.arguments_valid ? "✓" : "✗")))),
+              ),
             ),
           ]
         : null,
-      ir.usage ? [h("h4", {}, "usage"), jsonView(ir.usage)] : null,
+      ir.usage ? [h("h3", {}, "usage"), jsonView(ir.usage)] : null,
       ex?.events && ir.body !== undefined ? h("details", {}, h("summary", {}, "从流式事件重建的原生响应体（脱敏）"), jsonView(ir.body)) : null,
     );
   }
@@ -179,8 +188,11 @@ export function closeDrawer(ctx) {
   const opener = S.drawer?.opener;
   S.drawer = null;
   renderDrawer(ctx);
-  opener?.focus({ preventScroll: true });
+  if (opener?.isConnected) opener.focus({ preventScroll: true });
+  else $("#main [data-probe]")?.focus({ preventScroll: true });
 }
+
+const BOUNDED_TEXT = { exact: "已收敛", range: "试验用完仍未收敛", at_least_max: "上限仍通过", below_min: "下限即被拒", inconclusive: "不确定" };
 
 export function renderDrawer(ctx) {
   const { S, sevBadge, labelChip, protocolLink } = ctx;
@@ -219,9 +231,9 @@ export function renderDrawer(ctx) {
   if (typeof source === "string" && /^https:\/\/(?:developers\.openai\.com|platform\.openai\.com|platform\.claude\.com|docs\.anthropic\.com|ai\.google\.dev|aistudio\.google\.com)\//.test(source)) body.append(h("a", { class: "small", href: source, target: "_blank", rel: "noopener noreferrer" }, "该项的官方文档"));
   if (loading) body.append(h("p", { role: "status" }, "正在读取用例证据…"));
   else if (!run) body.append(h("div", { class: "empty" }, "没有这次运行。"));
-  else if (run.skipped) body.append(h("p", { class: "small muted" }, "此用例未执行，没有请求或响应。"));
+  else if (run.skipped) body.append(h("p", { class: "small muted" }, `已跳过：${skipReasonText(run.skipped)}`));
   else {
-    body.append(h("h4", {}, "逐轮对照"));
+    body.append(h("h3", {}, "逐轮对照"));
     if (missing) body.append(h("p", { class: "notice" }, missing));
     if (!entries.length) body.append(h("p", { class: "small muted" }, "记录中没有可逐轮核对的往返。"));
     if (entries.length > 1 || missing) body.append(h("div", { class: "tabs", role: "group", "aria-label": "选择证据记录" }, entries.map((t, i) => h("button", { type: "button", class: S.drawerTurn === i ? "on" : "", "data-walk": i, "aria-pressed": String(S.drawerTurn === i), onclick: () => {
@@ -269,11 +281,12 @@ export function renderDrawer(ctx) {
       const pts = ts.map((tr, i) => `${xOf(i).toFixed(1)},${yOf(tr.n).toFixed(1)}`).join(" ");
       const limitTrace = h(
         "div",
-        { class: "chart-box" },
-        h("div", { class: "row small", style: "margin-bottom:6px" }, h("b", {}, `边界二分收敛轨迹 (${l.bounded})`), l.value !== undefined ? h("span", { class: "chip" }, `最大通过 ${l.value}`) : null, l.first_reject !== undefined ? h("span", { class: "chip" }, `最小被拒 ${l.first_reject}`) : null),
+        { class: "chart-box", tabindex: "0", role: "region", "aria-label": "边界二分收敛轨迹图" },
+        h("div", { class: "row small", style: "margin-bottom:6px" }, h("b", {}, `边界二分收敛轨迹（${BOUNDED_TEXT[l.bounded] ?? l.bounded}）`), l.value !== undefined ? h("span", { class: "chip" }, `最大通过 ${l.value}`) : null, l.first_reject !== undefined ? h("span", { class: "chip" }, `最小被拒 ${l.first_reject}`) : null),
         svg(
           "svg",
-          { viewBox: `0 0 ${w} ${hh}`, width: "100%", style: `max-width:${w}px;display:block` },
+          { viewBox: `0 0 ${w} ${hh}`, width: "100%", style: `width:${w}px;display:block`, role: "img", "aria-label": `边界二分收敛轨迹，${ts.length} 次试验，${BOUNDED_TEXT[l.bounded] ?? l.bounded}` },
+          svg("title", {}, "边界二分收敛轨迹"),
           svg("line", { x1: padL, y1: padT, x2: padL, y2: padT + plotH, stroke: "var(--line)" }),
           svg("line", { x1: padL, y1: padT + plotH, x2: padL + plotW, y2: padT + plotH, stroke: "var(--line)" }),
           l.value !== undefined ? svg("line", { x1: padL, y1: yOf(l.value), x2: padL + plotW, y2: yOf(l.value), stroke: "var(--ok)", "stroke-dasharray": "4 3" }) : null,
@@ -282,11 +295,12 @@ export function renderDrawer(ctx) {
             const c = tr.verdict === "ok" ? "var(--ok)" : tr.verdict === "reject" ? "var(--s1)" : "var(--inc)";
             return svg("circle", { cx: xOf(i).toFixed(1), cy: yOf(tr.n).toFixed(1), r: 4, fill: c }, svg("title", {}, `#${i + 1} n=${tr.n} → HTTP ${tr.status} (${tr.verdict}) ${safeText(tr.message)}`));
           }),
-          svg("text", { x: 4, y: padT + 8, "font-size": 10, fill: "var(--muted)", class: "mono" }, String(maxN)),
-          svg("text", { x: 4, y: padT + plotH, "font-size": 10, fill: "var(--muted)", class: "mono" }, "0"),
-          svg("text", { x: padL, y: hh - 4, "font-size": 10, fill: "var(--muted)" }, `#1 → #${ts.length} 次试验`),
+          svg("text", { x: 4, y: padT + 8, "font-size": 12, fill: "var(--muted)", class: "mono" }, String(maxN)),
+          svg("text", { x: 4, y: padT + plotH, "font-size": 12, fill: "var(--muted)", class: "mono" }, "0"),
+          svg("text", { x: padL, y: hh - 4, "font-size": 12, fill: "var(--muted)" }, `#1 → #${ts.length} 次试验`),
         ),
         l.reject_message ? h("div", { class: "small muted" }, "拒绝信息 ", h("code", {}, safeText(l.reject_message))) : null,
+        ts.length ? runTable(["试验", "取值", "HTTP", "判定", "说明"], ts.map((tr, i) => [`#${i + 1}`, tr.n, tr.status, tr.verdict, safeText(tr.message)])) : null,
       );
       appendix.append(limitTrace);
       for (const [i, t] of (run.turns ?? []).entries()) if (t.exchange) appendix.append(rawTurn(t, probe, `边界留存往返 ${i + 1}（未记录试验序号）`, wireEndpoint(t.exchange, probe)));
@@ -295,19 +309,19 @@ export function renderDrawer(ctx) {
     if (run.samples?.length) {
       const all = [run.turns?.at(-1)?.ir, ...run.samples.map(s => s.ir?.at(-1))];
       appendix.append(
-        h("h4", {}, `采样（${all.length} 次）`),
+        h("h3", {}, `采样（${all.length} 次）`),
         runTable(["采样", "HTTP", "工具调用", "推理 token", "推理字符", "输出 token", "文本长度", "结束信号"], all.map((ir, i) => [i + 1, ir?.status ?? "未记录", ir?.tool_calls?.length ?? "—", ir?.metrics?.reasoning ?? "—", ir?.reasoning_chars ?? "—", ir?.metrics?.output ?? "—", ir?.text?.length ?? "—", safeText(ir?.finish_raw) || "—"])),
       );
     }
 
     if (run.mock?.length) {
-      appendix.append(h("h4", {}, `受控模拟上游记录（${run.mock.length}）`));
+      appendix.append(h("h3", {}, `受控模拟上游记录（${run.mock.length}）`));
       for (const e of run.mock) {
         appendix.append(
           h(
             "div",
             { class: "finding" },
-            h("div", { class: "row small" }, h("span", { class: "chip" }, `第 ${e.turn} 轮`), protocolLink(e.protocol), h("code", {}, safeUrl(e.path) || safePath(e.path) || "路径未记录"), h("span", {}, `HTTP ${e.status}`), e.signature_check ? h("span", { class: "chip" }, `签名 ${safeText(e.signature_check)}`) : null),
+            h("div", { class: "row small" }, h("span", { class: "chip" }, `第 ${e.turn} 轮`), protocolLink(e.protocol), h("code", {}, safeUrl(e.path) || safePath(e.path) || "路径未记录"), h("span", {}, httpLabel(e)), e.signature_check ? h("span", { class: "chip" }, `签名 ${safeText(e.signature_check)}`) : null),
             ...(e.violations ?? []).map((v) => h("div", { class: `notice ${v.startsWith("error") ? "bad" : ""}` }, safeText(v))),
             e.emitted?.length ? h("details", {}, h("summary", {}, "模拟上游返回的工具调用"), jsonView(e.emitted)) : null,
             h("details", {}, h("summary", {}, "模拟上游收到的请求体（脱敏）"), jsonView(e.body)),

@@ -31,15 +31,26 @@ export async function send(target: Target, adapter: Adapter, body: Obj, opts: Se
   const rawPath = opts.path ? (opts.path.startsWith("+") ? basePath + opts.path.slice(1) : opts.path) : basePath;
   const url = joinUrl(target.base_url, rawPath.replace("{model}", encodeURIComponent(model)));
   const key = opts.invalidAuth ? INVALID_KEY : (target.api_key ?? "");
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-    accept: stream ? "text/event-stream" : "application/json",
-    ...(opts.noAuth ? {} : adapter.authHeaders(key, target)),
-    ...(target.headers ?? {}),
-    ...(opts.headers ?? {}),
+  const AUTH_HEADER_KEYS = new Set(["authorization", "x-api-key", "x-goog-api-key", "api-key"]);
+  const headerMap = new Map<string, [string, string]>();
+  const setHeader = (k: string, v: string) => {
+    const lower = k.toLowerCase();
+    if (v === "__delete__") headerMap.delete(lower);
+    else headerMap.set(lower, [k, v]);
   };
-  // 值为 "__delete__" 的头表示"不要发这个头"（测缺失 anthropic-version 之类）
-  for (const [k, v] of Object.entries(headers)) if (v === "__delete__") delete headers[k];
+  setHeader("content-type", "application/json");
+  setHeader("accept", stream ? "text/event-stream" : "application/json");
+  for (const [k, v] of Object.entries(adapter.authHeaders(key, target))) {
+    if (opts.noAuth && AUTH_HEADER_KEYS.has(k.toLowerCase())) continue;
+    setHeader(k, v);
+  }
+  for (const [k, v] of Object.entries(target.headers ?? {})) {
+    if ((opts.noAuth || opts.invalidAuth) && AUTH_HEADER_KEYS.has(k.toLowerCase())) continue;
+    setHeader(k, v);
+  }
+  for (const [k, v] of Object.entries(opts.headers ?? {})) setHeader(k, v);
+  const headers: Record<string, string> = {};
+  for (const [, [k, v]] of headerMap) headers[k] = v;
   // __stream 只是内部标记，不上线
   const wire: Obj = { ...body };
   delete wire.__stream;
@@ -56,7 +67,7 @@ export async function send(target: Target, adapter: Adapter, body: Obj, opts: Se
     const ttfb = performance.now() - t0;
     const respHeaders = redactHeaders(Object.fromEntries(res.headers.entries()));
     const ct = res.headers.get("content-type") ?? "";
-    if (stream && ct.includes("text/event-stream") && res.body) {
+    if (stream && res.status >= 200 && res.status < 300 && ct.toLowerCase().includes("text/event-stream") && res.body) {
       const parser = new SseParser(t0);
       const dec = new TextDecoder();
       const events: SseEvent[] = [];
@@ -118,11 +129,23 @@ export async function send(target: Target, adapter: Adapter, body: Obj, opts: Se
       }
     }
     const j = tryJson(raw);
+    // 部分反代流式返回错误 Content-Type（如 text/plain），但正文仍是 SSE 帧：照样解析事件以便暴露内部流式语法违规，同时保留错误头供 toIR 报错。
+    let recoveredEvents: SseEvent[] | undefined;
+    let recoveredMeta: { comments: string[]; noSpaceLines: number } | undefined;
+    if (stream && res.status >= 200 && res.status < 300 && !j.ok && /(?:^|\n)(?:event:\s*\S+\r?\n)?data:\s*/.test(raw)) {
+      const parser = new SseParser(t0);
+      const evs = [...parser.push(raw), ...parser.end()];
+      if (evs.length) {
+        recoveredEvents = evs;
+        recoveredMeta = parser.meta;
+      }
+    }
     return {
       ...base,
       status: res.status,
       headers: respHeaders,
       raw,
+      ...(recoveredEvents ? { events: recoveredEvents, sse_meta: recoveredMeta } : {}),
       json: j.ok ? j.value : undefined,
       latency_ms: performance.now() - t0,
       ttfb_ms: ttfb,
@@ -205,8 +228,16 @@ export function toIR(adapter: Adapter, ex: Exchange, streamRequested: boolean): 
   if (ex.events) {
     const ir = adapter.parseStream(ex.status, ex.events);
     if (ir.stream) {
-      const timing = computeStreamTiming(ex);
-      if (timing) ir.stream.timing = timing;
+      const ct = ex.headers["content-type"] ?? "";
+      const isSseCt = ct.toLowerCase().includes("text/event-stream");
+      if (streamRequested && ex.status >= 200 && ex.status < 300 && !isSseCt) {
+        ir.stream.violations.unshift(`stream requested but response content-type is "${ct}"`);
+      }
+      // 仅对真实按流逐块读取的 text/event-stream 计算分片时序；错误 Content-Type 下整包读完再补解析的事件时间戳均为 EOF，避免误报 STREAM_BUFFERED
+      if (isSseCt) {
+        const timing = computeStreamTiming(ex);
+        if (timing) ir.stream.timing = timing;
+      }
       if (ex.sse_meta?.comments.length) ir.stream.sse_comments = ex.sse_meta.comments;
       if (ex.sse_meta && ex.sse_meta.noSpaceLines > 0) {
         ir.stream.sse_no_space = ex.sse_meta.noSpaceLines;

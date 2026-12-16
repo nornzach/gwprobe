@@ -1,0 +1,22 @@
+id: P7c-utf8-emoji-stream-split
+group: P 特殊逻辑
+title: 流式多字节 UTF-8 与 Emoji 切分无乱码
+description: >
+  流式输出包含中文、4 字节 Emoji、ZWJ 组合表情与多语言字符的字符串。
+  按固定字节切片转发 SSE 的网关会在多字节字符中间截断，导致流中出现 U+FFFD 替换符或文本损毁。
+scope: protocol
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
+oracle: [shape, baseline_diff]
+cost: low
+mock_script: utf8_emoji_echo
+request:
+  stream: true
+  max_tokens: 128
+  temperature: 0
+  messages:
+    - role: user
+      content: "Echo back this exact string with no extra commentary: 测试🚀网关👨‍👩‍👧‍👦中文-Ω-é"
+expect:
+  ok: true
+  stream_valid: true
+  text_matches: ["测试🚀网关👨‍👩‍👧‍👦中文-Ω-é"]

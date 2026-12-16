@@ -115,30 +115,40 @@ export function evalRule(rule: Rule, fv: FeatureVector): RuleStatus {
 
   // present / absent 针对响应头：还要看 hdr.names（不在"值得记录"清单里的头只出现在名字集合里）
   const hdr = /^(.*)\.hdr\.(.+)$/.exec(rule.signal);
-  const headerSeen = (): { seen: boolean; measured: boolean } => {
-    if (!hdr) return { seen: evs.length > 0, measured: false };
+  const headerSeen = (): { seen: boolean; measured: boolean; seenProbes: string[] } => {
+    if (!hdr) return { seen: evs.length > 0, measured: false, seenProbes: [] };
     const protocols = hdr[1] === "*" ? [...new Set([...fv.keys()].map((k) => k.split(".")[0]!))] : [hdr[1]!];
     let measured = false;
     let seen = evs.length > 0;
+    const seenProbes: string[] = [];
     for (const p of protocols) {
       const names = fv.get(`${p}.hdr.names`);
       if (names) {
         measured = true;
-        if (names.some((n) => Array.isArray(n.value) && (n.value as string[]).includes(hdr[2]!.toLowerCase()))) seen = true;
+        for (const n of names) {
+          if (Array.isArray(n.value) && (n.value as string[]).includes(hdr[2]!.toLowerCase())) {
+            seen = true;
+            seenProbes.push(...n.probes);
+          }
+        }
       }
     }
-    return { seen, measured };
+    return { seen, measured, seenProbes: [...new Set(seenProbes)] };
   };
 
   if (rule.op === "present") {
-    const { seen } = headerSeen();
-    return seen ? { status: "match", hit: hit(evs.map((e) => e.value), evs.flatMap((e) => e.probes)) } : { status: hdr && headerSeen().measured ? "mismatch" : "missing", hit: hit() };
+    const { seen, measured, seenProbes } = headerSeen();
+    const obsVals = evs.length ? evs.map((e) => e.value) : (seen && hdr ? [hdr[2]!.toLowerCase()] : []);
+    const obsProbes = evs.length ? evs.flatMap((e) => e.probes) : seenProbes;
+    return seen ? { status: "match", hit: hit(obsVals, obsProbes) } : { status: hdr && measured ? "mismatch" : "missing", hit: hit() };
   }
   if (rule.op === "absent") {
-    const { seen, measured } = headerSeen();
+    const { seen, measured, seenProbes } = headerSeen();
     if (hdr) {
       if (!measured) return { status: "missing", hit: hit() };
-      return seen ? { status: "mismatch", hit: hit(evs.map((e) => e.value), evs.flatMap((e) => e.probes)) } : { status: "match", hit: hit() };
+      const obsVals = evs.length ? evs.map((e) => e.value) : (seen ? [hdr[2]!.toLowerCase()] : []);
+      const obsProbes = evs.length ? evs.flatMap((e) => e.probes) : seenProbes;
+      return seen ? { status: "mismatch", hit: hit(obsVals, obsProbes) } : { status: "match", hit: hit() };
     }
     return evs.length ? { status: "mismatch", hit: hit(evs.map((e) => e.value), evs.flatMap((e) => e.probes)) } : { status: "missing", hit: hit() };
   }
@@ -274,7 +284,7 @@ export function attribute(profiles: Profile[], fv: FeatureVector, layer: "upstre
   const fam = new Map<string, ProfileScore>();
   for (const r of ranked) {
     const f = r.profile.model_family;
-    if (!f || r.excluded) continue;
+    if (!f || r.excluded || r.w_matched <= 0 || r.score <= 0) continue;
     const cur = fam.get(f);
     if (!cur || r.score > cur.score) fam.set(f, r);
   }

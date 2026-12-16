@@ -118,7 +118,9 @@ export function errorIR(protocol: Protocol, status: number, body: unknown): Resp
 export function makeToolCall(id: unknown, name: unknown, raw: unknown, extra: Partial<ToolCallIR> = {}): ToolCallIR {
   let args: Obj | undefined;
   let valid = false;
-  if (typeof raw === "string") {
+  if (extra.custom) {
+    valid = typeof raw === "string";
+  } else if (typeof raw === "string") {
     const p = tryJson(raw);
     if (p.ok && isObj(p.value)) {
       args = p.value;
@@ -171,7 +173,7 @@ export function allowedNames(tc: unknown): string[] | undefined {
 /** 字符串或 {text} 数组的总长度 */
 export function charLen(v: unknown): number {
   if (typeof v === "string") return v.length;
-  if (Array.isArray(v)) return v.reduce((n, x) => n + (typeof x === "string" ? x.length : isObj(x) ? charLen(x.text ?? x.thinking ?? x.summary ?? "") : 0), 0);
+  if (Array.isArray(v)) return v.reduce((n, x) => n + (typeof x === "string" ? x.length : isObj(x) ? charLen(x.text ?? x.thinking ?? x.summary ?? x.data ?? "") : 0), 0);
   return 0;
 }
 
@@ -206,13 +208,15 @@ export function usageMetrics(protocol: Protocol, u: unknown): Metrics {
       reasoning: n(u.output_tokens_details?.reasoning_tokens),
     };
   if (protocol === "anthropic_messages") {
-    const read = n(u.cache_read_input_tokens) ?? 0;
+    const baseIn = n(u.input_tokens);
+    const read = n(u.cache_read_input_tokens);
     const cache_write_5m = n(u.cache_creation?.ephemeral_5m_input_tokens);
     const cache_write_1h = n(u.cache_creation?.ephemeral_1h_input_tokens);
-    const write = n(u.cache_creation_input_tokens) ?? (cache_write_5m ?? 0) + (cache_write_1h ?? 0);
+    const write = n(u.cache_creation_input_tokens) ?? (cache_write_5m !== undefined || cache_write_1h !== undefined ? (cache_write_5m ?? 0) + (cache_write_1h ?? 0) : undefined);
+    const hasIn = baseIn !== undefined || read !== undefined || write !== undefined;
     return {
       // Anthropic 的 input_tokens 不含缓存部分，这里统一成"总输入"
-      input: (n(u.input_tokens) ?? 0) + read + write,
+      input: hasIn ? (baseIn ?? 0) + (read ?? 0) + (write ?? 0) : undefined,
       output: n(u.output_tokens),
       cached: read,
       cache_write: write,
@@ -221,11 +225,13 @@ export function usageMetrics(protocol: Protocol, u: unknown): Metrics {
       reasoning: n(u.output_tokens_details?.thinking_tokens),
     };
   }
+  const candOut = n(u.candidatesTokenCount);
+  const thinkOut = n(u.thoughtsTokenCount);
   return {
     input: n(u.promptTokenCount),
-    output: (n(u.candidatesTokenCount) ?? 0) + (n(u.thoughtsTokenCount) ?? 0),
+    output: candOut !== undefined || thinkOut !== undefined ? (candOut ?? 0) + (thinkOut ?? 0) : undefined,
     cached: n(u.cachedContentTokenCount),
     tool_input: n(u.toolUsePromptTokenCount),
-    reasoning: n(u.thoughtsTokenCount),
+    reasoning: thinkOut,
   };
 }

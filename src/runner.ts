@@ -20,20 +20,27 @@ interface ScenarioResult {
 
 /** extra 整体替换了消息数组时，剧本标记会丢；这里把它补进 wire body 的最后一条用户文本里 */
 function injectMarkerIntoWire(body: Obj, marker: string): void {
-  const append = (content: unknown): unknown => {
+  const append = (content: unknown, isResponses: boolean): unknown => {
     if (typeof content === "string") return `${content}\n${marker}`;
     if (Array.isArray(content)) {
-      const i = content.map((b: Obj) => b?.type).lastIndexOf("text") >= 0 ? content.map((b: Obj) => b?.type).lastIndexOf("text") : content.map((b: Obj) => b?.type).lastIndexOf("input_text");
+      const types = content.map((b: Obj) => b?.type);
+      const i = types.lastIndexOf("text") >= 0 ? types.lastIndexOf("text") : types.lastIndexOf("input_text");
       if (i >= 0) content[i] = { ...content[i], text: `${content[i].text}\n${marker}` };
-      else content.push({ type: "text", text: marker });
+      else content.push({ type: isResponses ? "input_text" : "text", text: marker });
     }
     return content;
   };
-  const lists: Obj[][] = [body.messages, body.input].filter(Array.isArray) as Obj[][];
-  for (const list of lists) {
+  if (typeof body.input === "string") {
+    body.input = `${body.input}\n${marker}`;
+    return;
+  }
+  const lists: [Obj[], boolean][] = [];
+  if (Array.isArray(body.messages)) lists.push([body.messages, false]);
+  if (Array.isArray(body.input)) lists.push([body.input, true]);
+  for (const [list, isResponses] of lists) {
     for (let i = list.length - 1; i >= 0; i--) {
       if (list[i].role === "user") {
-        list[i] = { ...list[i], content: append(list[i].content) };
+        list[i] = { ...list[i], content: append(list[i].content, isResponses) };
         return;
       }
     }
@@ -70,7 +77,7 @@ async function runScenario(probe: Probe, target: Target, protocol: Protocol, mod
   for (const field of probe.omit?.[protocol] ?? []) delete body[field];
   if (target.upstream_mock && probe.mock_script && !JSON.stringify(body).includes(mockMarker(probe.mock_script, runId))) injectMarkerIntoWire(body, mockMarker(probe.mock_script, runId));
   const rawHeaders = probe.raw?.headers ? Object.fromEntries(Object.entries(probe.raw.headers).filter(([k, v]) => v !== "***" && !/^(host|content-length|connection|accept-encoding|x-stainless-|authorization|x-api-key)/i.test(k))) : undefined;
-  const sendOpts = { invalidAuth: probe.auth === "invalid", headers: { ...(rawHeaders ?? {}), ...(probe.headers?.[protocol] ?? {}) }, path: probe.path?.[protocol] ?? (probe.raw?.path ? `+${probe.raw.path.includes("?") ? "?" + probe.raw.path.split("?")[1] : ""}` : undefined), signal };
+  const sendOpts = { invalidAuth: probe.auth === "invalid", noAuth: probe.auth === "none", headers: { ...(rawHeaders ?? {}), ...(probe.headers?.[protocol] ?? {}) }, path: probe.path?.[protocol] ?? (probe.raw?.path ? `+${probe.raw.path.includes("?") ? "?" + probe.raw.path.split("?")[1] : ""}` : undefined), signal };
 
   const turns: Turn[] = [];
   const sent: Obj[] = [];
@@ -161,7 +168,7 @@ async function runHttp(probe: Probe, target: Target, protocol: Protocol, model: 
     path: h.path.replace("{model}", encodeURIComponent(model)),
     headers: { ...(h.headers ?? {}), ...(probe.headers?.[protocol] ?? {}) },
     noBody: !h.body || method === "GET" || method === "DELETE" || method === "OPTIONS",
-    noAuth: h.no_auth,
+    noAuth: h.no_auth || probe.auth === "none",
     invalidAuth: probe.auth === "invalid",
     signal,
   });
@@ -202,6 +209,7 @@ async function runLimit(probe: Probe, target: Target, protocol: Protocol, model:
   const vname = spec.var ?? "n";
   let ok: { n: number; sc: ScenarioResult } | undefined;
   let bad: { n: number; sc: ScenarioResult } | undefined;
+  let crash: { n: number; sc: ScenarioResult } | undefined;
   const limit = await searchLimit(spec, async (n) => {
     const concrete = materialize(probe, { [vname]: n });
     let sc = await runScenario(concrete, target, protocol, model, runId, false, signal);
@@ -218,10 +226,12 @@ async function runLimit(probe: Probe, target: Target, protocol: Protocol, model:
       if (!ok || n > ok.n) ok = { n, sc };
     } else if (rejectStatuses.includes(t.ir.status)) {
       if (!bad || n < bad.n) bad = { n, sc };
+    } else if (t.ir.status >= 500 && t.ir.status <= 599) {
+      if (!crash || n < crash.n) crash = { n, sc };
     }
     return { status: t.ir.status, ok: t.ir.ok, message };
   }, signal);
-  const pick = [ok, bad].filter((x): x is { n: number; sc: ScenarioResult } => !!x);
+  const pick = [ok, bad ?? crash].filter((x): x is { n: number; sc: ScenarioResult } => !!x);
   // 证据里的请求体也可能很大（几千个工具、噪声图）：只留占位，复现靠探针本身
   const turns = pick.map((x) => {
     const t = x.sc.turns.at(-1)!;
@@ -259,6 +269,7 @@ export async function runProbe(probe: Probe, target: Target, protocol: Protocol,
       run.sent_bodies = r.sent;
     } else {
       const r = await withLimitLock(target.name, () => runLimit(probe, target, protocol, run.model!, run.run_id, signal));
+      if (signal?.aborted) return { ...run, skipped: "cancelled" };
       run.turns = r.turns;
       run.sent_bodies = r.sent;
       run.limit = r.limit;

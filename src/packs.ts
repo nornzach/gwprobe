@@ -9,7 +9,7 @@
 //
 // 新模型代际出了新能力 = 在对应厂商的包里加几个 YAML；只有 YAML 表达不了的新"形态"才需要 plugin.mjs。
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 import { registerGenerator } from "./gen.ts";
@@ -41,7 +41,7 @@ export interface PluginApi {
 const isDir = (p: string) => existsSync(p) && statSync(p).isDirectory();
 
 export function packRoots(extra: string[] = []): string[] {
-  const env = (process.env.GWPROBE_PACKS ?? "").split(":").filter(Boolean);
+  const env = (process.env.GWPROBE_PACKS ?? "").split(delimiter).filter(Boolean);
   return [...new Set(["packs", ...env, ...extra])];
 }
 

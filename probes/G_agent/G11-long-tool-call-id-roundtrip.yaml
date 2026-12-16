@@ -1,0 +1,56 @@
+id: G11-long-tool-call-id-roundtrip
+group: G 多轮 Agent
+title: 边界长度（40 字符）tool_call_id 历史回放
+description: >
+  使用恰为 OpenAI 上限（40 字符）的 tool_call_id 构造工具调用与结果历史并继续对话。
+  若网关改写、截断或加前缀后超长，会引发 400 拒绝或 tool_call_id 失配。
+scope: edge
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
+oracle: [shape, baseline_diff]
+cost: low
+mock_script: text_only
+request:
+  max_tokens: 100
+  messages:
+    - role: user
+      content: "placeholder"
+  tools:
+    - name: get_weather
+      description: Get the current weather for a city.
+      parameters:
+        type: object
+        properties:
+          city: { type: string }
+        required: [city]
+        additionalProperties: false
+extra:
+  openai_chat:
+    messages:
+      - { role: user, content: "What is the weather in Berlin?" }
+      - role: assistant
+        content: null
+        tool_calls:
+          - { id: call_gwprobe_0123456789abcdef0123456789a, type: function, function: { name: get_weather, arguments: "{\"city\":\"Berlin\"}" } }
+      - { role: tool, tool_call_id: call_gwprobe_0123456789abcdef0123456789a, content: "{\"temperature_c\":15,\"condition\":\"windy\"}" }
+      - { role: user, content: "Summarize the result briefly." }
+  anthropic_messages:
+    messages:
+      - { role: user, content: "What is the weather in Berlin?" }
+      - role: assistant
+        content: [{ type: tool_use, id: toolu_gwprobe_0123456789abcdef0123456789, name: get_weather, input: { city: Berlin } }]
+      - role: user
+        content:
+          - { type: tool_result, tool_use_id: toolu_gwprobe_0123456789abcdef0123456789, content: "{\"temperature_c\":15,\"condition\":\"windy\"}" }
+          - { type: text, text: "Summarize the result briefly." }
+  openai_responses:
+    input:
+      - { role: user, content: "What is the weather in Berlin?" }
+      - { type: function_call, call_id: call_gwprobe_0123456789abcdef0123456789a, name: get_weather, arguments: "{\"city\":\"Berlin\"}" }
+      - { type: function_call_output, call_id: call_gwprobe_0123456789abcdef0123456789a, output: "{\"temperature_c\":15,\"condition\":\"windy\"}" }
+      - { role: user, content: "Summarize the result briefly." }
+  gemini_generate:
+    contents:
+      - { role: user, parts: [{ text: "What is the weather in Berlin?" }] }
+      - { role: model, parts: [{ functionCall: { id: call_gwprobe_0123456789abcdef0123456789a, name: get_weather, args: { city: Berlin } } }] }
+      - { role: user, parts: [{ functionResponse: { id: call_gwprobe_0123456789abcdef0123456789a, name: get_weather, response: { temperature_c: 15, condition: windy } } }] }
+expect: { ok: true }

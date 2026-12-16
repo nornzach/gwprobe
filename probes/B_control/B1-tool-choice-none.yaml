@@ -4,7 +4,7 @@ title: tool_choice none 带 tools
 description: >
   带着工具但禁止调用。期望无工具调用。vLLM 类后端可能把原始 <tool_call> 漏进 content；
   有的网关用"删掉 tools"实现 none（mock 模式下记为 S4）。
-protocols: [openai_chat, anthropic_messages, openai_responses]
+protocols: [openai_chat, anthropic_messages, openai_responses, gemini_generate]
 oracle: [shape, baseline_diff]
 cost: low
 mock_script: single_tool_call

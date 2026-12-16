@@ -1,0 +1,76 @@
+id: K-GM1-replay
+group: K Agent 接入
+title: Gemini CLI：完整请求形状回放（流式工具循环 + thinkingConfig）
+description: >
+  按 Google Gemini CLI（@google/gemini-cli）实际请求复刻：POST :streamGenerateContent?alt=sse、
+  systemInstruction、thinkingConfig（thinkingLevel + includeThoughts）、多工具声明（read_file / replace /
+  run_shell_command / glob / grep），并执行一轮 read_file 工具调用与 thoughtSignature 原样回放。
+protocols: [gemini_generate]
+oracle: [shape, baseline_diff]
+cost: low
+mock_script: read_then_answer
+request:
+  max_tokens: 4096
+  stream: true
+  system: "You are Gemini CLI, an interactive coding agent. When asked about a file, call read_file before answering. Be concise."
+  reasoning: { mode: on, effort: medium }
+  messages:
+    - role: user
+      content: "What port does the server in config.json listen on? Call read_file on /repo/config.json first."
+  tools:
+    - name: read_file
+      description: Read the contents of a file from disk.
+      parameters:
+        type: object
+        properties:
+          file_path: { type: string }
+        required: [file_path]
+        additionalProperties: false
+    - name: replace
+      description: Replace text inside a file.
+      parameters:
+        type: object
+        properties:
+          file_path: { type: string }
+          old_string: { type: string }
+          new_string: { type: string }
+        required: [file_path, old_string, new_string]
+        additionalProperties: false
+    - name: run_shell_command
+      description: Run a shell command in the workspace.
+      parameters:
+        type: object
+        properties:
+          command: { type: string }
+        required: [command]
+        additionalProperties: false
+    - name: glob
+      description: Find files matching a glob pattern.
+      parameters:
+        type: object
+        properties:
+          pattern: { type: string }
+        required: [pattern]
+        additionalProperties: false
+    - name: grep
+      description: Search file contents by regex.
+      parameters:
+        type: object
+        properties:
+          pattern: { type: string }
+        required: [pattern]
+        additionalProperties: false
+agent:
+  max_turns: 5
+  sim:
+    read_file:
+      builtin: read_file
+      data:
+        files:
+          config.json: '{"server": {"host": "0.0.0.0", "port": 8080}, "debug": false}'
+          /repo/config.json: '{"server": {"host": "0.0.0.0", "port": 8080}, "debug": false}'
+expect:
+  ok: true
+  agent_done: true
+  called_tools: [read_file]
+  text_matches: ["8080"]

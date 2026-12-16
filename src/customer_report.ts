@@ -1,5 +1,6 @@
 import type { ReportData } from "./report.ts";
-import { ACCESS_LABEL, accessEvidence, buildAgentReadiness, buildEvidenceBreakdown, buildTargetStats, clusterFindings, replayAgent, type EvidenceBreakdown, type TargetColumnStats } from "./insights.ts";
+import type { ActualCostSummary, RouteActualCost } from "./cost.ts";
+import { ACCESS_LABEL, accessEvidence, buildAgentReadiness, buildAuditLedger, buildEvidenceBreakdown, buildTargetStats, clusterFindings, replayAgent, type EvidenceBreakdown, type TargetColumnStats } from "./insights.ts";
 import { probeLayer, type ProbeLayer } from "./probe_policy.ts";
 import { assessProbe, effectiveFindings, reviewProbe, type Assessment, type ProbeReview } from "./probe_assessment.ts";
 import { buildCaseEntry, caseLabel, type CaseEntry } from "./casebook.ts";
@@ -50,6 +51,7 @@ export interface CustomerRoute {
   source: string;
   structures: WireRow[];
   capabilities: CapabilityConclusion[];
+  cost?: RouteActualCost;
   metrics?: {
     executed: number; skipped: number; generated: number; fixtureIssues: number;
     passed: number; expectedRejections: number; passInterval?: [number, number];
@@ -95,6 +97,7 @@ export interface CustomerReport {
   casebook: CaseEntry[];
   clusters?: CustomerCluster[];
   evidence: EvidenceBreakdown;
+  cost?: ActualCostSummary;
   period?: { start: number; end: number };
   agents: CustomerAgent[];
   severity: { code: string; meaning: string }[];
@@ -118,7 +121,7 @@ const CLUSTER_LABELS: Record<Finding["label"], string> = {
   REQUEST_REWRITE: "请求改写",
   RESPONSE_REWRITE: "响应改写",
   UPSTREAM_INVALID: "上游校验",
-  SIGNATURE_FORGED: "签名校验",
+  SIGNATURE_FORGED: "签名被改写",
   LIMIT_DIFF: "实测边界差异",
   INCONCLUSIVE: "证据不足",
 };
@@ -137,6 +140,8 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
   const runsByRoute = Map.groupBy(data.runs ?? [], (run) => `${run.target}/${run.protocol}`);
   const evidence = Map.groupBy(data.findings ?? [], (f) => `${f.target}/${f.protocol}/${f.probe_id}`);
   const statsByRoute = new Map(stats.map((s) => [s.key, s]));
+  const cost = buildAuditLedger(data).cost;
+  const costByRoute = new Map((cost?.routes ?? []).map((r) => [`${r.target}/${r.protocol}`, r]));
   const targets = [...new Set([...(data.targets ?? []), ...stats.map((s) => s.target)])];
   const routes: CustomerRoute[] = [];
   const casebook: CaseEntry[] = [];
@@ -247,6 +252,7 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
         source: wire.source, endpoint: wire.endpoint, addresses: [...endpoints].sort((a, b) => b[1] - a[1]).map(([path]) => path),
         access: ACCESS_LABEL[stat?.access ?? "untested"], evidence: stat ? accessEvidence(stat) : "本次没有该协议的请求记录。",
         structures: wire.rows, capabilities, cases,
+        ...(costByRoute.get(key) ? { cost: costByRoute.get(key) } : {}),
         metrics: stat && {
           executed: stat.executed, skipped: stat.skipped, generated: stat.generated, fixtureIssues,
           passed: stat.passed, expectedRejections: stat.rejected_ok, passInterval: stat.scored_runs ? stat.pass_rate_ci : undefined,
@@ -275,7 +281,7 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
         if (gates.length) reasons.push(`必过门禁未通过（${gates.join("、")}）`);
         if (stat.core_scored_runs >= 4 && stat.core_pass_rate < 0.5) reasons.push(`核心可判定通过率仅 ${(stat.core_pass_rate * 100).toFixed(1)}%`);
         if (stat.core_verifiable >= 4 && stat.core_coverage_rate < 0.5 && stat.core_rejected / stat.core_verifiable >= 0.3) reasons.push(`核心完成度仅 ${(stat.core_coverage_rate * 100).toFixed(1)}%（${stat.core_rejected} 项核心功能被拒）`);
-        notes.push(`${wire.name} 虽然收到了生成响应，但评级为「核心能力受限」：${reasons.join("，") || "关键能力受限"}。`);
+        notes.push(`${wire.name} 虽然收到了生成响应，但评级为「能力受限」：${reasons.join("，") || "关键能力受限"}。`);
       }
       const coreFeatureSet = new Set(casebook.filter((c) => c.target === target && c.protocol === protocol && (c.layer ?? "core") === "core").map((c) => c.feature));
       const usageResults = capabilities.filter((c) => c.state === "difference" && c.feature === "流末尾的 token 用量");
@@ -308,7 +314,7 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
   }
   for (const read of buildAgentReadiness(data, stats)) {
     const totalAgentProbes = read.tested_probes + read.variant_probes;
-    if (read.agent === "Cursor / Cline" && totalAgentProbes === 0) continue;
+    if ((read.agent === "Cursor / Cline" || read.agent === "Gemini CLI") && totalAgentProbes === 0) continue;
     const rejected = read.rejected_replays;
     const observed = read.generated_replays;
     const blocked = read.status === "blocked";
@@ -317,6 +323,7 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
     else if (rejected) result = "部分回放请求被拒";
     else if (totalAgentProbes && read.status === "degraded") result = "回放有差异";
     else if (observed && read.status === "ready") result = "回放取得生成响应";
+    else if (observed && read.tested_probes > 0) result = "回放取得响应（部分未证实）";
     else if (read.variant_probes > 0) result = "仅记录扩展特性探测";
     const item = replayEvidence.get(`${read.target}/${read.agent}`);
     const example = item ? `${item.feature}。${item.actual}` : read.top_blockers[0];
@@ -357,11 +364,11 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
   if (!summary.length) summary.push("本次报告没有可判定的协议运行记录。");
   const limitations = [
     data.baseline ? "本次配置了对照基线。基线差异仅适用于取得可比结果的用例。" : "本次使用网关的请求和响应进行判断。要定位到网关的转发环节，需要增加匹配的直连对照或上游收件记录。",
-    "原生接口定义字段的结构。托管工具、测试版功能和模型特性各有模型、部署及账户权限条件，请按实际需要的功能验收。",
-    "用例按目标、协议和探针计数。同一用例可能有多条往返，也可能匹配多条结构规则。严重度按已复核的发现计数。",
+    "结构核对只覆盖原生接口定义的字段。托管工具、测试版功能和模型特性各有模型、部署及账户权限条件，请按实际需要的功能验收。",
+    "用例按目标、协议与探针计数；严重度按已复核的发现计数。",
   ];
   if (casebook.some((c) => c.layer === "edge" || c.layer === "platform" || c.layer === "auto")) {
-    limitations.push("边缘特性与严格校验（Schema 矩阵、超界参数宽进校验、扩展枚举探测等）、1P 平台托管特性及自动字段探测与核心协议兼容分层统计，单独展示而不拉低核心兼容评级。");
+    limitations.push("边缘/平台/自动探测单独统计，不影响核心评级。");
   }
   const setupCount = casebook.filter((c) => c.verdict === "setup").length;
   if (setupCount > 0) {
@@ -371,5 +378,5 @@ export function buildCustomerReport(data: ReportData, stats: TargetColumnStats[]
   if (data.runs.some((r) => r.mock?.length)) limitations.push("有些用例使用了模拟上游，说明中的上游日志用于检查转发过程。");
   const start = Date.parse(data.started), end = Date.parse(data.finished);
   const period = Number.isFinite(start) && Number.isFinite(end) && end >= start ? { start, end } : undefined;
-  return { summary, routes, casebook, clusters, agents, evidence: buildEvidenceBreakdown(data), period, severity: CUSTOMER_SEVERITY, limitations };
+  return { summary, routes, casebook, clusters, agents, evidence: buildEvidenceBreakdown(data), ...(cost && cost.priced_routes > 0 ? { cost } : {}), period, severity: CUSTOMER_SEVERITY, limitations };
 }

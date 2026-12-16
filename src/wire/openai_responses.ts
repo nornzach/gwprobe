@@ -121,12 +121,13 @@ export function inspectResponsesStream(events: readonly unknown[], ctx: StreamCo
     if (error) failed = true;
     if (errorsOnly && !error && !failedResponse) continue;
     if (error) {
-      if (type === "error" || eventName === "error") {
+      if (type === "error" || eventName === "error" || (isObj(value) && value.error != null)) {
         if (isObj(value)) {
+          const errSrc = isObj(value.error) ? value.error : value;
           field(emit, responses.streamError, "data.type", type, errorType);
-          field(emit, responses.streamError, "data.message", value.message, text);
-          field(emit, responses.streamError, "data.code", value.code, textOrNull);
-          field(emit, responses.streamError, "data.param", value.param, textOrNull);
+          field(emit, responses.streamError, "data.message", errSrc.message, text);
+          field(emit, responses.streamError, "data.code", errSrc.code, textOrNull);
+          field(emit, responses.streamError, "data.param", errSrc.param, textOrNull);
           field(emit, responses.streamError, "data.sequence_number", value.sequence_number, int);
         } else field(emit, responses.streamError, "data", value, object);
       }

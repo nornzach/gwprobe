@@ -281,19 +281,14 @@ export function enrichFeatures(fv: FeatureVector): FeatureVector {
 export function collectFeatures(runs: ProbeRun[]): FeatureVector {
   const out: FeatureVector = new Map();
   // 按协议索引 anchor.tok.<k>（支持不带协议前缀的通用探针信号，在收集时展开到分协议信号）
-  const perProtoTok = new Map<string, { value: number; probes: string[] }>();
   for (const r of runs) {
     for (const s of r.signals ?? []) {
       pushEvidence(out, s.id, s.value, [s.probe_id]);
       const tm = /^anchor\.tok\.([a-z0-9_-]+)$/.exec(s.id);
       if (tm && typeof s.value === "number") {
-        perProtoTok.set(`${r.protocol}:${tm[1]}`, { value: s.value, probes: [s.probe_id] });
+        pushEvidence(out, `anchor.tok.${r.protocol}.${tm[1]}`, s.value, [s.probe_id]);
       }
     }
-  }
-  for (const [pk, v] of perProtoTok) {
-    const [proto, name] = pk.split(":");
-    pushEvidence(out, `anchor.tok.${proto}.${name}`, v.value, v.probes);
   }
   return enrichFeatures(out);
 }

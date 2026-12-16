@@ -126,7 +126,7 @@ function auxiliary(probe: Probe | undefined, run: ProbeRun, ex: Obj, url: URL | 
 
 function expectsError(probe: Probe | undefined, protocol: Protocol, turn: number, last: boolean): boolean {
   if (!probe) return false;
-  if (probe.auth === "invalid" || probe.capability === "identity.error_wording" ||
+  if (probe.auth === "invalid" || probe.auth === "none" || probe.capability === "identity.error_wording" ||
     Array.isArray(probe.capability) && probe.capability.includes("identity.error_wording")) return true;
   const expected = { ...(turn === 1 ? probe.expect_first : {}), ...probe.expect_each, ...(last ? { ...probe.expect, ...probe.expect_by_protocol?.[protocol] } : {}) };
   return expected.ok === false || expected.ok !== true && (probe.oracle?.includes("should_fail") || !!expected.stream_error ||

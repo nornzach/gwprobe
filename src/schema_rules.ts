@@ -26,7 +26,7 @@ export function walkSchema(node: unknown, path: string, visit: (n: Obj, p: strin
 const isObjectNode = (n: Obj) =>
   n.type === "object" || (Array.isArray(n.type) && n.type.includes("object")) || isObj(n.properties);
 
-const OPENAI_UNSUPPORTED = ["allOf", "not", "if", "then", "else", "dependentRequired", "dependentSchemas"];
+const OPENAI_UNSUPPORTED = ["allOf", "oneOf", "not", "if", "then", "else", "dependentRequired", "dependentSchemas"];
 
 /** OpenAI Structured Outputs / strict function calling */
 export function checkOpenAIStrict(schema: unknown): Violation[] {
@@ -43,6 +43,10 @@ export function checkOpenAIStrict(schema: unknown): Violation[] {
       const missing = props.filter((k) => !req.includes(k));
       if (missing.length) {
         out.push({ level: "error", msg: `${p}: every property must be in required (missing: ${missing.join(", ")})` });
+      }
+      const extraReq = req.filter((k): k is string => typeof k === "string" && !props.includes(k));
+      if (extraReq.length) {
+        out.push({ level: "error", msg: `${p}: required contains keys not in properties (${extraReq.join(", ")})` });
       }
     }
     for (const kw of OPENAI_UNSUPPORTED) {

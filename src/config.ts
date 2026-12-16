@@ -1,8 +1,9 @@
 // 探针与目标的加载。探针是声明式 YAML：新增一个差异点只需加一个文件。
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { parse, stringify } from "yaml";
 import { type Cost, type Obj, type OracleKind, PROTOCOLS, type Probe, type Protocol, type SemanticTool, type Target } from "./types.ts";
+import { sanitizeTargetPricing } from "./cost.ts";
 import { hasGen, resolveGens } from "./gen.ts";
 import { clone, deepMerge, isObj, subst } from "./util.ts";
 
@@ -98,8 +99,8 @@ export function loadProbes(dir: string, packs: { name: string; probesDir?: strin
   const probes = loadProbeDir(dir, toolsets, seen);
   for (const pk of packs) {
     if (!pk.probesDir) continue;
-    Object.assign(toolsets, loadToolsets(pk.probesDir));
-    probes.push(...loadProbeDir(pk.probesDir, toolsets, seen, pk.name));
+    const packToolsets = { ...toolsets, ...loadToolsets(pk.probesDir) };
+    probes.push(...loadProbeDir(pk.probesDir, packToolsets, seen, pk.name));
   }
   return probes.sort((a, b) => a.id.localeCompare(b.id));
 }
@@ -113,17 +114,21 @@ export function readTargetsRaw(file: string): Record<string, any> {
 
 export function writeTargetsRaw(file: string, targets: Record<string, any>): void {
   const header = "# 由 gwprobe 控制台维护。key 不写在这里，放在 .env（通过 api_key_env 引用）。\n";
-  writeFileSync(file, header + stringify({ targets }));
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, header + stringify({ targets }), { mode: 0o600 });
 }
 
 /** 在 .env 中设置（或替换）一个变量，并同步到当前进程 */
 export function setEnvVar(file: string, name: string, value: string): void {
   if (!/^[A-Z_][A-Z0-9_]*$/.test(name)) throw new Error(`invalid env var name ${name}`);
   if (/[\r\n]/.test(value)) throw new Error("value must be a single line");
+  mkdirSync(dirname(file), { recursive: true });
+  const encoded = /[#\s"']/.test(value) ? JSON.stringify(value) : value;
   const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n") : [];
-  const i = lines.findIndex((l) => l.startsWith(`${name}=`));
-  if (i >= 0) lines[i] = `${name}=${value}`;
-  else lines.splice(lines.length && lines.at(-1) === "" ? lines.length - 1 : lines.length, 0, `${name}=${value}`);
+  const matcher = new RegExp(`^\\s*(?:export\\s+)?${name}=`);
+  const i = lines.findIndex((l) => matcher.test(l));
+  if (i >= 0) lines[i] = `${name}=${encoded}`;
+  else lines.splice(lines.length && lines.at(-1) === "" ? lines.length - 1 : lines.length, 0, `${name}=${encoded}`);
   writeFileSync(file, lines.join("\n").replace(/\n*$/, "\n"), { mode: 0o600 });
   process.env[name] = value;
 }
@@ -131,6 +136,7 @@ export function setEnvVar(file: string, name: string, value: string): void {
 export function loadTargets(file: string, warn = true): Record<string, Target> {
   if (!existsSync(file)) return {};
   const raw = parse(readFileSync(file, "utf8"));
+  if (raw == null) return {};
   if (!isObj(raw) || !isObj(raw.targets)) throw new Error(`${file}: expected a top-level "targets" mapping`);
   const out: Record<string, Target> = {};
   for (const [name, t] of Object.entries(raw.targets)) {
@@ -139,12 +145,14 @@ export function loadTargets(file: string, warn = true): Record<string, Target> {
     if (!api_key && warn) {
       console.error(`warning: target ${name} has no api key (${t.api_key_env ? `env ${t.api_key_env} is empty` : "set api_key or api_key_env"})`);
     }
+    const pricing = sanitizeTargetPricing(t.pricing);
     out[name] = {
       name,
       base_url: t.base_url,
       api_key,
       protocols: t.protocols ?? Object.keys(t.models ?? {}),
       models: t.models ?? {},
+      ...(pricing ? { pricing } : {}),
       headers: t.headers,
       paths: t.paths,
       anthropic_version: t.anthropic_version,

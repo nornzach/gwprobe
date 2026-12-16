@@ -30,7 +30,7 @@ function renderTools(tools: SemanticTool[]): any[] {
 
 function parseChoice(ch: Obj, fallbackIndex: number): CandidateIR {
   const msg = ch.message ?? {};
-  const reasoning_field = REASONING_FIELDS.find((f) => msg[f] != null);
+  const reasoning_field = REASONING_FIELDS.find((f) => charLen(msg[f]) > 0) ?? REASONING_FIELDS.find((f) => msg[f] != null);
   const reasoning_chars = reasoning_field ? charLen(msg[reasoning_field]) : 0;
   const tool_calls = (Array.isArray(msg.tool_calls) && msg.tool_calls.length
     ? msg.tool_calls
@@ -186,12 +186,18 @@ export const openaiChat: Adapter = {
           const audio = message.audio ??= {};
           for (const [key, value] of Object.entries(d.audio)) {
             if ((key === "data" || key === "transcript") && typeof value === "string") audio[key] = (audio[key] ?? "") + value;
-            else audio[key] = value;
+            else if (value !== null && value !== undefined) audio[key] = value;
           }
         }
         if (typeof d.content === "string" && d.content.length) {
           message.content = (message.content ?? "") + d.content;
           toks.push("T");
+        } else if (Array.isArray(d.content)) {
+          const piece = textOf(d.content);
+          if (piece) {
+            message.content = (message.content ?? "") + piece;
+            toks.push("T");
+          }
         }
         for (const f of REASONING_FIELDS) {
           if (typeof d[f] === "string") message[f] = (message[f] ?? "") + d[f];
@@ -202,8 +208,6 @@ export const openaiChat: Adapter = {
               const prev = reasoningDetails.at(-1);
               if (
                 prev &&
-                typeof item.text === "string" &&
-                typeof prev.text === "string" &&
                 prev.type === item.type &&
                 prev.id === item.id &&
                 prev.index === item.index &&
@@ -212,10 +216,10 @@ export const openaiChat: Adapter = {
                 !prev.signature &&
                 !prev.data
               ) {
-                prev.text += item.text;
-              } else {
-                reasoningDetails.push(clone(item));
+                if (typeof item.text === "string" && typeof prev.text === "string") { prev.text += item.text; continue; }
+                if (typeof item.summary === "string" && typeof prev.summary === "string") { prev.summary += item.summary; continue; }
               }
+              reasoningDetails.push(clone(item));
             }
             if (message.content) w.push("reasoning delta arrived after answer text");
             toks.push("Th");
@@ -242,8 +246,9 @@ export const openaiChat: Adapter = {
             const name = tc.function?.name ?? tc.custom?.name;
             if (name && cur.name && name !== cur.name) v.push(`tool_call[${tc.index}] name changed mid-stream`);
           }
-          cur.id ??= tc.id;
-          cur.name ??= tc.function?.name ?? tc.custom?.name;
+          if (tc.id && !cur.id) cur.id = tc.id;
+          const tcName = tc.function?.name ?? tc.custom?.name;
+          if (tcName && !cur.name) cur.name = tcName;
           cur.sig ??= tc.extra_content?.google?.thought_signature;
           const a = cur.custom ? tc.custom?.input : tc.function?.arguments;
           if (typeof a === "string") {
@@ -258,9 +263,9 @@ export const openaiChat: Adapter = {
             state.legacyFn = { args: "" };
             toks.push("Sfc");
           }
-          if (typeof d.function_call.name === "string") {
+          if (typeof d.function_call.name === "string" && d.function_call.name) {
             if (state.legacyFn.name && state.legacyFn.name !== d.function_call.name) v.push("function_call name changed mid-stream");
-            state.legacyFn.name ??= d.function_call.name;
+            if (!state.legacyFn.name) state.legacyFn.name = d.function_call.name;
           }
           if (typeof d.function_call.arguments === "string") {
             if (d.function_call.arguments.length) toks.push("Afc");
@@ -311,6 +316,7 @@ export const openaiChat: Adapter = {
     switch (opts.reasoning_replay ?? "real") {
       case "real":
         if (msg.reasoning_content) m.reasoning_content = msg.reasoning_content;
+        if (typeof msg.reasoning === "string" && msg.reasoning) m.reasoning = msg.reasoning;
         if (Array.isArray(msg.reasoning_details) && msg.reasoning_details.length) m.reasoning_details = clone(msg.reasoning_details);
         break;
       case "empty":
@@ -327,13 +333,13 @@ export const openaiChat: Adapter = {
       for (const rd of m.reasoning_details) {
         if (!isObj(rd)) continue;
         if (typeof rd.signature === "string" && rd.signature) {
-          if (opts.mutate === "tamper_signature") rd.signature = flipLastChar(rd.signature);
-          else if (opts.mutate === "drop_signature") delete rd.signature;
-          applied = true;
+          if (opts.mutate === "tamper_signature") { rd.signature = flipLastChar(rd.signature); applied = true; }
+          else if (opts.mutate === "drop_signature") { delete rd.signature; applied = true; }
+          else if (opts.mutate === "empty_signature") { rd.signature = ""; applied = true; }
         } else if (typeof rd.data === "string" && rd.data) {
-          if (opts.mutate === "tamper_signature") rd.data = flipLastChar(rd.data);
-          else if (opts.mutate === "drop_signature") delete rd.data;
-          applied = true;
+          if (opts.mutate === "tamper_signature") { rd.data = flipLastChar(rd.data); applied = true; }
+          else if (opts.mutate === "drop_signature") { delete rd.data; applied = true; }
+          else if (opts.mutate === "empty_signature") { rd.data = ""; applied = true; }
         }
       }
     }
@@ -343,9 +349,9 @@ export const openaiChat: Adapter = {
       for (const tc of m.tool_calls) {
         const g = tc.extra_content?.google;
         if (!g?.thought_signature) continue;
-        if (opts.mutate === "tamper_signature") g.thought_signature = flipLastChar(g.thought_signature);
-        if (opts.mutate === "drop_signature") delete tc.extra_content;
-        applied = !!opts.mutate;
+        if (opts.mutate === "tamper_signature") { g.thought_signature = flipLastChar(g.thought_signature); applied = true; }
+        else if (opts.mutate === "drop_signature") { delete tc.extra_content; applied = true; }
+        else if (opts.mutate === "empty_signature") { g.thought_signature = ""; applied = true; }
       }
     } else if (isObj(msg.function_call)) {
       m.function_call = clone(msg.function_call);
@@ -370,6 +376,8 @@ export const openaiChat: Adapter = {
     const msg: Obj = (choices.find((c) => c.index === 0) ?? choices[0])?.message ?? {};
     const m: Obj = { role: "assistant", content: msg.content ?? "" };
     if (msg.reasoning_content) m.reasoning_content = msg.reasoning_content;
+    if (typeof msg.reasoning === "string" && msg.reasoning) m.reasoning = msg.reasoning;
+    if (Array.isArray(msg.reasoning_details) && msg.reasoning_details.length) m.reasoning_details = clone(msg.reasoning_details);
     body.messages = [...(body.messages ?? []), m, { role: "user", content: text }];
     return body;
   },

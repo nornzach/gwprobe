@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // gwprobe 命令行：run / baseline / mock / selfcheck / ui / list
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { capabilityCoverage, loadCapabilities, lint } from "./capabilities.ts";
 import { costAllowed, loadProbes, loadTargets } from "./config.ts";
 import { startMock } from "./mock/server.ts";
-import { accessEvidence, buildTargetStats, confirmedFindings, evaluateFailGate } from "./insights.ts";
+import { formatMTokens, formatUsd } from "./cost.ts";
+import { accessEvidence, buildAuditLedger, buildTargetStats, confirmedFindings, evaluateFailGate } from "./insights.ts";
 import { diffReports, loadReportInput, renderDiffMarkdown } from "./diff.ts";
 import { type ReportData, worstSeverity, writeReport, writeReportViews } from "./report.ts";
 import { runSelfcheck, runSuite, type SuiteEvent } from "./suite.ts";
@@ -103,7 +104,7 @@ const { positionals, values } = parseArgs({
 });
 
 // 包：自动发现；插件在探针加载之前执行（它们可能注册 $gen 生成器）
-const PACKS = filterPacks(discoverPacks(packRoots(values["packs-dir"] ? values["packs-dir"].split(":") : [])), values.packs, values["no-packs"]);
+const PACKS = filterPacks(discoverPacks(packRoots(values["packs-dir"] ? values["packs-dir"].split(delimiter) : [])), values.packs, values["no-packs"]);
 await loadPlugins(PACKS);
 const profileDirs = () => [values.profiles!, ...PACKS.map((p) => p.profilesDir).filter((x): x is string => !!x)];
 const capabilityDirs = () => ["capabilities", ...PACKS.map((p) => p.capabilitiesDir).filter((x): x is string => !!x)];
@@ -112,21 +113,37 @@ const cmd = positionals[0];
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const err = (...a: unknown[]) => console.error(...a);
 
+const VALID_COSTS = new Set<string>(["zero", "low", "high"]);
+
+function parseConcurrency(): number | undefined {
+  if (values.concurrency === undefined) return undefined;
+  const n = Number(values.concurrency);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`invalid --concurrency "${values.concurrency}" (expected positive integer)`);
+  return n;
+}
+
 function selectProbes(): Probe[] {
   const all = loadProbes(values.probes!, PACKS);
   const preset = values.preset ? findPreset(values.preset) : undefined;
+  if (values.preset && !preset) throw new Error(`unknown preset "${values.preset}" (available: ${PRESET_LIST.map((p) => p.id).join(", ")})`);
   let probes = preset ? matchPreset(values.preset!, all) : all;
-  const maxCost = (values["max-cost"] ?? (preset?.allowHighCost ? "high" : "low")) as Cost;
-  probes = probes.filter((p) => costAllowed(p.cost, maxCost));
+  const maxCost = (values["max-cost"] ?? (preset?.allowHighCost ? "high" : "low")).trim();
+  if (!VALID_COSTS.has(maxCost)) throw new Error(`invalid --max-cost "${maxCost}" (expected: zero, low, high)`);
+  probes = probes.filter((p) => costAllowed(p.cost, maxCost as Cost));
   if (values.only) {
-    const ids = values.only.split(",");
+    const ids = values.only.split(",").map((s) => s.trim()).filter(Boolean);
     probes = probes.filter((p) => ids.some((id) => p.id.startsWith(id)));
   }
   return probes;
 }
 
 const protocolFilter = (): Protocol[] => {
-  if (values.protocol) return values.protocol.split(",") as Protocol[];
+  if (values.protocol) {
+    const list = [...new Set(values.protocol.split(",").map((s) => s.trim()).filter(Boolean))];
+    const bad = list.filter((p) => !(PROTOCOLS as readonly string[]).includes(p));
+    if (bad.length) throw new Error(`unknown --protocol "${bad.join(", ")}" (available: ${PROTOCOLS.join(", ")})`);
+    return list as Protocol[];
+  }
   const preset = values.preset ? findPreset(values.preset) : undefined;
   return preset?.protocols?.length ? [...preset.protocols] : [...PROTOCOLS];
 };
@@ -146,6 +163,12 @@ function finish(data: ReportData, outDir: string) {
   const { md, html, json } = writeReport(outDir, data);
   const worst = worstSeverity([...confirmedFindings(data)]);
   err(`\n报告: ${md}\n网页: ${html}\n数据: ${json}\n最严重: ${worst ?? "无"}`);
+  const cost = buildAuditLedger(data).cost;
+  if (cost && cost.priced_routes > 0) {
+    const t = cost.tokens;
+    const u = cost.usd;
+    err(`费用估算: ${formatUsd(u.total_usd)} (Prompt ${formatMTokens(t.prompt)} / ${formatUsd(u.prompt_usd)}, Completions ${formatMTokens(t.completions)} / ${formatUsd(u.completions_usd)}, Cache Read ${formatMTokens(t.cache_read)} / ${formatUsd(u.cache_read_usd)}, Cache Write ${formatMTokens(t.cache_write)} / ${formatUsd(u.cache_write_usd)})`);
+  }
   const failed = buildTargetStats(data).filter((s) => s.access === "failed");
   for (const stats of failed) err(`接入失败 ${stats.key} · ${accessEvidence(stats)}`);
   const failOn = values["fail-on"];
@@ -160,14 +183,15 @@ function finish(data: ReportData, outDir: string) {
 
 async function cmdRun() {
   if (!values.target) throw new Error("--target is required");
+  const targetNames = [...new Set(values.target.split(",").map((s) => s.trim()).filter(Boolean))];
   const data = await runSuite({
     targets: loadTargets(values.targets!),
-    targetNames: values.target.split(","),
+    targetNames,
     baseline: values.baseline ? { target: values.baseline } : values["baseline-dir"] ? { dir: values["baseline-dir"] } : undefined,
     probes: selectProbes(),
     protocols: protocolFilter(),
     profiles: loadProfiles(profileDirs()),
-    concurrency: values.concurrency ? Number(values.concurrency) : undefined,
+    concurrency: parseConcurrency(),
     groupTest: values["group-test"],
     onEvent: progress,
   });
@@ -178,14 +202,17 @@ async function cmdBaseline() {
   if (!values.target || !values.out) throw new Error("--target and --out are required");
   const data = await runSuite({
     targets: loadTargets(values.targets!),
-    targetNames: [values.target],
+    targetNames: [values.target.trim()],
     probes: selectProbes(),
     protocols: protocolFilter(),
+    concurrency: parseConcurrency(),
+    groupTest: values["group-test"],
     onEvent: progress,
   });
-  mkdirSync(values.out, { recursive: true });
-  for (const r of data.runs) writeFileSync(join(values.out, `${r.probe_id}.${r.protocol}.json`), JSON.stringify(r, null, 2));
-  writeFileSync(join(values.out, "index.json"), JSON.stringify({ target: values.target, created: data.finished, runs: data.runs.length }, null, 2));
+  mkdirSync(values.out, { recursive: true, mode: 0o700 });
+  for (const f of readdirSync(values.out)) if (f.endsWith(".json")) unlinkSync(join(values.out, f));
+  for (const r of data.runs) writeFileSync(join(values.out, `${r.probe_id}.${r.protocol}.json`), JSON.stringify(r, null, 2), { mode: 0o600 });
+  writeFileSync(join(values.out, "index.json"), JSON.stringify({ target: values.target.trim(), created: data.finished, runs: data.runs.length }, null, 2), { mode: 0o600 });
   err(`已保存 ${data.runs.length} 条基线到 ${resolve(values.out)}`);
 }
 
@@ -209,7 +236,7 @@ async function cmdSelfcheck() {
 }
 
 async function cmdUi() {
-  const ui = await startUi({ port: Number(values.port ?? 7788), host: values.host, targetsFile: values.targets!, probesDir: values.probes!, packs: PACKS, profileDirs: profileDirs() });
+  const ui = await startUi({ port: Number(values.port ?? 7788), host: values.host, targetsFile: values.targets!, probesDir: values.probes!, outDir: values.out, packs: PACKS, profileDirs: profileDirs() });
   err(`gwprobe 控制台: ${ui.url}`);
 }
 

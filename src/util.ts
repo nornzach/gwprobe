@@ -158,10 +158,11 @@ export function joinUrl(base: string, path: string): string {
 
 /** 把文本切成 n 段（用于 mock 流式分片） */
 export function splitParts(s: string, n: number): string[] {
-  if (s.length <= 1 || n <= 1) return [s];
-  const size = Math.ceil(s.length / n);
+  const chars = Array.from(s);
+  if (chars.length <= 1 || n <= 1) return [s];
+  const size = Math.ceil(chars.length / n);
   const out: string[] = [];
-  for (let i = 0; i < s.length; i += size) out.push(s.slice(i, i + size));
+  for (let i = 0; i < chars.length; i += size) out.push(chars.slice(i, i + size).join(""));
   return out;
 }
 

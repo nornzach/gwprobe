@@ -6,6 +6,15 @@ export function toolReplies(protocol: Protocol, body: Obj): { name?: string; arg
   const calls = new Map<string, { name?: string; args?: Obj }>();
   const replies: { name?: string; args?: Obj; output: unknown }[] = [];
   const decode = (value: unknown) => {
+    if (Array.isArray(value)) {
+      const texts = value.filter((x) => isObj(x) && typeof x.text === "string").map((x) => x.text as string);
+      if (texts.length) {
+        const joined = texts.join("");
+        const parsed = tryJson(joined);
+        return parsed.ok ? parsed.value : joined;
+      }
+      return value;
+    }
     if (typeof value !== "string") return value;
     const parsed = tryJson(value);
     return parsed.ok ? parsed.value : value;

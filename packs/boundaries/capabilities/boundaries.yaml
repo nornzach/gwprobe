@@ -10,6 +10,7 @@ capabilities:
   - { id: boundary.tools.schema_enum_size, vendor: generic, title: 工具参数 schema 的 enum 项数上限, surface: tools }
   - { id: boundary.stop.count, vendor: generic, title: stop 序列个数上限, surface: sampling }
   - { id: boundary.messages.count, vendor: generic, title: 消息条数上限, surface: messages }
+  - { id: boundary.context.max_bytes, vendor: generic, title: 单次请求文本负载字节上限, surface: messages }
   - { id: boundary.schema.enum_size, vendor: generic, title: json_schema enum 项数上限, surface: structured_output }
   - { id: boundary.schema.enum_chars, vendor: generic, title: json_schema enum 总字符数上限, surface: structured_output }
   - { id: boundary.schema.properties, vendor: generic, title: json_schema 属性个数上限, surface: structured_output }

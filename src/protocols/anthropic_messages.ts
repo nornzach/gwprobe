@@ -97,7 +97,7 @@ export const anthropicMessages: Adapter = {
         reasoning = true;
         reasoningChars += charLen(b.thinking ?? "") || (typeof b.data === "string" ? b.data.length : 0);
       } else if (b.type === "tool_use") tool_calls.push(makeToolCall(b.id, b.name, b.input));
-      else if (b.type === "server_tool_use") server_tools.push(String(b.name ?? b.type));
+      else if (b.type === "server_tool_use" || b.type === "mcp_tool_use") server_tools.push(String(b.name ?? b.type));
     }
     return {
       protocol: "anthropic_messages",
@@ -159,12 +159,13 @@ export const anthropicMessages: Adapter = {
           break;
         case "content_block_start": {
           const i = d.index;
+          if (!Number.isSafeInteger(i) || i < 0 || i > 10_000) { v.push(`invalid content_block_start index ${String(i)}`); break; }
           if (!msg) v.push("content_block_start before message_start");
           if (blocks[i]) v.push(`duplicate content_block_start for index ${i}`);
           if (i !== blocks.length) v.push(`content block index ${i} is not sequential`);
           blocks[i] = clone(d.content_block ?? {});
           open.add(i);
-          if (blocks[i].type === "tool_use" || blocks[i].type === "server_tool_use") {
+          if (blocks[i].type === "tool_use" || blocks[i].type === "server_tool_use" || blocks[i].type === "mcp_tool_use") {
             partial.set(i, "");
             if (isObj(blocks[i].input) && Object.keys(blocks[i].input).length) {
               w.push(`tool_use[${i}] content_block_start carries non-empty input`);
@@ -186,7 +187,7 @@ export const anthropicMessages: Adapter = {
             if (b.type !== "text") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
             b.text = (b.text ?? "") + (d.delta.text ?? "");
           } else if (dt === "input_json_delta") {
-            if (b.type !== "tool_use" && b.type !== "server_tool_use") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
+            if (b.type !== "tool_use" && b.type !== "server_tool_use" && b.type !== "mcp_tool_use") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
             partial.set(i, (partial.get(i) ?? "") + (d.delta.partial_json ?? ""));
           } else if (dt === "thinking_delta") {
             if (b.type !== "thinking") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
@@ -197,6 +198,8 @@ export const anthropicMessages: Adapter = {
           } else if (dt === "citations_delta") {
             if (b.type !== "text") v.push(`block[${i}] (${b.type}) received incompatible delta "${dt}"`);
             (b.citations ??= []).push(d.delta.citation);
+          } else {
+            w.push(`unknown content_block_delta type "${String(dt)}" on block[${i}]`);
           }
           break;
         }
@@ -204,7 +207,7 @@ export const anthropicMessages: Adapter = {
           const i = d.index;
           if (!open.has(i)) v.push(`content_block_stop for block ${i} that is not open`);
           open.delete(i);
-          if (blocks[i]?.type === "tool_use" || blocks[i]?.type === "server_tool_use") {
+          if (blocks[i]?.type === "tool_use" || blocks[i]?.type === "server_tool_use" || blocks[i]?.type === "mcp_tool_use") {
             const s = partial.get(i) ?? "";
             if (s === "") blocks[i].input = isObj(blocks[i].input) ? blocks[i].input : {};
             else {
@@ -237,8 +240,8 @@ export const anthropicMessages: Adapter = {
           break;
         case "error":
           toks.push("err");
-          streamError = d;
-          v.push(`error event in stream: ${d.error?.type}`);
+          streamError = isObj(d.error) ? d : { type: "error", error: { type: typeof d.error === "string" ? d.error : "stream_error", message: d.message ?? JSON.stringify(d) } };
+          v.push(`error event in stream: ${streamError.error?.type ?? "error"}`);
           break;
         default:
           toks.push(`?${t}`);

@@ -1,0 +1,21 @@
+id: P17-thinking-budget-exceeds-max-tokens
+group: P 特殊逻辑
+title: Anthropic thinking.budget_tokens 大于 max_tokens 应 400
+description: >
+  Anthropic 协议要求启用 extended thinking 时 max_tokens 必须严格大于 thinking.budget_tokens。
+  部分网关会自动调大 max_tokens 或默默关闭 thinking 使请求变为 200，导致语义静默漂移。
+scope: edge
+protocols: [anthropic_messages]
+oracle: [should_fail, baseline_diff]
+cost: zero
+severity: S3
+mock_script: thinking_text
+request:
+  max_tokens: 1024
+  reasoning: { mode: on, budget: 2048 }
+  messages:
+    - role: user
+      content: "What is 2 + 2?"
+expect:
+  ok: false
+  status: [400]

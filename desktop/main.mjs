@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } from "electron";
 import { discoverPacks, loadPlugins } from "../dist/packs.js";
 import { startUi } from "../dist/ui/server.js";
 
@@ -32,68 +32,70 @@ function resolvePaths() {
   };
 }
 
-function buildMenu() {
+function buildMenu(locale = "zh") {
   const isMac = process.platform === "darwin";
+  const isEn = locale === "en";
+  const t = (zh, en) => (isEn ? en : zh);
   const template = [
     ...(isMac
       ? [
           {
             label: app.name,
             submenu: [
-              { role: "about", label: "关于 gwprobe" },
+              { role: "about", label: t("关于 gwprobe", "About gwprobe") },
               { type: "separator" },
               { role: "services" },
               { type: "separator" },
-              { role: "hide" },
-              { role: "hideOthers" },
-              { role: "unhide" },
+              { role: "hide", label: t("隐藏 gwprobe", "Hide gwprobe") },
+              { role: "hideOthers", label: t("隐藏其他", "Hide Others") },
+              { role: "unhide", label: t("全部显示", "Show All") },
               { type: "separator" },
-              { role: "quit", label: "退出 gwprobe" },
+              { role: "quit", label: t("退出 gwprobe", "Quit gwprobe") },
             ],
           },
         ]
       : []),
     {
-      label: "文件",
+      label: t("文件", "File"),
       submenu: [
         {
-          label: "打开报告目录",
+          label: t("打开报告目录", "Open Reports Folder"),
           accelerator: "CmdOrCtrl+Shift+O",
           click: () => reportsDir && shell.openPath(reportsDir),
         },
         { type: "separator" },
-        isMac ? { role: "close", label: "关闭窗口" } : { role: "quit", label: "退出" },
+        isMac ? { role: "close", label: t("关闭窗口", "Close Window") } : { role: "quit", label: t("退出", "Quit") },
       ],
     },
     {
-      label: "编辑",
+      label: t("编辑", "Edit"),
       submenu: [
-        { role: "undo", label: "撤销" },
-        { role: "redo", label: "重做" },
+        { role: "undo", label: t("撤销", "Undo") },
+        { role: "redo", label: t("重做", "Redo") },
         { type: "separator" },
-        { role: "cut", label: "剪切" },
-        { role: "copy", label: "复制" },
-        { role: "paste", label: "粘贴" },
-        { role: "selectAll", label: "全选" },
+        { role: "cut", label: t("剪切", "Cut") },
+        { role: "copy", label: t("复制", "Copy") },
+        { role: "paste", label: t("粘贴", "Paste") },
+        { role: "selectAll", label: t("全选", "Select All") },
       ],
     },
     {
-      label: "视图",
+      label: t("视图", "View"),
       submenu: [
-        { role: "reload", label: "刷新" },
-        { role: "forceReload", label: "强制刷新" },
-        { role: "toggleDevTools", label: "开发者工具" },
+        { role: "reload", label: t("刷新", "Reload") },
+        { role: "forceReload", label: t("强制刷新", "Force Reload") },
+        { role: "toggleDevTools", label: t("开发者工具", "Toggle Developer Tools") },
         { type: "separator" },
-        { role: "resetZoom" },
-        { role: "zoomIn" },
-        { role: "zoomOut" },
+        { role: "resetZoom", label: t("实际大小", "Actual Size") },
+        { role: "zoomIn", label: t("放大", "Zoom In") },
+        { role: "zoomOut", label: t("缩小", "Zoom Out") },
         { type: "separator" },
-        { role: "togglefullscreen", label: "全屏" },
+        { role: "togglefullscreen", label: t("全屏", "Toggle Full Screen") },
       ],
     },
     {
-      label: "窗口",
-      submenu: [{ role: "minimize" }, ...(isMac ? [{ role: "zoom" }, { role: "front" }] : [{ role: "close" }])],
+      label: t("窗口", "Window"),
+      submenu: [{ role: "minimize", label: t("最小化", "Minimize") }, ...(isMac ? [{ role: "zoom", label: t("缩放", "Zoom") }, { role: "front", label: t("前置全部窗口", "Bring All to Front") }] : [{ role: "close", label: t("关闭", "Close") }])],
     },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
@@ -123,7 +125,7 @@ async function createWindow() {
       baselinesDir: p.baselinesDir,
       envFile: p.envFile,
       evalDir: join(p.resourcesRoot, "eval"),
-      ...(process.platform === "darwin" && process.arch === "arm64" && (app.isPackaged || existsSync(join(repoRoot, "dist", "eval-vm", "gwprobe-eval-vm")))
+      ...(process.platform === "darwin" && process.arch === "arm64" && existsSync(join(app.isPackaged ? join(p.resourcesRoot, "eval-vm") : join(repoRoot, "dist", "eval-vm"), "gwprobe-eval-vm"))
         ? { evalVmDir: app.isPackaged ? join(p.resourcesRoot, "eval-vm") : join(repoRoot, "dist", "eval-vm") }
         : {}),
     });
@@ -134,7 +136,7 @@ async function createWindow() {
     height: 880,
     minWidth: 960,
     minHeight: 640,
-    backgroundColor: "#131312",
+    backgroundColor: "#f5f7fb",
     title: "gwprobe — LLM 网关兼容性检测台",
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
@@ -152,8 +154,23 @@ async function createWindow() {
     dialog.showErrorBox("gwprobe 渲染进程异常退出", `原因: ${details.reason} (exitCode=${details.exitCode})`);
   });
 
+  const isLocalUiUrl = (raw) => {
+    if (!uiServer || typeof raw !== "string") return false;
+    try {
+      return new URL(raw).origin === new URL(uiServer.url).origin;
+    } catch {
+      return false;
+    }
+  };
+
+  mainWindow.webContents.on("will-navigate", (ev, navUrl) => {
+    if (isLocalUiUrl(navUrl)) return;
+    ev.preventDefault();
+    if (/^https?:\/\//i.test(navUrl)) shell.openExternal(navUrl);
+  });
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (uiServer && url.startsWith(uiServer.url)) {
+    if (isLocalUiUrl(url)) {
       return {
         action: "allow",
         overrideBrowserWindowOptions: {
@@ -184,14 +201,25 @@ if (!gotLock) {
     }
   });
 
-  ipcMain.handle("gwprobe:open-reports", async () => {
-    if (!reportsDir) return false;
+  const isTrustedSender = (ev) => {
+    const senderUrl = ev?.senderFrame?.url;
+    if (!uiServer || typeof senderUrl !== "string") return false;
+    try {
+      return new URL(senderUrl).origin === new URL(uiServer.url).origin;
+    } catch {
+      return false;
+    }
+  };
+
+  ipcMain.handle("gwprobe:open-reports", async (ev) => {
+    if (!isTrustedSender(ev) || !reportsDir) return false;
     mkdirSync(reportsDir, { recursive: true });
     await shell.openPath(reportsDir);
     return true;
   });
 
-  ipcMain.handle("gwprobe:open-external", async (_ev, url) => {
+  ipcMain.handle("gwprobe:open-external", async (ev, url) => {
+    if (!isTrustedSender(ev)) return false;
     if (typeof url === "string" && /^https?:\/\//i.test(url)) {
       await shell.openExternal(url);
       return true;
@@ -199,25 +227,55 @@ if (!gotLock) {
     return false;
   });
 
+  ipcMain.handle("gwprobe:set-locale", async (ev, lang) => {
+    if (!isTrustedSender(ev)) return false;
+    const normalized = lang === "en" ? "en" : "zh";
+    buildMenu(normalized);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setTitle(
+        normalized === "en" ? "gwprobe — LLM Gateway Compatibility Bench" : "gwprobe — LLM 网关兼容性检测台"
+      );
+    }
+    return true;
+  });
+
+  let creatingWindow = null;
+  const ensureWindow = () => {
+    if (creatingWindow) return creatingWindow;
+    creatingWindow = createWindow().finally(() => {
+      creatingWindow = null;
+    });
+    return creatingWindow;
+  };
+
   app.whenReady().then(async () => {
-    buildMenu();
+    const sysLocale = (app.getLocale() || "").toLowerCase();
+    buildMenu(sysLocale.startsWith("zh") ? "zh" : "en");
     try {
-      await createWindow();
+      await ensureWindow();
     } catch (err) {
       dialog.showErrorBox("gwprobe 启动失败", err instanceof Error ? err.stack || err.message : String(err));
       app.quit();
     }
     app.on("activate", async () => {
-      if (BrowserWindow.getAllWindows().length === 0) await createWindow();
+      if (BrowserWindow.getAllWindows().length === 0) {
+        try {
+          await ensureWindow();
+        } catch (err) {
+          dialog.showErrorBox("gwprobe 恢复窗口失败", err instanceof Error ? err.message : String(err));
+        }
+      }
     });
   });
 
-  app.on("before-quit", async () => {
-    if (uiServer) {
-      const s = uiServer;
-      uiServer = null;
-      await s.close().catch(() => {});
-    }
+  let isQuitting = false;
+  app.on("before-quit", (ev) => {
+    if (isQuitting || !uiServer) return;
+    ev.preventDefault();
+    isQuitting = true;
+    const s = uiServer;
+    uiServer = null;
+    s.close().catch(() => {}).finally(() => app.exit(0));
   });
 
   app.on("window-all-closed", () => {

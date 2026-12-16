@@ -55,6 +55,7 @@ export function caseLabel(value: string, limit = 180): string {
 }
 
 export function caseSkipReason(reason: string): string {
+  if (reason === "cancelled") return "测试取消，未执行。";
   if (reason.startsWith("no model configured")) return "这一协议没有配置模型。";
   if (reason === "protocol not enabled on target") return "这一目标没有启用此协议。";
   if (reason.startsWith("mock-only probe")) return "用例需要受控的模拟上游提供指定响应，当前目标没有配置模拟上游。";

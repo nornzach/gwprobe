@@ -241,8 +241,9 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
         return json(res, 200, { object: "list", data: [{ id: "mock-model", object: "model", created: 0, owned_by: "gwprobe" }] });
       }
       if (req.method === "POST" && url.pathname.endsWith("/messages/count_tokens")) {
-        let rawBody = "";
-        for await (const chunk of req) rawBody += chunk;
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const rawBody = Buffer.concat(chunks).toString("utf8");
         const pb = tryJson(rawBody);
         if (!pb.ok || !isObj(pb.value)) return json(res, 400, errorBody("anthropic_messages", 400, "request body is not a JSON object"));
         if ("max_tokens" in pb.value) return json(res, 400, errorBody("anthropic_messages", 400, "max_tokens: Extra inputs are not permitted"));
@@ -255,8 +256,9 @@ export async function startMock(opts: MockOptions = {}): Promise<MockServer> {
       if (req.method !== "POST" || !route) return json(res, 404, { error: { message: `no mock route for ${req.method} ${url.pathname}`, type: "not_found" } });
       const protocol = route.protocol;
 
-      let raw = "";
-      for await (const chunk of req) raw += chunk;
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
       const parsed = tryJson(raw);
       if (!parsed.ok || !isObj(parsed.value)) return json(res, 400, errorBody(protocol, 400, "request body is not a JSON object"));
       const body: Obj = parsed.value;

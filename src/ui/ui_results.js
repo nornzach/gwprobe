@@ -1,5 +1,5 @@
 // Results view, agent-eval view, technical appendix, and baseline saving extracted from app.js.
-import { h, api, toast, jsonView, modal, safeText, safeUrl, safePath, redactValue, runTable, runFacts } from "./ui_utils.js";
+import { h, api, toast, jsonView, modal, safeText, safeUrl, safePath, redactValue, runTable, runFacts, formatUsd, formatMTokens, icon, emptyState } from "./ui_utils.js";
 
 const CLI_SCENARIOS = {
   "config-port": { title: "读取配置并写出端口", task: "读取 config.json，把 server.port 写入 port.txt。", artifact: "port.txt", check: "去掉文件首尾空白后应为 8080。" },
@@ -18,9 +18,13 @@ export function cliScenario(id, config) {
 
 export async function openReport(name, ctx) {
   const { S, store, go } = ctx;
+  const prev = S.reportName;
+  S.reportLoading = true;
+  S.reportName = name;
+  go("results");
   try {
     S.report = await api(`/api/reports/${encodeURIComponent(name)}/overview`);
-    if (S.reportName !== name && /^#review(?:\?|$)/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);
+    if (prev !== name && /^#review(?:\?|$)/.test(location.hash)) history.replaceState({ gwprobeTab: "results" }, "", location.pathname + location.search);
     S.reportName = name;
     store.set("reportName", name);
     S.drawer = null;
@@ -28,19 +32,35 @@ export async function openReport(name, ctx) {
     go("results");
   } catch (e) {
     toast(`打不开报告：${e.message}`, true);
+  } finally {
+    S.reportLoading = false;
+    if (S.tab === "results") ctx.render();
   }
 }
 
 export function saveAsBaseline(reportName, targets, ctx) {
   const { S } = ctx;
   const sel = h("select", {}, ...targets.map((t) => h("option", { value: t }, t)));
-  const name = h("input", { type: "text", value: `${targets[0]}-${new Date().toISOString().slice(0, 10)}`, style: "width:100%" });
+  const now = new Date();
+  const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const name = h("input", { type: "text", required: true, value: `${targets[0]}-${localDate}`, style: "width:100%" });
+  const hint = h("div", { class: "full small muted" });
+  const syncHint = () => {
+    const v = name.value.trim();
+    hint.textContent = !v ? "名称不能为空。"
+      : S.baselines.some((b) => b.name === v) ? "已存在同名快照：保存会整体覆盖它。"
+        : "同名快照会被整体覆盖。保存后可在「运行」页作为基线对照，不再发请求。";
+    hint.className = S.baselines.some((b) => b.name === v) ? "full small notice bad" : "full small muted";
+  };
+  name.addEventListener("input", syncHint);
+  syncHint();
   modal(
     "存为基线快照",
-    h("div", { class: "form" }, h("label", { class: "l" }, "取哪个目标的结果"), sel, h("label", { class: "l" }, "快照名称"), name, h("div", { class: "full small muted" }, "之后在「运行」页的基线下拉里选它，就能把别的网关和这次结果逐字段对比，不用再花一次请求。")),
+    h("div", { class: "form" }, h("label", { class: "l" }, "取哪个目标的结果"), sel, h("label", { class: "l" }, "快照名称"), name, hint),
     async () => {
       S.baselines = await api(`/api/reports/${encodeURIComponent(reportName)}/baseline`, { method: "POST", body: JSON.stringify({ target: sel.value, name: name.value.trim() }) });
       toast(`已保存基线 ${name.value.trim()}`);
+      ctx.render();
     },
     "保存",
   );
@@ -101,7 +121,11 @@ function viewAgentEval(d, ctx) {
   const packageName = d.package ?? (Object.hasOwn(CLI_PACKAGE, d.agent) ? CLI_PACKAGE[d.agent] : title);
   const requests = d.requests ?? [];
   const route = DEFAULT_PATH[protocol];
-  const isGeneration = (r) => route && r.method === "POST" && String(r.path ?? "").split(/[?#]/, 1)[0] === route;
+  // 路由模板含 {model} 占位（gemini），实发路径已替换模型名且流式走 streamGenerateContent：按模式匹配而非字面相等。
+  const routeRe = route
+    ? new RegExp("^" + route.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace("\\{model\\}", "[^/]+").replace(":generateContent", ":(?:streamGenerateContent|generateContent)") + "$")
+    : null;
+  const isGeneration = (r) => !!routeRe && r.method === "POST" && routeRe.test(String(r.path ?? "").split(/[?#]/, 1)[0]);
   const generations = requests.filter(isGeneration);
   const accepted = generations.some((r) => r.status >= 200 && r.status < 300);
   const result = d.status === "passed" ? "本次任务通过。" : "本次任务未通过。";
@@ -114,14 +138,14 @@ function viewAgentEval(d, ctx) {
   const next = d.status === "passed" ? null : cliNextStep(d, requests, generations, accepted, artifactNext);
   const tel = d.telemetry;
   const turnsDetail = Array.isArray(d.turns) && d.turns.length
-    ? d.turns.map((t) => `第${t.turn}轮 ${t.timed_out ? "超时" : `exit=${t.exit_code ?? "?"}`} (${(t.duration_ms / 1000).toFixed(1)}s)`).join(" · ")
+    ? d.turns.map((t) => `第 ${t.turn} 轮 ${t.timed_out ? "超时" : `退出码 ${t.exit_code ?? "?"}`}（${(t.duration_ms / 1000).toFixed(1)} 秒）`).join(" · ")
     : null;
   const telemetryCard = tel || turnsDetail ? card("多轮、工具调用与思考观测", runFacts([
     ...(turnsDetail ? [["用户会话轮数", `${tel?.turns_executed ?? d.turns.length} 轮（${turnsDetail}）`]] : []),
     ...(tel ? [
       ["工具调用统计", `累计 ${tel.tool_calls_total} 次 · 单次最大并行 ${tel.max_parallel_tool_calls} 个${tel.distinct_tools?.length ? `（${tel.distinct_tools.map(safeText).join("、")}）` : ""}`],
       ["实发 Thinking 字段", tel.thinking_params?.length ? tel.thinking_params.map(safeText).join(" · ") : "请求未显式携带 thinking/effort 字段"],
-      ["响应推理输出", `${tel.reasoning_tokens} 推理 token · ${tel.reasoning_chars} 思考字符`],
+      ["响应推理输出", `${tel.reasoning_tokens} 推理 token · ${tel.reasoning_chars} 推理字符`],
     ] : []),
   ])) : null;
   return h("div", {},
@@ -130,17 +154,16 @@ function viewAgentEval(d, ctx) {
       h("p", { role: "status" }, h("strong", {}, result), process, generation, artifact),
       task?.check ? h("p", {}, task.check) : null,
       next ? h("p", {}, next) : null,
-      h("p", { class: "muted small" }, "结论适用于本次任务、所列客户端版本、模型及协议。"),
       runFacts([["CLI 包 / 版本", `${safeText(packageName)} · ${safeText(d.version) || "未记录"}`], ["目标 / 模型", `${safeText(d.target)} · ${safeText(d.model)}`], ["协议", protocolLink(protocol)], ["Thinking 等级", safeText(d.level || "default")], ["运行环境", runtime]]))),
     telemetryCard,
     requests.length ? h("figure", { class: "card cli-trace" },
-      h("figcaption", {}, h("b", {}, "本次 CLI 请求轨迹"), " · ", Number.isFinite(d.duration_ms) ? `${(d.duration_ms / 1000).toFixed(2)} 秒` : "用时未记录"),
+      h("figcaption", {}, h("b", {}, "本次 CLI 请求轨迹"), " · ", Number.isFinite(d.duration_ms) ? `${(d.duration_ms / 1000).toFixed(1)} 秒` : "用时未记录"),
       h("ol", { "aria-label": "按抓包记录顺序" }, requests.map((r) => h("li", { class: r.status >= 200 && r.status < 300 ? "trace-ok" : "trace-error" },
         isGeneration(r) ? "生成" : "辅助", " · ", r.status > 0 ? `HTTP ${r.status}` : "无响应"))),
       h("p", { class: "small muted" }, `生成请求 ${generations.length} 次，其中 ${httpOk} 次返回 2xx。另有 ${requests.length - generations.length} 次辅助请求。`)) : null,
     h("details", { class: "technical-appendix" }, h("summary", {}, "技术附录 · CLI 请求与产物"),
       h("div", { class: "card" }, h("div", { class: "body" },
-        h("p", { class: "small muted" }, `相对路径来自 CLI 到评测中继的抓包。${Number.isFinite(d.duration_ms) ? `运行耗时 ${(d.duration_ms / 1000).toFixed(1)} 秒。` : ""}`),
+        h("p", { class: "small muted" }, `${Number.isFinite(d.duration_ms) ? `运行耗时 ${(d.duration_ms / 1000).toFixed(1)} 秒。` : ""}`),
         requests.length ? runTable(["用途", "请求", "HTTP 状态"], requests.map((r) => [
           isGeneration(r) ? "生成" : "辅助", h("code", { class: "run-url" }, `${safeText(r.method)} ${safeUrl(r.url) || safePath(r.path) || "地址未记录"}`), r.status > 0 ? r.status : "未记录响应",
         ])) : h("p", {}, "没有请求抓包记录。"),
@@ -196,9 +219,16 @@ function technicalPanel(d, base, targets, ctx) {
     h("p", {}, credibility.has_baseline ? `对照基线为 ${safeText(credibility.baseline_name)}。` : "本次判断基于保存的网关往返。定位转发差异需要可比的直连请求或上游日志。")) : null;
   const audit = ledger ? h("details", {}, h("summary", {}, "请求账本与探针摘要"), runFacts([
     ["执行方式", ledger.execution_mode === "group_test" ? `合并请求后拆分（节省 ${ledger.group_test_saved_requests} 次请求）` : "独立请求"],
-    ["留存的往返", cases(`${ledger.http_requests} 次`, { http: "any" })], ["已记录输入 / 输出 / 缓存 token", [ledger.input_tokens, ledger.output_tokens, ledger.cached_tokens].map(n => n.toLocaleString()).join(" / ")],
+    ["留存的往返", cases(`${ledger.http_requests} 次`, { http: "any" })],
+    ["Prompt / Completions / Cache Read / Cache Write", ledger.cost
+      ? `${formatMTokens(ledger.cost.tokens.prompt)} / ${formatMTokens(ledger.cost.tokens.completions)} / ${formatMTokens(ledger.cost.tokens.cache_read)} / ${formatMTokens(ledger.cost.tokens.cache_write)}`
+      : [ledger.input_tokens, ledger.output_tokens, ledger.cached_tokens, ledger.cache_write_tokens ?? 0].map(formatMTokens).join(" / ")],
+    ...(ledger.cost && ledger.cost.priced_routes > 0 ? [[
+      "本次实测费用（USD）",
+      `${formatUsd(ledger.cost.usd.total_usd)}（Prompt ${formatUsd(ledger.cost.usd.prompt_usd)} · Comp ${formatUsd(ledger.cost.usd.completions_usd)} · Read ${formatUsd(ledger.cost.usd.cache_read_usd)} · Write ${formatUsd(ledger.cost.usd.cache_write_usd)}）`,
+    ]] : []),
     ["最大采样次数", ledger.samples_max], ...(ledger.probes_digest ? [["探针集摘要", h("code", {}, ledger.probes_digest)]] : []),
-  ]), h("p", { class: "small muted" }, "同一用例可含多轮、孪生对照、额外采样或边界试验。共享的分组往返只计一次。")) : null;
+  ]), h("p", { class: "small muted" }, "共享的分组往返只计一次。")) : null;
   const boundaries = limits?.length ? h("details", { ontoggle: () => {
     if (!boundaries.open || boundaries.childElementCount > 1) return;
     const cells = limits.flatMap(row => Object.values(row.cells).map(cell => ({ row, cell })));
@@ -217,7 +247,7 @@ function technicalPanel(d, base, targets, ctx) {
       prev.disabled = page === 0;
       next.disabled = end >= cells.length;
     }
-    boundaries.append(h("p", {}, "≥ 表示搜索到上限仍通过；< 表示下限已被拒绝。数值链接定位到对应目标和协议的试验。"), body,
+    boundaries.append(h("p", {}, "≥ 表示搜索到上限仍通过；< 表示下限已被拒绝。"), body,
       h("div", { class: "row" }, prev, count, next));
     show(0);
   } }, h("summary", {}, `实测边界（${limits.length} 项）`)) : null;
@@ -225,36 +255,40 @@ function technicalPanel(d, base, targets, ctx) {
     attributionPanel("上游来源线索", attribution, cases),
     attributionPanel("中间层来源线索", gateway, cases),
     h("div", { class: "row report-toolbar" },
-      h("a", { class: "btn sm", href: `${base}/customer.md`, download: "customer.md", title: "与 customer.html 一起保存" }, "下载长版客户 MD"),
+      h("a", { class: "btn sm", href: `${base}/customer.md`, download: "customer.md", title: "与 customer.html 一起保存" }, "下载结论 MD"),
       h("a", { class: "btn sm", href: `${base}/report.html`, target: "_blank", rel: "noopener noreferrer" }, "完整技术报告"),
-      h("a", { class: "btn sm", href: `${base}/report.md`, download: `${S.reportName}.md` }, "下载技术 Markdown"),
+      h("a", { class: "btn sm", href: `${base}/report.md`, download: `${S.reportName}.md` }, "下载技术 MD"),
       targets.length ? h("button", { class: "btn sm", onclick: () => saveAsBaseline(S.reportName, targets, ctx) }, "存为基线…") : null));
 }
 
 export function renderResultsView(ctx) {
   const { S, cellKey, openDrawer } = ctx;
   const d = S.report;
+  if (!d && S.reportLoading)
+    return h("div", { class: "card" }, h("p", { class: "small muted", role: "status", style: "padding:24px" }, "正在打开报告…"));
   if (!d)
-    return h("div", { class: "card" }, h("div", { class: "empty" }, h("b", {}, "还没有结果"), "去「运行」页跑一次，或在「历史」里打开以前的结果。"));
+    return h("div", { class: "card" }, emptyState("还没有结果", "去「运行」页跑一次，或在「历史」里打开以前的结果。",
+      h("div", { class: "row" }, h("button", { class: "btn sm primary", onclick: () => ctx.go("run") }, "去运行"),
+        h("button", { class: "btn sm", onclick: () => ctx.go("history") }, "查看历史")), "doc"));
   if (d.kind === "agent_eval") return viewAgentEval(d, ctx);
   const base = `/api/reports/${encodeURIComponent(S.reportName)}`;
   const targets = d.targets ?? [];
-  const head = h("div", { class: "row report-toolbar" },
-    h("div", { class: "grow" }, h("strong", {}, targets.map(safeText).join("、")),
-      d.cancelled ? h("span", { class: "muted small" }, " · 已取消，以下是已记录结果") : null,
-      d.started ? h("div", { class: "small muted" }, new Date(d.started).toLocaleString()) : null),
-    h("a", { class: "btn", href: `${base}/customer.html`, target: "_blank", rel: "noopener noreferrer" }, "打开离线报告"),
-    h("a", { class: "btn", href: `${base}/customer.html`, download: "customer.html" }, "下载离线 HTML"),
-    h("a", { class: "btn", href: `${base}/summary.md`, download: "summary.md", title: "纯文本 Markdown，适合复制到 GitHub / 飞书 / Notion" }, "下载精简摘要 MD"));
+  const head = h("div", { class: "card report-head" },
+    h("div", { class: "grow" },
+      h("h1", { class: "title" }, targets.map(safeText).join("、"), d.cancelled ? h("span", { class: "chip bad", style: "margin-left:8px" }, "已取消") : null),
+      d.started ? h("div", { class: "meta" }, new Date(d.started).toLocaleString(), d.cancelled ? " · 仅含已记录结果" : null) : null),
+    h("a", { class: "btn sm", href: `${base}/customer.html`, target: "_blank", rel: "noopener noreferrer" }, icon("external"), "打开离线报告"),
+    h("a", { class: "btn sm", href: `${base}/customer.html`, download: "customer.html" }, icon("download"), "下载 HTML"),
+    h("a", { class: "btn sm", href: `${base}/summary.md`, download: "summary.md", title: "纯文本 Markdown，适合复制到 GitHub / 飞书 / Notion" }, icon("doc"), "下载摘要 MD"));
   const customer = d.insights?.customer_html ? h("div", { html: d.insights.customer_html, onclick: (e) => {
     const link = e.target.closest?.("[data-probe][data-target][data-protocol][data-turn]");
-    if (!link) return;
+    if (!link || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     const { probe, target, protocol, turn, twin, sample, trial } = link.dataset;
     openDrawer(probe, cellKey({ target, protocol }), Number(turn), twin === "1", Number(sample), Number(trial));
   } }) : h("p", { class: "notice" }, "这份记录未提供客户版结论。展开技术附录查看曾保存的证据。");
-  const detail = h("details", { class: "technical-appendix", open: S.technicalOpen, ontoggle: () => {
+  const detail = h("details", { class: "technical-appendix", open: S.technicalOpen, hidden: !!d.insights?.customer_html, ontoggle: () => {
     if (detail.isConnected) S.technicalOpen = detail.open;
   } }, h("summary", {}, "技术附录 · 用例筛选、审计记录与边界"), technicalPanel(d, base, targets, ctx));
-  return h("div", {}, head, customer, detail);
+  return h("div", { class: "results-shell" }, head, customer, detail);
 }
